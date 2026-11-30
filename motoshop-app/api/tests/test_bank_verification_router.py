@@ -249,6 +249,9 @@ def test_get_verificaciones_200_con_estado_y_error(tmp_path: Path) -> None:
     assert payload["estado"] == EstadoJob.FALLIDO.value
     assert payload["error"] == "credencial_ausente"
     assert payload["expira_en"]
+    assert payload["creado_en"]
+    assert payload["actualizado_en"]
+    assert payload["duracion_segundos"] >= 1
     assert "resultado" not in payload
 
 

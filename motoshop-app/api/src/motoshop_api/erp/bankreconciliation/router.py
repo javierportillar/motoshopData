@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from motoshop_api.auth.users import User
 from motoshop_api.erp.bankreconciliation.jobs import (
+    ESTADOS_TERMINALES,
     VerificationJob,
     VerificationJobStore,
     get_verification_job_store,
@@ -260,6 +261,7 @@ def crear_verificacion(
         "job_id": job.job_id,
         "estado": job.estado.value,
         "expira_en": job.expira_en.isoformat(),
+        "creado_en": job.creado_en.isoformat() if job.creado_en else None,
     }
 
 
@@ -283,7 +285,13 @@ def leer_verificacion(
         "job_id": job.job_id,
         "estado": job.estado.value,
         "expira_en": job.expira_en.isoformat(),
+        "creado_en": job.creado_en.isoformat() if job.creado_en else None,
+        "actualizado_en": job.actualizado_en.isoformat() if job.actualizado_en else None,
     }
+    if job.creado_en and job.actualizado_en and job.estado in ESTADOS_TERMINALES:
+        respuesta["duracion_segundos"] = max(
+            1, int(round((job.actualizado_en - job.creado_en).total_seconds()))
+        )
     if job.resultado is not None:
         respuesta["resultado"] = job.resultado
     if job.error_codigo is not None:
