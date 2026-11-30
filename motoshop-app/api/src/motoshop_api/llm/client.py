@@ -79,7 +79,8 @@ class LLMClient:
                             k, v = item.split("=", 1)
                             k_clean = k.strip().upper()
                             v_clean = v.strip()
-                            if v_clean:
+                            # Solo sobreescribe si la variable no viene seteada en Render (os.environ)
+                            if v_clean and not os.environ.get(k_clean):
                                 os.environ[k_clean] = v_clean
         except Exception as exc:
             logger.debug("llm_supabase_hydration_skipped: %s", exc)
@@ -108,12 +109,17 @@ class LLMClient:
             go_base = settings.go_api_base
 
         if go_key:
+            go_model_name = settings.go_model or GO_MODEL
+            # Auto-alias: OpenCode AI actualizó el modelo deepseek-v4-flash a deepseek-v4.1-flash
+            if go_model_name == "deepseek-v4-flash":
+                go_model_name = "deepseek-v4.1-flash"
+
             self._backends.append(
                 {
                     "name": "go",
                     "base": go_base.rstrip("/"),
                     "key": go_key,
-                    "model": settings.go_model or GO_MODEL,
+                    "model": go_model_name,
                     "max_tokens": settings.go_max_tokens or GO_MAX_TOKENS,
                 }
             )
