@@ -152,6 +152,24 @@ class PlanoDeControl:
             },
         )
 
+    def progreso(
+        self,
+        tenant: str,
+        job_id: str,
+        *,
+        node_id: str,
+        paso: str,
+        pct: int,
+    ) -> None:
+        self._llamar(
+            f"/jobs/{job_id}/progress?tenant={tenant}",
+            {
+                "node_id": node_id,
+                "paso": paso,
+                "pct": int(pct),
+            },
+        )
+
     def estado(self) -> dict[str, Any]:
         return self._llamar("/status")
 
@@ -185,6 +203,30 @@ def _worker_http(publicar: Any) -> Any:
 
     class _JobsNoop:
         """El agente no toca la tabla de jobs: los estados los pone la API."""
+
+        def __init__(self, progreso_cb: Any = None) -> None:
+            self._progreso_cb = progreso_cb
+
+        def update_job(
+            self,
+            tenant: str,
+            job_id: str,
+            estado: Any,
+            resultado: dict[str, Any] | None = None,
+            **_kw: Any,
+        ) -> bool:
+            if (
+                self._progreso_cb is not None
+                and isinstance(resultado, dict)
+                and isinstance(resultado.get("progreso"), dict)
+            ):
+                prog = resultado["progreso"]
+                paso = prog.get("paso")
+                pct = prog.get("pct")
+                if isinstance(paso, str) and isinstance(pct, (int, float)):
+                    self._progreso_cb(tenant, job_id, paso, int(pct))
+                    return True
+            return False
 
         def __getattr__(self, nombre: str) -> Any:  # noqa: D401
             def _no(*_args: Any, **_kw: Any) -> Any:
@@ -224,6 +266,12 @@ def _worker_http(publicar: Any) -> Any:
                 self._job_actual = None
 
             self._ingerir(resultado)
+            self._jobs.update_job(
+                job.tenant,
+                job.job_id,
+                EstadoJob.EJECUTANDO,
+                resultado={"progreso": {"paso": "buscando_el_pago", "pct": 95}},
+            )
             coincidencia = match_by_value(
                 job.valor,
                 [
@@ -383,10 +431,22 @@ class AgenteNodo:
                 error_codigo=error_codigo,
             )
 
+        def _progreso(tenant: str, job_id: str, paso: str, pct: int) -> None:
+            try:
+                self._plano.progreso(
+                    tenant,
+                    job_id,
+                    node_id=self._node_id,
+                    paso=paso,
+                    pct=pct,
+                )
+            except ErrorPlanoDeControl as exc:
+                logger.debug("no pude reportar progreso %s (%s): %s", job_id, paso, exc)
+
         config = cargar()
         return WorkerHTTP(
             publicar_cb=_publicar,
-            jobs=JobsNoop(),
+            jobs=JobsNoop(progreso_cb=_progreso),
             config=config,
             nodo=self._node_id,
             pedir_codigo=self._pedir_otp,

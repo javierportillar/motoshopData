@@ -224,6 +224,13 @@ SET estado = :estado,
 WHERE tenant = :tenant AND job_id = :job_id AND estado = 'ejecutando' AND nodo = :node_id
 """
 
+_SQL_PROGRESO = """
+UPDATE app_bank_verification_jobs
+SET resultado_json = :resultado_json,
+    actualizado_en = :now
+WHERE tenant = :tenant AND job_id = :job_id AND estado = 'ejecutando' AND nodo = :node_id
+"""
+
 _SQL_NODOS = """
 SELECT node_id, tenants, slots_libres, slots_ocupados, version, latida_en
 FROM app_bank_nodes
@@ -470,6 +477,35 @@ class NodoStore:
             conn.commit()
             return bool(resultado_ejecucion.rowcount)
 
+    def reportar_progreso(
+        self,
+        tenant: str,
+        node_id: str,
+        job_id: str,
+        paso: str,
+        pct: int,
+        *,
+        ahora: datetime | None = None,
+    ) -> bool:
+        """Actualiza `resultado_json.progreso` mientras el job sigue `ejecutando`."""
+        from sqlalchemy import text
+
+        instante = ahora or _ahora()
+        payload = {"progreso": {"paso": paso, "pct": max(0, min(100, int(pct)))}}
+        with self._motor().connect() as conn:
+            resultado_ejecucion = conn.execute(
+                text(_SQL_PROGRESO),
+                {
+                    "tenant": tenant,
+                    "job_id": job_id,
+                    "node_id": node_id,
+                    "resultado_json": _json(payload),
+                    "now": instante,
+                },
+            )
+            conn.commit()
+            return bool(resultado_ejecucion.rowcount)
+
     # --- barrido ---
 
     def rescatar_vencidos(self, *, ahora: datetime | None = None) -> int:
@@ -566,6 +602,14 @@ class ResultadoIn(BaseModel):
     error_codigo: str | None = Field(default=None, max_length=64)
 
 
+class ProgresoIn(BaseModel):
+    """Progreso intermedio del scrape publicado por el agente."""
+
+    node_id: str = Field(min_length=1, max_length=64)
+    paso: str = Field(min_length=1, max_length=64)
+    pct: int = Field(ge=0, le=100)
+
+
 def exigir_token(x_node_token: str | None = Header(default=None)) -> None:
     """Autentica al agente con el secreto compartido (falla cerrado)."""
     esperado = os.environ.get(ENV_TOKEN_NODO, "").strip()
@@ -646,6 +690,25 @@ def liberar_lock(
     """Suelta el candado al terminar (con o sin resultado)."""
     tienda.liberar_lock(body.tenant, body.node_id)
     return {"ok": True}
+
+
+@router.post("/jobs/{job_id}/progress")
+def publicar_progreso(
+    job_id: str,
+    body: ProgresoIn,
+    tenant: str,
+    tienda: NodoStore = Depends(get_nodo_store),
+    _: None = Depends(exigir_token),
+) -> dict[str, Any]:
+    """Publica progreso intermedio mientras el nodo raspa el portal."""
+    aplicado = tienda.reportar_progreso(
+        tenant,
+        body.node_id,
+        job_id,
+        body.paso,
+        body.pct,
+    )
+    return {"ok": bool(aplicado)}
 
 
 @router.post("/jobs/{job_id}/result")

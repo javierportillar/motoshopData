@@ -253,6 +253,23 @@ def test_publicar_sesion_cerrada_devuelve_el_job_a_la_cola(
     assert store.publicados == [("masvital", "pc-1", "j-1", "en_cola")]
 
 
+def test_publicar_progreso_en_ejecucion(
+    app_control: tuple[TestClient, StoreFalso], token: str
+) -> None:
+    cliente, store = app_control
+    store.reportar_progreso = lambda tenant, node_id, job_id, paso, pct: (
+        store.publicados.append((tenant, node_id, job_id, f"{paso}:{pct}")) or True
+    )
+    resp = cliente.post(
+        "/api/erp/bank/node/jobs/j-1/progress?tenant=masvital",
+        json={"node_id": "pc-1", "paso": "cuenta_abierta", "pct": 65},
+        headers={"X-Node-Token": token},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"ok": True}
+    assert store.publicados[-1] == ("masvital", "pc-1", "j-1", "cuenta_abierta:65")
+
+
 # --- SQL real (sólo con base) ---------------------------------------------
 
 

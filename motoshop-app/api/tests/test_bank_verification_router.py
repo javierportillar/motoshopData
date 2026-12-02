@@ -510,3 +510,18 @@ def test_post_verificaciones_mismo_valor_en_dos_dias_son_dos_jobs(
     assert hoy_job.json()["job_id"] != ayer_job.json()["job_id"]
     assert len(jobs.jobs) == 2
     assert len(despachados) == 2
+
+
+def test_get_verificacion_incluye_no_store_cache_control(tmp_path: Path) -> None:
+    jobs = FakeVerificationJobStore()
+    client = _cliente(tmp_path, jobs=jobs, config=_config_nodo(tmp_path))
+    headers = _headers("ger14", "gerente", ("erp-cash",))
+    creado = client.post(
+        "/api/erp/bank/verificaciones",
+        json={"modo": "pago", "valor": "30000.00"},
+        headers=headers,
+    )
+    job_id = creado.json()["job_id"]
+    res = client.get(f"/api/erp/bank/verificaciones/{job_id}", headers=headers)
+    assert res.status_code == 200
+    assert "no-store" in res.headers.get("cache-control", "")

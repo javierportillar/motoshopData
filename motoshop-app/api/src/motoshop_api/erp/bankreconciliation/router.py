@@ -38,7 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from motoshop_api.auth.users import User
@@ -268,10 +268,13 @@ def crear_verificacion(
 @router.get("/bank/verificaciones/{job_id}")
 def leer_verificacion(
     job_id: str,
+    response: Response,
     tenant: Tenant = Depends(require_erp_tenant),
     jobs: VerificationJobStore = Depends(get_verification_job_store),
 ) -> dict:
     """Estado del job: lo sondea el front hasta que llega a un estado final."""
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
     job = jobs.get_job(tenant.id, job_id)
     if job is None:
         raise HTTPException(
