@@ -114,9 +114,9 @@ MOTIVO_PERFIL_DENTRO_DEL_REPO = "perfil_dentro_del_repo"
 #: (dos tenants sobre el mismo perfil NO pueden raspar a la vez).
 NOMBRE_LOCK = ".banco-sesion.lock"
 
-#: Granularidad de los sondeos del portal. Antes era 1 s: en una espera de 6 s
-#: se perdían hasta 6 s sólo por el muestreo.
-SONDEO_S = 0.3
+#: Granularidad de los sondeos del portal. Reducido a 0.15 s para detectar
+#: cambios de pantalla sin desperdiciar tiempo en esperas fijas.
+SONDEO_S = 0.15
 
 #: Prefijo de la marca de la corrida anterior. La marca es **por tenant**:
 #: el intervalo mínimo acota las corridas *de un nodo* (un tenant), no las de
@@ -857,8 +857,11 @@ class BankScraper:
         """
         limite = time.monotonic() + timeout
         etiquetas: list[str] = []
+        intento = 0
         while time.monotonic() < limite:
-            self._responder_inactividad(session)
+            if intento % 5 == 0:
+                self._responder_inactividad(session)
+            intento += 1
             etiquetas = session.tarjetas_de_cuenta()
             if self._buscar_etiqueta(etiquetas, config.account_label) is not None:
                 return etiquetas
@@ -964,12 +967,19 @@ class BankScraper:
         """
         limite = time.monotonic() + timeout
         filas = session.filas_de_movimientos()
+        intento = 0
         while time.monotonic() < limite and not filas:
-            self._responder_inactividad(session)
-            self._verificar_antibot(session)
+            if intento % 5 == 0:
+                self._revisar_pantalla_segura(session)
+            intento += 1
             time.sleep(SONDEO_S)
             filas = session.filas_de_movimientos()
         return filas
+
+    def _revisar_pantalla_segura(self, session: PortalSession) -> None:
+        """Verifica en una sola lectura de texto si hay modal de inactividad o antibot."""
+        self._responder_inactividad(session)
+        self._verificar_antibot(session)
 
     def _responder_inactividad(self, session: PortalSession) -> None:
         """Contesta el modal de inactividad del portal, si aparece.
@@ -1326,10 +1336,10 @@ class PlaywrightPortalSession:
         """
         campo_usuario = self._localizar(self._spec("login_usuario"))
         self._llamar(campo_usuario.click)
-        self._llamar(campo_usuario.press_sequentially, usuario, delay=40)
+        self._llamar(campo_usuario.press_sequentially, usuario, delay=20)
         campo_clave = self._localizar(self._spec("login_clave"))
         self._llamar(campo_clave.click)
-        self._llamar(campo_clave.press_sequentially, clave, delay=50)
+        self._llamar(campo_clave.press_sequentially, clave, delay=25)
 
     def enviar_formulario(self) -> None:
         """Envía el formulario que esté en pantalla (login o código)."""
@@ -1510,19 +1520,15 @@ class PlaywrightPortalSession:
     def _intentar_cerrar_sesion_banco(self) -> None:
         """Intenta hacer clic en Salir/Cerrar sesión en el portal para evitar sesión zombi."""
         try:
-            for selector in (
-                "a:has-text('Salir')",
-                "button:has-text('Salir')",
-                "a:has-text('Cerrar sesión')",
-                "button:has-text('Cerrar sesión')",
-                "a:has-text('Cerrar sesion')",
-                "button:has-text('Cerrar sesion')",
-            ):
-                btn = self._pagina.locator(selector)
-                if btn.count() > 0 and btn.first.is_visible():
-                    btn.first.click(timeout=1500)
-                    time.sleep(0.5)
-                    return
+            selector = (
+                "a:has-text('Salir'), button:has-text('Salir'), "
+                "a:has-text('Cerrar sesión'), button:has-text('Cerrar sesión'), "
+                "a:has-text('Cerrar sesion'), button:has-text('Cerrar sesion')"
+            )
+            btn = self._pagina.locator(selector)
+            if btn.count() > 0 and btn.first.is_visible():
+                btn.first.click(timeout=1000)
+                time.sleep(0.2)
         except Exception:
             pass
 
