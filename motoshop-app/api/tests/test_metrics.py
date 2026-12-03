@@ -366,3 +366,80 @@ class TestMetricsAuthenticated:
         assert len(inv.pagos) == 2
         assert inv.valor_transferencia == 118000.0
         assert inv.pagos[1].es_transferencia is True
+
+    def test_duckdb_segmenta_pagos_mixtos_en_mensual_caja_e_historico(self, tmp_path, monkeypatch) -> None:
+        """Ventas mixtas con SIN_COD en cabecera se segmentan por forma de pago en Mensual, Caja e Histórico."""
+        from datetime import date as date_cls
+
+        import duckdb
+        from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
+
+        db_file = tmp_path / "mixed.duckdb"
+        con = duckdb.connect(str(db_file))
+        con.execute("""
+            CREATE TABLE silver_fact_ventas (
+                num_documento VARCHAR,
+                cod_clase VARCHAR,
+                prefijo VARCHAR,
+                fecha_documento_ts TIMESTAMP,
+                business_date DATE,
+                nombre_cliente VARCHAR,
+                nombre_vendedor VARCHAR,
+                cod_formapago VARCHAR,
+                total_factura DOUBLE,
+                estado_documento VARCHAR
+            )
+        """)
+        con.execute("""
+            CREATE TABLE silver_fact_ventas_pagos (
+                num_documento VARCHAR,
+                cod_clase VARCHAR,
+                cod_formapago VARCHAR,
+                valor DOUBLE,
+                referencia VARCHAR,
+                business_date DATE,
+                num_item INTEGER,
+                estado VARCHAR
+            )
+        """)
+        hoy = date_cls.today().strftime("%Y-%m-%d")
+        mes = hoy[:7]
+        con.execute(f"""
+            INSERT INTO silver_fact_ventas VALUES
+                ('100', 'FVP', 'FVP', TIMESTAMP '{hoy} 10:00:00', DATE '{hoy}', 'Ana', 'V1', 'SIN_COD', 75000.0, 'B'),
+                ('101', 'FVP', 'FVP', TIMESTAMP '{hoy} 11:00:00', DATE '{hoy}', 'Luis', 'V1', 'F01', 25000.0, 'B')
+        """)
+        con.execute(f"""
+            INSERT INTO silver_fact_ventas_pagos VALUES
+                ('100', 'FVP', 'F01', 50000.0, '', DATE '{hoy}', 1, 'B'),
+                ('100', 'FVP', 'F05', 25000.0, 'REF1', DATE '{hoy}', 2, 'B'),
+                ('101', 'FVP', 'F01', 25000.0, '', DATE '{hoy}', 1, 'B')
+        """)
+        con.close()
+
+        monkeypatch.setattr("motoshop_api.metrics.repo_duckdb._bootstrap_duckdb_from_r2", lambda *a, **kw: None)
+        repo = DuckDBMetricsRepo(db_path=db_file, tenant="motoshop")
+
+        # 1. Segmentación mensual: no debe quedar SIN_COD; F01=75000, F05=25000
+        rows_mes = repo._segment_month_payment_rows(mes)
+        by_cod_mes = {r["cod_formapago"]: r for r in rows_mes}
+        assert "SIN_COD" not in by_cod_mes
+        assert by_cod_mes["F01"]["total_ventas"] == 75000.0
+        assert by_cod_mes["F01"]["num_facturas"] == 2
+        assert by_cod_mes["F05"]["total_ventas"] == 25000.0
+        assert by_cod_mes["F05"]["num_facturas"] == 1
+
+        # 2. Cierre de caja: total_facturas=2 (no 3), factura mixta trae sus 2 pagos
+        cierre = repo.get_cash_closure(hoy)
+        assert cierre["total_facturas"] == 2
+        assert cierre["total_dia"] == 100000.0
+        fac_mixta = next(f for f in cierre["facturas"] if f["num_documento"] == "100")
+        assert len(fac_mixta["pagos"]) == 2
+        assert {p["cod_formapago"] for p in fac_mixta["pagos"]} == {"F01", "F05"}
+
+        # 3. Tendencia histórica: usa silver_fact_ventas_pagos y no SIN_COD
+        hist = repo.get_payments_history(12)
+        cods_hist = {f["cod_formapago"] for f in hist["formas_pago"]}
+        assert cods_hist == {"F01", "F05"}
+        assert hist["series"][-1]["total"] == 100000.0
+        repo.close()

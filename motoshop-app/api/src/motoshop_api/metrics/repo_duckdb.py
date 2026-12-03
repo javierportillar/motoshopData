@@ -3614,7 +3614,11 @@ class DuckDBMetricsRepo:
                         formas_rows = [
                             {
                                 "cod_formapago": str(r["cod_formapago"]),
-                                "nombre": str(r["nombre"]) or _formapago_label(str(r["cod_formapago"])),
+                                "nombre": (
+                                    _FORMAPAGO_LABELS.get(str(r["cod_formapago"]))
+                                    or str(r["nombre"])
+                                    or _formapago_label(str(r["cod_formapago"]))
+                                ),
                                 "total_ventas": float(r["total_ventas"] or 0),
                                 "num_facturas": int(r["num_facturas"] or 0),
                             }
@@ -3759,21 +3763,8 @@ class DuckDBMetricsRepo:
                 "porcentaje": pct,
             })
 
-        # 4. Formas de pago del mes
-        formas_rows = self._query(
-            """
-            SELECT
-                COALESCE(NULLIF(TRIM(cod_formapago), ''), 'SIN_COD') AS cod_formapago,
-                ROUND(SUM(total_factura), 2) AS total_ventas,
-                COUNT(*) AS num_facturas
-            FROM silver_fact_ventas
-            WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
-            GROUP BY cod_formapago
-            ORDER BY total_ventas DESC
-            """,
-            [month],
-        )
+        # 4. Formas de pago del mes (desglose real por detapago / silver_fact_ventas_pagos)
+        formas_rows = self._segment_month_payment_rows(month)
         formas_pago = []
         for f in formas_rows:
             tv = float(f["total_ventas"] or 0)
@@ -3996,8 +3987,66 @@ class DuckDBMetricsRepo:
 
         invoices = list(invoices_map.values())
 
-        # V1.35: Desglose real de métodos de pago por factura (detapago de sgHermes / silver_fact_ventas_pagos).
-        # Permite diferenciar con precisión cuánto se pagó en efectivo y cuánto por transferencia (pago mixto).
+        pagos_por_factura = self._get_day_payments_by_invoice(
+            date,
+            expected_keys={(inv["num_documento"], inv["cod_clase"]) for inv in invoices},
+        )
+
+        # Totales de factura: costo, ganancia y total
+        for inv in invoices:
+            # Si la cabecera no traia total (o venia 0), usar la suma del
+            # detalle como total de la factura. Asi nunca queda en $0 cuando
+            # el header esta incompleto.
+            suma_detalle = round(sum(it["total_detalle"] for it in inv["items"]), 2)
+            if not inv.pop("_total_header_presente", True) or inv["total"] <= 0:
+                inv["total"] = suma_detalle
+            inv_costo = sum(it["costo_total"] for it in inv["items"] if it["costo_total"] > 0)
+            inv["costo_total"] = round(inv_costo, 2)
+            inv["ganancia"] = round(inv["total"] - inv_costo, 2) if inv_costo > 0 else None
+            inv["margen_pct"] = round((inv["total"] - inv_costo) / inv["total"] * 100, 1) if inv_costo > 0 and inv["total"] > 0 else None
+
+            k = (inv["num_documento"], inv["cod_clase"])
+            det_pagos = pagos_por_factura.get(k, [])
+            if not det_pagos:
+                cod = inv["cod_formapago"]
+                lbl = inv["nombre_formapago"]
+                es_tf = _es_forma_transferencia(cod, lbl)
+                det_pagos = [{
+                    "cod_formapago": cod,
+                    "nombre_formapago": lbl,
+                    "valor": inv["total"],
+                    "referencia": None,
+                    "es_transferencia": es_tf,
+                }]
+            inv["pagos"] = det_pagos
+            tf_pagos = [p for p in det_pagos if p["es_transferencia"]]
+            inv["valor_transferencia"] = (
+                round(sum(float(p["valor"] or 0) for p in tf_pagos), 2)
+                if tf_pagos
+                else None
+            )
+
+        # Resumen para mostrar arriba
+        total_dia = sum(inv["total"] for inv in invoices)
+        total_items = sum(len(inv["items"]) for inv in invoices)
+        total_costo = sum(inv["costo_total"] for inv in invoices)
+
+        return {
+            "date": date,
+            "total_facturas": len(invoices),
+            "total_dia": round(total_dia, 2),
+            "total_costo": round(total_costo, 2),
+            "total_ganancia": round(total_dia - total_costo, 2) if total_costo > 0 else None,
+            "total_items": total_items,
+            "invoices": invoices,
+        }
+
+    def _get_day_payments_by_invoice(
+        self,
+        date: str,
+        expected_keys: set[tuple[str, str]] | None = None,
+    ) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Desglose real de pagos por factura (silver_fact_ventas_pagos con fallback a detapago MySQL)."""
         pagos_por_factura: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
         try:
@@ -4031,10 +4080,16 @@ class DuckDBMetricsRepo:
         except Exception:
             pass
 
-        if not pagos_por_factura:
+        missing_keys = (
+            {k for k in expected_keys if k not in pagos_por_factura}
+            if expected_keys is not None
+            else None
+        )
+        if not pagos_por_factura or (missing_keys is not None and len(missing_keys) > 0):
             try:
                 from motoshop_api.db.engine import get_engine
                 from sqlalchemy import text
+
                 sql_detapago = text(
                     """
                     SELECT
@@ -4055,8 +4110,11 @@ class DuckDBMetricsRepo:
                     filas_mysql = conn.execute(sql_detapago, {"fecha": date}).mappings().all()
                     for p in filas_mysql:
                         k = (str(p["num_documento"]), str(p["cod_clase"]))
+                        if missing_keys is not None and k not in missing_keys and k in pagos_por_factura:
+                            continue
                         cod = str(p["cod_formapago"])
-                        lbl = str(p["nombre_formapago"]) or _formapago_label(cod)
+                        raw_lbl = str(p["nombre_formapago"] or "").strip()
+                        lbl = _FORMAPAGO_LABELS.get(cod) or raw_lbl or _formapago_label(cod)
                         es_tf = _es_forma_transferencia(cod, lbl)
                         pagos_por_factura.setdefault(k, []).append({
                             "cod_formapago": cod,
@@ -4068,50 +4126,124 @@ class DuckDBMetricsRepo:
             except Exception:
                 pass
 
-        # Totales de factura: costo, ganancia y total
+        return pagos_por_factura
+
+    def _query_mysql_detapago_range(
+        self, start_date: str, end_date: str | None = None
+    ) -> dict[tuple[str, str], list[tuple[str, float]]]:
+        """Consulta detapago en MySQL para un rango de fechas y agrupa por (num_documento, cod_clase)."""
+        out: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        try:
+            from motoshop_api.db.engine import get_engine
+            from sqlalchemy import text
+
+            where_end = "AND d.fecdoc < :end_date" if end_date else ""
+            sql = text(
+                f"""
+                SELECT
+                    TRIM(d.numnum) AS num_documento,
+                    TRIM(d.codclas) AS cod_clase,
+                    COALESCE(NULLIF(TRIM(d.codpag), ''), 'SIN_COD') AS cod_formapago,
+                    d.valpag AS valor
+                FROM detapago d
+                WHERE d.fecdoc >= :start_date
+                  {where_end}
+                  AND d.estado != 'A'
+                """
+            )
+            params: dict[str, Any] = {"start_date": start_date}
+            if end_date:
+                params["end_date"] = end_date
+            with get_engine().connect() as conn:
+                for r in conn.execute(sql, params).mappings().all():
+                    k = (str(r["num_documento"]), str(r["cod_clase"]))
+                    out.setdefault(k, []).append(
+                        (str(r["cod_formapago"]), float(r["valor"] or 0))
+                    )
+        except Exception:
+            pass
+        return out
+
+    def _segment_month_payment_rows(self, month: str) -> list[dict[str, Any]]:
+        """Desglosa formas de pago de un mes usando silver_fact_ventas_pagos + detapago MySQL para no sincronizadas."""
+        invoices = self._query(
+            """
+            SELECT
+                TRIM(num_documento) AS num_documento,
+                TRIM(cod_clase) AS cod_clase,
+                COALESCE(NULLIF(TRIM(cod_formapago), ''), 'SIN_COD') AS cod_formapago,
+                ROUND(total_factura, 2) AS total_factura
+            FROM silver_fact_ventas
+            WHERE STRFTIME(business_date, '%Y-%m') = ?
+              AND estado_documento != 'A'
+            """,
+            [month],
+        )
+        if not invoices:
+            return []
+
+        pagos_sync: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        try:
+            rows = self._query(
+                """
+                SELECT
+                    TRIM(num_documento) AS num_documento,
+                    TRIM(cod_clase) AS cod_clase,
+                    COALESCE(NULLIF(TRIM(cod_formapago), ''), 'SIN_COD') AS cod_formapago,
+                    CAST(valor AS DOUBLE) AS valor
+                FROM silver_fact_ventas_pagos
+                WHERE STRFTIME(business_date, '%Y-%m') = ?
+                  AND estado != 'A'
+                """,
+                [month],
+            )
+            for r in rows:
+                k = (str(r["num_documento"]), str(r["cod_clase"]))
+                pagos_sync.setdefault(k, []).append(
+                    (str(r["cod_formapago"]), float(r["valor"] or 0))
+                )
+        except Exception:
+            pass
+
+        missing = [
+            inv for inv in invoices
+            if (str(inv["num_documento"]), str(inv["cod_clase"])) not in pagos_sync
+        ]
+        mysql_pagos: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        if missing:
+            year_s, mon_s = month.split("-")
+            year_i, mon_i = int(year_s), int(mon_s)
+            start_d = f"{year_i:04d}-{mon_i:02d}-01"
+            end_d = (
+                f"{year_i + 1:04d}-01-01"
+                if mon_i == 12
+                else f"{year_i:04d}-{mon_i + 1:02d}-01"
+            )
+            mysql_pagos = self._query_mysql_detapago_range(start_d, end_d)
+
+        totals_by_cod: dict[str, float] = {}
+        docs_by_cod: dict[str, set[tuple[str, str]]] = {}
         for inv in invoices:
-            # Si la cabecera no traia total (o venia 0), usar la suma del
-            # detalle como total de la factura. Asi nunca queda en $0 cuando
-            # el header esta incompleto.
-            suma_detalle = round(sum(it["total_detalle"] for it in inv["items"]), 2)
-            if not inv.pop("_total_header_presente", True) or inv["total"] <= 0:
-                inv["total"] = suma_detalle
-            inv_costo = sum(it["costo_total"] for it in inv["items"] if it["costo_total"] > 0)
-            inv["costo_total"] = round(inv_costo, 2)
-            inv["ganancia"] = round(inv["total"] - inv_costo, 2) if inv_costo > 0 else None
-            inv["margen_pct"] = round((inv["total"] - inv_costo) / inv["total"] * 100, 1) if inv_costo > 0 and inv["total"] > 0 else None
+            k = (str(inv["num_documento"]), str(inv["cod_clase"]))
+            lines = pagos_sync.get(k) or mysql_pagos.get(k)
+            if not lines:
+                lines = [(str(inv["cod_formapago"]), float(inv["total_factura"] or 0))]
+            for cod, val in lines:
+                totals_by_cod[cod] = totals_by_cod.get(cod, 0.0) + val
+                docs_by_cod.setdefault(cod, set()).add(k)
 
-            k = (inv["num_documento"], inv["cod_clase"])
-            det_pagos = pagos_por_factura.get(k, [])
-            if not det_pagos:
-                cod = inv["cod_formapago"]
-                lbl = inv["nombre_formapago"]
-                es_tf = _es_forma_transferencia(cod, lbl)
-                det_pagos = [{
+        return sorted(
+            [
+                {
                     "cod_formapago": cod,
-                    "nombre_formapago": lbl,
-                    "valor": inv["total"],
-                    "referencia": None,
-                    "es_transferencia": es_tf,
-                }]
-            inv["pagos"] = det_pagos
-            tf_pago = next((p for p in det_pagos if p["es_transferencia"]), None)
-            inv["valor_transferencia"] = tf_pago["valor"] if tf_pago else None
-
-        # Resumen para mostrar arriba
-        total_dia = sum(inv["total"] for inv in invoices)
-        total_items = sum(len(inv["items"]) for inv in invoices)
-        total_costo = sum(inv["costo_total"] for inv in invoices)
-
-        return {
-            "date": date,
-            "total_facturas": len(invoices),
-            "total_dia": round(total_dia, 2),
-            "total_costo": round(total_costo, 2),
-            "total_ganancia": round(total_dia - total_costo, 2) if total_costo > 0 else None,
-            "total_items": total_items,
-            "invoices": invoices,
-        }
+                    "total_ventas": round(tv, 2),
+                    "num_facturas": len(docs_by_cod.get(cod, set())),
+                }
+                for cod, tv in totals_by_cod.items()
+            ],
+            key=lambda x: x["total_ventas"],
+            reverse=True,
+        )
 
     # ── Cash Closure (V1.9.1 — cierre de caja del dia) ───────────────────
 
@@ -4220,11 +4352,12 @@ class DuckDBMetricsRepo:
                 "porcentaje": pct,
             })
 
-        # 2. Lista completa de facturas del dia
+        # 2. Lista completa de facturas del dia (con pagos desglosados)
         facturas_rows = self._query(
             """
             SELECT
-                num_documento,
+                TRIM(num_documento) AS num_documento,
+                TRIM(COALESCE(cod_clase, '')) AS cod_clase,
                 prefijo,
                 fecha_documento_ts,
                 COALESCE(NULLIF(TRIM(nombre_cliente), ''), 'Consumidor final') AS cliente,
@@ -4238,19 +4371,46 @@ class DuckDBMetricsRepo:
             """,
             [date],
         )
+        pagos_por_factura = self._get_day_payments_by_invoice(
+            date,
+            expected_keys={(str(f["num_documento"]), str(f["cod_clase"])) for f in facturas_rows},
+        )
         facturas = []
         for f in facturas_rows:
             ts = f["fecha_documento_ts"]
             hora_str = ts.strftime("%H:%M") if hasattr(ts, "strftime") else (str(ts)[11:16] if ts else "")
+            num_doc = str(f["num_documento"])
+            cod_cls = str(f["cod_clase"])
+            cod_fp = str(f["cod_formapago"])
+            total_inv = float(f["total"] or 0)
+            det_pagos = pagos_por_factura.get((num_doc, cod_cls), [])
+            if not det_pagos:
+                lbl = _formapago_label(cod_fp)
+                det_pagos = [{
+                    "cod_formapago": cod_fp,
+                    "nombre_formapago": lbl,
+                    "valor": total_inv,
+                    "referencia": None,
+                    "es_transferencia": _es_forma_transferencia(cod_fp, lbl),
+                }]
+            if len(det_pagos) > 1:
+                nombre_fp = " + ".join(p["nombre_formapago"] for p in det_pagos)
+            elif cod_fp == "SIN_COD" and det_pagos:
+                cod_fp = det_pagos[0]["cod_formapago"]
+                nombre_fp = det_pagos[0]["nombre_formapago"]
+            else:
+                nombre_fp = _formapago_label(cod_fp)
             facturas.append({
-                "num_documento": f["num_documento"],
+                "num_documento": num_doc,
+                "cod_clase": cod_cls,
                 "prefijo": f["prefijo"],
                 "hora": hora_str,
                 "cliente": f["cliente"],
                 "vendedor": f["vendedor"],
-                "cod_formapago": f["cod_formapago"],
-                "nombre_formapago": _formapago_label(f["cod_formapago"]),
-                "total": float(f["total"] or 0),
+                "cod_formapago": cod_fp,
+                "nombre_formapago": nombre_fp,
+                "total": total_inv,
+                "pagos": det_pagos,
             })
 
         # 3. Top 5 facturas grandes del dia
@@ -4259,13 +4419,103 @@ class DuckDBMetricsRepo:
         return {
             "date": date,
             "total_dia": round(total_dia, 2),
-            "total_facturas": total_facturas_dia,
+            "total_facturas": len(facturas) if facturas else total_facturas_dia,
             "formas_pago": formas_pago,
             "facturas": facturas,
             "top_facturas_grandes": top_grandes,
         }
 
     # ── Payments History (V1.9.1 — tendencia historica formas de pago) ───
+
+    def _get_history_payment_rows(self, months_int: int) -> list[dict[str, Any]]:
+        """Serie mensual segmentada desde silver_fact_ventas_pagos + fallback/detapago para no sincronizadas."""
+        try:
+            synced_rows = self._query(
+                f"""
+                SELECT
+                    STRFTIME(p.business_date, '%Y-%m') AS mes,
+                    COALESCE(NULLIF(TRIM(p.cod_formapago), ''), 'SIN_COD') AS cod_formapago,
+                    ROUND(SUM(CAST(p.valor AS DOUBLE)), 2) AS total_ventas,
+                    COUNT(DISTINCT TRIM(p.num_documento) || '-' || TRIM(p.cod_clase)) AS num_facturas
+                FROM silver_fact_ventas_pagos p
+                WHERE p.business_date >= (CURRENT_DATE - INTERVAL '{months_int}' MONTH)
+                  AND p.estado != 'A'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM silver_fact_ventas v
+                      WHERE TRIM(v.num_documento) = TRIM(p.num_documento)
+                        AND TRIM(v.cod_clase) = TRIM(p.cod_clase)
+                        AND v.estado_documento = 'A'
+                  )
+                GROUP BY mes, p.cod_formapago
+                """,
+                [],
+            )
+            missing_rows = self._query(
+                f"""
+                SELECT
+                    STRFTIME(v.business_date, '%Y-%m') AS mes,
+                    CAST(v.business_date AS VARCHAR) AS bdate,
+                    TRIM(v.num_documento) AS num_documento,
+                    TRIM(v.cod_clase) AS cod_clase,
+                    COALESCE(NULLIF(TRIM(v.cod_formapago), ''), 'SIN_COD') AS cod_formapago,
+                    ROUND(v.total_factura, 2) AS total_factura
+                FROM silver_fact_ventas v
+                WHERE v.business_date >= (CURRENT_DATE - INTERVAL '{months_int}' MONTH)
+                  AND v.estado_documento != 'A'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM silver_fact_ventas_pagos p
+                      WHERE TRIM(p.num_documento) = TRIM(v.num_documento)
+                        AND TRIM(p.cod_clase) = TRIM(v.cod_clase)
+                        AND p.estado != 'A'
+                  )
+                """,
+                [],
+            )
+        except Exception:
+            return self._query(
+                f"""
+                SELECT
+                    STRFTIME(business_date, '%Y-%m') AS mes,
+                    COALESCE(NULLIF(TRIM(cod_formapago), ''), 'SIN_COD') AS cod_formapago,
+                    ROUND(SUM(total_factura), 2) AS total_ventas,
+                    COUNT(*) AS num_facturas
+                FROM silver_fact_ventas
+                WHERE business_date >= (CURRENT_DATE - INTERVAL '{months_int}' MONTH)
+                  AND estado_documento != 'A'
+                GROUP BY mes, cod_formapago
+                ORDER BY mes, total_ventas DESC
+                """,
+                [],
+            )
+
+        agg: dict[tuple[str, str], float] = {}
+        for r in synced_rows:
+            key = (str(r["mes"]), str(r["cod_formapago"]))
+            agg[key] = agg.get(key, 0.0) + float(r["total_ventas"] or 0)
+
+        mysql_recent: dict[tuple[str, str], list[tuple[str, float]]] = {}
+        if missing_rows:
+            recent_dates = sorted({str(r["bdate"])[:10] for r in missing_rows if r.get("bdate")})
+            if recent_dates:
+                # Consultar MySQL solo desde la fecha más reciente con brecha (acotado a últimos 7 días)
+                cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+                query_start = max(recent_dates[0], cutoff)
+                mysql_recent = self._query_mysql_detapago_range(query_start)
+
+        for r in missing_rows:
+            mes = str(r["mes"])
+            inv_k = (str(r["num_documento"]), str(r["cod_clase"]))
+            lines = mysql_recent.get(inv_k)
+            if not lines:
+                lines = [(str(r["cod_formapago"]), float(r["total_factura"] or 0))]
+            for cod, val in lines:
+                key = (mes, cod)
+                agg[key] = agg.get(key, 0.0) + val
+
+        return [
+            {"mes": mes, "cod_formapago": cod, "total_ventas": round(tv, 2)}
+            for (mes, cod), tv in sorted(agg.items(), key=lambda item: (item[0][0], -item[1]))
+        ]
 
     def get_payments_history(self, months: int = 12) -> dict:
         """Tendencia mensual de cada forma de pago en los ultimos N meses.
@@ -4276,26 +4526,11 @@ class DuckDBMetricsRepo:
           - mix_seis_meses_atras: % de cada forma hace 6 meses (para
             comparativa de variacion)
         """
-        from datetime import datetime, timedelta
         # months es int seguro, lo embebemos inline (DuckDB no acepta param en INTERVAL)
         months_int = max(1, min(int(months), 36))
 
-        # Serie temporal
-        serie_rows = self._query(
-            f"""
-            SELECT
-                STRFTIME(business_date, '%Y-%m') AS mes,
-                COALESCE(NULLIF(TRIM(cod_formapago), ''), 'SIN_COD') AS cod_formapago,
-                ROUND(SUM(total_factura), 2) AS total_ventas,
-                COUNT(*) AS num_facturas
-            FROM silver_fact_ventas
-            WHERE business_date >= (CURRENT_DATE - INTERVAL '{months_int}' MONTH)
-              AND estado_documento != 'A'
-            GROUP BY mes, cod_formapago
-            ORDER BY mes, total_ventas DESC
-            """,
-            [],
-        )
+        # Serie temporal (desglose real por silver_fact_ventas_pagos + fallback)
+        serie_rows = self._get_history_payment_rows(months_int)
 
         # Pivot a {month: {cod_formapago: total}}
         meses_dict = {}

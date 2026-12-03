@@ -211,9 +211,18 @@ class CashClosureFormaPago(BaseModel):
     porcentaje: float
 
 
+class DayInvoicePayment(BaseModel):
+    cod_formapago: str
+    nombre_formapago: str
+    valor: float
+    referencia: str | None = None
+    es_transferencia: bool = False
+
+
 class CashClosureFactura(BaseModel):
     """Factura individual del cierre."""
     num_documento: str
+    cod_clase: str = ""
     prefijo: str | None = None
     hora: str  # HH:MM
     cliente: str
@@ -221,6 +230,7 @@ class CashClosureFactura(BaseModel):
     cod_formapago: str
     nombre_formapago: str
     total: float
+    pagos: list[DayInvoicePayment] = []
 
 
 class CashClosureResponse(BaseModel):
@@ -291,14 +301,6 @@ class InvoiceItem(BaseModel):
     ganancia: float | None = None
     margen_pct: float | None = None
     cod_bodega: str | None = None
-
-
-class DayInvoicePayment(BaseModel):
-    cod_formapago: str
-    nombre_formapago: str
-    valor: float
-    referencia: str | None = None
-    es_transferencia: bool = False
 
 
 class DayInvoice(BaseModel):
