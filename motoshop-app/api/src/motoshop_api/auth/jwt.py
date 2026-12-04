@@ -42,6 +42,7 @@ def decode_token(token: str) -> dict | None:
             token,
             settings.jwt_secret,
             algorithms=[settings.jwt_algorithm],
+            leeway=timedelta(seconds=60),
         )
     except jwt.ExpiredSignatureError:
         return None

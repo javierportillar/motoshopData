@@ -70,3 +70,25 @@ def test_refresh_returns_token_with_tenants_allowed(client, fake_users) -> None:
     payload = decode_token(new_access)
     assert payload is not None
     assert "tenants_allowed" in payload
+
+
+def test_decode_token_tolerates_clock_skew_in_iat() -> None:
+    """Tokens emitidos por otro nodo con reloj adelantado hasta 60s deben ser válidos."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    token = pyjwt.encode(
+        {
+            "sub": "admin",
+            "role": "admin",
+            "tenants_allowed": ["motoshop", "masvital"],
+            "type": "access",
+            "iat": now + timedelta(seconds=20),
+            "exp": now + timedelta(minutes=15),
+        },
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
+    payload = decode_token(token)
+    assert payload is not None
+    assert payload["sub"] == "admin"
