@@ -1336,10 +1336,19 @@ class PlaywrightPortalSession:
         """
         campo_usuario = self._localizar(self._spec("login_usuario"))
         self._llamar(campo_usuario.click)
-        self._llamar(campo_usuario.press_sequentially, usuario, delay=20)
+        try:
+            if str(campo_usuario.input_value() or ""):
+                self._llamar(campo_usuario.press, "Control+a")
+                self._llamar(campo_usuario.press, "Backspace")
+        except Exception:
+            pass
+        self._llamar(campo_usuario.press_sequentially, usuario, delay=45)
         campo_clave = self._localizar(self._spec("login_clave"))
         self._llamar(campo_clave.click)
-        self._llamar(campo_clave.press_sequentially, clave, delay=25)
+        self._llamar(campo_clave.press_sequentially, clave, delay=60)
+        with contextlib.suppress(Exception):
+            campo_clave.press("Tab")
+        time.sleep(0.25)
 
     def enviar_formulario(self) -> None:
         """Envía el formulario que esté en pantalla (login o código)."""
@@ -1347,7 +1356,7 @@ class PlaywrightPortalSession:
             boton = self._localizar(self._spec("otp_enviar"))
         else:
             boton = self._localizar(self._spec("login_enviar"))
-        self._llamar(boton.click)
+        self._llamar(boton.first.click)
 
     def hay_codigo_otp(self) -> bool:
         """¿El portal pide un código de un solo uso?"""
