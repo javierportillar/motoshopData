@@ -754,8 +754,12 @@ class BankScraper:
         session.ir_a_autenticacion()
         avisar("escribiendo_credenciales", 25)
         session.escribir_credenciales(entrada.username, entrada.password)
+        if hasattr(session, "esperar_boton_login_habilitado") and not session.esperar_boton_login_habilitado():
+            self._log.warning("login_button deshabilitado tras primer tipeo; reintentando tipeo")
+            session.escribir_credenciales(entrada.username, entrada.password)
         avisar("validando_acceso", 35)
         session.enviar_formulario()
+        avisar("confirmando_acceso", 40)
 
         if not self._esperar_ingreso_o_otp(session):
             if self._texto_indica(session, MARCAS_CREDENCIAL_INVALIDA):
@@ -1321,6 +1325,15 @@ class PlaywrightPortalSession:
 
     # --- autenticación ---
 
+    def _limpiar_campo(self, campo: Any) -> None:
+        """Limpia un campo por teclado real si el perfil persistente dejó autofill."""
+        try:
+            if str(campo.input_value() or ""):
+                self._llamar(campo.press, "Control+a")
+                self._llamar(campo.press, "Backspace")
+        except Exception:
+            pass
+
     def escribir_credenciales(self, usuario: str, clave: str) -> None:
         """Escribe usuario y contraseña con **eventos de teclado reales**.
 
@@ -1336,19 +1349,28 @@ class PlaywrightPortalSession:
         """
         campo_usuario = self._localizar(self._spec("login_usuario"))
         self._llamar(campo_usuario.click)
-        try:
-            if str(campo_usuario.input_value() or ""):
-                self._llamar(campo_usuario.press, "Control+a")
-                self._llamar(campo_usuario.press, "Backspace")
-        except Exception:
-            pass
+        self._limpiar_campo(campo_usuario)
         self._llamar(campo_usuario.press_sequentially, usuario, delay=45)
         campo_clave = self._localizar(self._spec("login_clave"))
         self._llamar(campo_clave.click)
+        self._limpiar_campo(campo_clave)
         self._llamar(campo_clave.press_sequentially, clave, delay=60)
         with contextlib.suppress(Exception):
             campo_clave.press("Tab")
         time.sleep(0.25)
+
+    def esperar_boton_login_habilitado(self, timeout_s: float = 2.5) -> bool:
+        """Espera brevemente a que Angular habilite el botón de inicio de sesión."""
+        boton = self._localizar(self._spec("login_enviar"))
+        limite = time.monotonic() + timeout_s
+        while time.monotonic() < limite:
+            try:
+                if boton.count() > 0 and boton.first.is_enabled():
+                    return True
+            except Exception:
+                pass
+            time.sleep(SONDEO_S)
+        return False
 
     def enviar_formulario(self) -> None:
         """Envía el formulario que esté en pantalla (login o código)."""
