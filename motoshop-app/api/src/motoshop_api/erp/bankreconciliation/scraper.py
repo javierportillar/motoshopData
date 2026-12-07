@@ -45,6 +45,12 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
+from motoshop_api.erp.bankreconciliation.diagnostico import (
+    CorridaDiagnostico,
+    capturar_snapshot_dom,
+    obtener_logger_scraper,
+    sanitizar_url_path,
+)
 from motoshop_api.erp.bankreconciliation.node_config import (
     CODIGO_ANTIBOT,
     CODIGO_CREDENCIAL_AUSENTE,
@@ -632,7 +638,8 @@ class BankScraper:
         self._contrato = contrato
         self._pedir_codigo = pedir_codigo or _pedir_codigo_en_consola
         self._reloj = reloj or (lambda: datetime.datetime.now())
-        self._log = logger or logging.getLogger(__name__)
+        self._log = logger or obtener_logger_scraper(__name__)
+        self.ultima_traza: dict[str, Any] | None = None
 
     # --- API pública ---
 
@@ -657,6 +664,7 @@ class BankScraper:
             BankScrapeError: si el portal falla; el error lleva un código
                 estable y **no** deja movimientos parciales.
         """
+        self.ultima_traza = None
         with acquire_session_slot(config, reloj=self._reloj) as slot:
             return self._raspar(config, slot, on_progress)
 
@@ -668,39 +676,101 @@ class BankScraper:
         slot: SessionSlot,
         on_progress: Callable[[str, int], None] | None = None,
     ) -> ScrapeResult:
+        traza = CorridaDiagnostico(tenant=config.tenant)
+        self._log.info(
+            "Iniciando scrape [%s] ventana=%s..%s",
+            config.tenant,
+            config.window_start.isoformat(),
+            config.window_end.isoformat(),
+        )
+
         def avisar(paso: str, pct: int) -> None:
-            """El progreso es cosmético: nunca puede romper el scrape."""
+            """Registra etapa en la traza y notifica al callback de progreso."""
+            paso_traza = traza.marcar(paso)
+            self._log.info(
+                "Scraper [%s] paso=%s (%d%%) [%d ms]",
+                config.tenant,
+                paso,
+                pct,
+                paso_traza.duracion_ms,
+            )
             if on_progress is None:
                 return
             with contextlib.suppress(Exception):
                 on_progress(paso, pct)
 
-        entrada = self._credencial(config)
-        avisar("credencial_lista", 10)
-        session = self._session_factory(config)
+        session: PortalSession | None = None
         try:
+            traza.iniciar_paso("credencial")
+            entrada = self._credencial(config)
+            traza._secretos = (entrada.username, entrada.password)
+            avisar("credencial_lista", 10)
+            traza.iniciar_paso("abrir_navegador")
+            session = self._session_factory(config)
             avisar("navegador_abierto", 20)
-            self._autenticar(session, entrada, on_progress=avisar)
+            self._autenticar(session, entrada, on_progress=avisar, traza=traza)
             avisar("sesion_iniciada", 45)
+            traza.iniciar_paso("ir_a_home")
             self._ir_a_home(session)
             avisar("buscando_cuenta", 55)
             # Orden real del portal (verificado en vivo): desde el home se abre
             # la cuenta por su etiqueta y DESPUÉS se pulsa la pestaña
             # "Movimientos". Navegar por URL a una ruta profunda reinicia la SPA
             # y rompe la sesión.
+            traza.iniciar_paso("abrir_cuenta")
             cuenta = self._abrir_cuenta(session, config)
             avisar("cuenta_abierta", 65)
+            traza.iniciar_paso("abrir_movimientos")
             session.ir_a_movimientos()
             avisar("cargando_movimientos", 75)
+            traza.iniciar_paso("leer_movimientos")
             movimientos, paginas = self._leer_movimientos(session, config, cuenta)
             avisar("movimientos_leidos", 85)
+        except BankScrapeError as exc:
+            page = getattr(session, "_pagina", None)
+            traza.registrar_fallo(codigo=exc.codigo, exc=exc, page=page)
+            reporte = traza.finalizar(estado="fallido")
+            self.ultima_traza = reporte
+            self._log.warning(
+                "Scrape [%s] FALLO en paso=%s codigo=%s tipo=%s total=%d ms detalle=%s dom=%s",
+                config.tenant,
+                reporte.get("paso_final"),
+                exc.codigo,
+                reporte.get("error_tipo"),
+                reporte.get("duracion_total_ms", 0),
+                reporte.get("error_detalle"),
+                reporte.get("dom_snapshot"),
+            )
+            raise
+        except Exception as exc:
+            page = getattr(session, "_pagina", None)
+            traza.registrar_fallo(codigo=CODIGO_PORTAL_NO_DISPONIBLE, exc=exc, page=page)
+            reporte = traza.finalizar(estado="fallido")
+            self.ultima_traza = reporte
+            self._log.warning(
+                "Scrape [%s] EXCEPCION en paso=%s tipo=%s total=%d ms detalle=%s",
+                config.tenant,
+                reporte.get("paso_final"),
+                reporte.get("error_tipo"),
+                reporte.get("duracion_total_ms", 0),
+                reporte.get("error_detalle"),
+            )
+            raise
         finally:
-            with contextlib.suppress(Exception):
-                session.cerrar()
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    session.cerrar()
 
+        reporte = traza.finalizar(
+            estado="ok",
+            movimientos_leidos=len(movimientos),
+            paginas_leidas=paginas,
+        )
+        self.ultima_traza = reporte
         self._log.info(
-            "Scrape del nodo '%s' terminado: cuenta '%s', %d páginas, %d movimientos.",
+            "Scrape del nodo '%s' terminado en %d ms: cuenta '%s', %d páginas, %d movimientos.",
             config.tenant,
+            reporte["duracion_total_ms"],
             cuenta,
             paginas,
             len(movimientos),
@@ -744,6 +814,7 @@ class BankScraper:
         session: PortalSession,
         entrada: Entry,
         on_progress: Callable[[str, int], None] | None = None,
+        traza: CorridaDiagnostico | None = None,
     ) -> None:
         """Entra al portal y resuelve el código de un solo uso si lo pide."""
         def avisar(paso: str, pct: int) -> None:
@@ -751,15 +822,59 @@ class BankScraper:
                 with contextlib.suppress(Exception):
                     on_progress(paso, pct)
 
+        def hito(paso: str, detalle: dict[str, Any] | None = None, *, estado: str = "ok") -> None:
+            if traza is not None:
+                registro = traza.marcar(paso, estado=estado, detalle=detalle)
+                self._log.info(
+                    "Auth paso=%s [%d ms] detalle=%s",
+                    paso,
+                    registro.duracion_ms,
+                    registro.detalle or "-",
+                )
+
+        def _url_segura() -> str:
+            if hasattr(session, "url_actual"):
+                with contextlib.suppress(Exception):
+                    return sanitizar_url_path(session.url_actual())
+            return ""
+
+        if traza is not None:
+            traza.iniciar_paso("ir_a_autenticacion")
         session.ir_a_autenticacion()
+        hito("ir_a_autenticacion", {"url_path": _url_segura()})
         avisar("escribiendo_credenciales", 25)
+        if traza is not None:
+            traza.iniciar_paso("escribiendo_credenciales")
         session.escribir_credenciales(entrada.username, entrada.password)
         if hasattr(session, "esperar_boton_login_habilitado") and not session.esperar_boton_login_habilitado():
-            self._log.warning("login_button deshabilitado tras primer tipeo; reintentando tipeo")
+            snapshot = capturar_snapshot_dom(getattr(session, "_pagina", None))
+            self._log.warning(
+                "login_button deshabilitado tras primer tipeo; reintentando tipeo dom=%s",
+                snapshot,
+            )
+            hito("boton_login_deshabilitado_reintento", snapshot, estado="retry")
             session.escribir_credenciales(entrada.username, entrada.password)
+            if not session.esperar_boton_login_habilitado():
+                snapshot_reintento = capturar_snapshot_dom(getattr(session, "_pagina", None))
+                self._log.warning(
+                    "login_button sigue deshabilitado tras segundo tipeo dom=%s",
+                    snapshot_reintento,
+                )
+                hito("boton_login_sigue_deshabilitado", snapshot_reintento, estado="warn")
         avisar("validando_acceso", 35)
+        if traza is not None:
+            traza.iniciar_paso("enviar_login")
         session.enviar_formulario()
+        hito(
+            "enviar_login",
+            {
+                "url_path": _url_segura(),
+                "estrategia": getattr(session, "ultima_estrategia", None),
+            },
+        )
         avisar("confirmando_acceso", 40)
+        if traza is not None:
+            traza.iniciar_paso("esperar_ingreso_o_otp")
 
         if not self._esperar_ingreso_o_otp(session):
             if self._texto_indica(session, MARCAS_CREDENCIAL_INVALIDA):
@@ -1279,6 +1394,7 @@ class PlaywrightPortalSession:
         self._pagina = pagina
         self._contrato = contrato
         self._base_url = base_url.rstrip("/")
+        self.ultima_estrategia: str | None = None
 
     def _spec(self, nombre: str) -> Any:
         """Devuelve un selector del contrato.
@@ -1602,27 +1718,30 @@ class PlaywrightPortalSession:
     def _localizar(self, spec: LocatorSpec, raiz: Any | None = None) -> Any:
         """Primer localizador que encuentra algo (rol → texto → etiqueta → CSS)."""
         base = raiz if raiz is not None else self._pagina
-        candidatos: list[Any] = []
+        candidatos: list[tuple[str, Any]] = []
         if spec.rol and spec.nombre:
-            candidatos.append(base.get_by_role(spec.rol, name=spec.nombre))
+            candidatos.append(("rol_nombre", base.get_by_role(spec.rol, name=spec.nombre)))
         if spec.rol and not spec.nombre:
-            candidatos.append(base.get_by_role(spec.rol))
+            candidatos.append(("rol", base.get_by_role(spec.rol)))
         if spec.texto:
-            candidatos.append(base.get_by_text(spec.texto, exact=True))
+            candidatos.append(("texto", base.get_by_text(spec.texto, exact=True)))
         if spec.etiqueta:
-            candidatos.append(base.get_by_label(spec.etiqueta))
+            candidatos.append(("etiqueta", base.get_by_label(spec.etiqueta)))
         if spec.testid:
-            candidatos.append(base.get_by_test_id(spec.testid))
+            candidatos.append(("testid", base.get_by_test_id(spec.testid)))
         if spec.css:
-            candidatos.append(base.locator(spec.css))
-        for locator in candidatos:
-            if locator.count() > 0:
+            candidatos.append(("css", base.locator(spec.css)))
+        for estrategia, locator in candidatos:
+            total = locator.count()
+            if total > 0:
+                self.ultima_estrategia = f"{estrategia}(count={total})"
                 return locator
         # Ninguno coincidió: se devuelve el **último** candidato (el CSS, que
         # es el más específico) y no el primero. Devolver el primero dejaba
         # cada operación esperando el timeout de Playwright sobre un elemento
         # que no existe, en vez de fallar rápido con un error claro.
-        return candidatos[-1] if candidatos else base.locator("body")
+        self.ultima_estrategia = f"{candidatos[-1][0] if candidatos else 'body'}(count=0)"
+        return candidatos[-1][1] if candidatos else base.locator("body")
 
     @staticmethod
     def _llamar(accion: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

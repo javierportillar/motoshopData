@@ -28,6 +28,12 @@ import traceback
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from motoshop_api.erp.bankreconciliation.diagnostico import (
+    CorridaDiagnostico,
+    obtener_logger_scraper,
+    registrar_corrida,
+    sanitizar_texto_error,
+)
 from motoshop_api.erp.bankreconciliation.jobs import (
     EstadoJob,
     VerificationJob,
@@ -302,7 +308,7 @@ class BankVerificationWorker:
         self._reloj = reloj or (lambda: datetime.datetime.now())
         self._esperar = esperar or time.sleep
         self._facturas = facturas or _factura_erp
-        self._log = logger or logging.getLogger(__name__)
+        self._log = logger or obtener_logger_scraper(__name__)
         self._nodo = nodo or os.environ.get(ENV_NODO) or config.tenant
         self._pedir_codigo = pedir_codigo or _pedir_codigo_en_consola
         self._job_actual: VerificationJob | None = None
@@ -355,26 +361,96 @@ class BankVerificationWorker:
                     if 0 <= segundos_desde_scrape < config.min_interval_seconds:
                         resultado = cached
 
-            if resultado is None:
+            diagnostico_corrida: dict[str, Any] | None = None
+            if resultado is not None:
+                diagnostico_corrida = {
+                    "job_id": job.job_id,
+                    "tenant": job.tenant,
+                    "iniciado_en": self._reloj().isoformat(),
+                    "estado": "ok_cache",
+                    "paso_final": "movimientos_recientes",
+                    "duracion_total_ms": 0,
+                    "pasos": [{"paso": "cache_scrape", "duracion_ms": 0, "estado": "ok"}],
+                    "movimientos_leidos": len(resultado.movimientos),
+                    "paginas_leidas": resultado.paginas,
+                }
+            else:
                 resultado = self._raspar(job)
                 self._recordar_scrape(job.tenant, resultado)
+                traza = getattr(self._scraper, "ultima_traza", None)
+                if isinstance(traza, dict):
+                    diagnostico_corrida = {**traza, "job_id": job.job_id}
+                else:
+                    diagnostico_corrida = CorridaDiagnostico(
+                        tenant=job.tenant, job_id=job.job_id
+                    ).finalizar(
+                        estado="ok",
+                        movimientos_leidos=len(resultado.movimientos),
+                        paginas_leidas=resultado.paginas,
+                    )
+            registrar_corrida(job.tenant, diagnostico_corrida)
         except BankScrapeError as exc:
-            # Sólo el código estable: el mensaje del portal puede traer datos
-            # de la sesión y no puede viajar al job.
-            self._log.warning("Job de verificación fallido: %s", exc.codigo)
+            # Sólo el código estable + traza estructural sin secretos.
+            traza = getattr(self._scraper, "ultima_traza", None)
+            if isinstance(traza, dict):
+                diagnostico_fallo = {**traza, "job_id": job.job_id}
+            else:
+                causa = exc.__cause__ or exc
+                diagnostico_fallo = {
+                    "job_id": job.job_id,
+                    "tenant": job.tenant,
+                    "iniciado_en": self._reloj().isoformat(),
+                    "estado": "fallido",
+                    "paso_final": "desconocido",
+                    "duracion_total_ms": 0,
+                    "pasos": [],
+                    "error_codigo": exc.codigo,
+                    "error_tipo": type(causa).__name__,
+                    "error_detalle": sanitizar_texto_error(str(exc)),
+                }
+            registrar_corrida(job.tenant, diagnostico_fallo)
+            self._log.warning(
+                "Job de verificación fallido %s: codigo=%s paso=%s tipo=%s total=%s ms detalle=%s",
+                job.job_id,
+                exc.codigo,
+                diagnostico_fallo.get("paso_final"),
+                diagnostico_fallo.get("error_tipo"),
+                diagnostico_fallo.get("duracion_total_ms"),
+                diagnostico_fallo.get("error_detalle"),
+            )
             if os.environ.get("BANK_LOG_CAUSA", "").strip() == "1":
-                # Diagnostico local (apagado por defecto): el detalle queda solo
-                # en el log del nodo, nunca en el job ni en la API.
-                self._log.warning("Causa del fallo %s: %s", job.job_id, exc)
                 self._log.warning(
-                    "Traza del fallo %s:\n%s", job.job_id, traceback.format_exc()
+                    "Traza completa del fallo %s:\n%s", job.job_id, traceback.format_exc()
                 )
-            self._actualizar(job, EstadoJob.FALLIDO, error_codigo=exc.codigo)
+            self._actualizar(
+                job,
+                EstadoJob.FALLIDO,
+                resultado={"diagnostico": diagnostico_fallo},
+                error_codigo=exc.codigo,
+            )
             return
         except SessionSlotError as exc:
             # Otra corrida en curso o intervalo mínimo: el nodo no entra.
-            self._log.warning("Job de verificación sin turno de sesión: %s", exc.motivo)
-            self._actualizar(job, EstadoJob.FALLIDO, error_codigo=exc.motivo)
+            diagnostico_slot = {
+                "job_id": job.job_id,
+                "tenant": job.tenant,
+                "iniciado_en": self._reloj().isoformat(),
+                "estado": "fallido",
+                "paso_final": "turno_sesion",
+                "duracion_total_ms": 0,
+                "pasos": [],
+                "error_codigo": exc.motivo,
+                "error_tipo": "SessionSlotError",
+                "error_detalle": sanitizar_texto_error(str(exc)),
+            }
+            registrar_corrida(job.tenant, diagnostico_slot)
+            self._log.warning("Job de verificación sin turno de sesión %s: %s", job.job_id, exc.motivo)
+            self._actualizar(
+                job,
+                EstadoJob.FALLIDO,
+                resultado={"diagnostico": diagnostico_slot},
+                error_codigo=exc.motivo,
+            )
             return
         finally:
             self._job_actual = None
@@ -399,7 +475,9 @@ class BankVerificationWorker:
         self._actualizar(
             job,
             _estado_del_job(coincidencia),
-            resultado=self._resultado_json(job, resultado, coincidencia),
+            resultado=self._resultado_json(
+                job, resultado, coincidencia, diagnostico=diagnostico_corrida
+            ),
         )
 
     # --- implementación ---
@@ -460,9 +538,16 @@ class BankVerificationWorker:
                 )
                 if not reintentable:
                     raise
+                traza_intento = getattr(self._scraper, "ultima_traza", None)
+                if isinstance(traza_intento, dict):
+                    registrar_corrida(
+                        job.tenant,
+                        {**traza_intento, "job_id": job.job_id, "estado": "reintentado"},
+                    )
                 self._log.warning(
-                    "El portal no respondio (job %s); reintento %d/%d en %.0f s",
+                    "El portal no respondio (job %s, paso=%s); reintento %d/%d en %.0f s",
                     job.job_id,
+                    (traza_intento or {}).get("paso_final") if isinstance(traza_intento, dict) else "desconocido",
                     intento_portal,
                     REINTENTOS_PORTAL,
                     ESPERA_REINTENTO_SEG,
@@ -585,6 +670,8 @@ class BankVerificationWorker:
         job: VerificationJob,
         resultado: ScrapeResult,
         coincidencia: ValueMatch,
+        *,
+        diagnostico: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Lo que se persiste en `resultado_json`: ventana, nodo e ingesta.
 
@@ -630,6 +717,8 @@ class BankVerificationWorker:
             # Sólo cuando es ambiguo: la lista completa para que el operador
             # elija. `candidatos` (el número) se conserva como estaba.
             payload["candidatos_detalle"] = detalle
+        if diagnostico is not None:
+            payload["diagnostico"] = diagnostico
         return payload
 
     def _datos_factura(self, factura_id: str) -> dict[str, str]:

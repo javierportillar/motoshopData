@@ -42,6 +42,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from motoshop_api.auth.users import User
+from motoshop_api.erp.bankreconciliation.diagnostico import obtener_diagnostico
 from motoshop_api.erp.bankreconciliation.jobs import (
     ESTADOS_TERMINALES,
     VerificationJob,
@@ -533,6 +534,18 @@ def sync_status(
             else None
         ),
     }
+
+
+@router.get("/bank/diagnostico")
+def bank_diagnostico(
+    limit: Annotated[int, Query(ge=1, le=30)] = 15,
+    tenant: Tenant = Depends(require_erp_tenant),
+) -> dict:
+    """Traza estructural de las últimas corridas del scraper y tiempos por etapa.
+
+    Nunca incluye credenciales, OTP, tokens ni datos personales del cliente.
+    """
+    return obtener_diagnostico(tenant.id, limite=limit)
 
 
 @router.post("/bank/reconciliation/{movimiento_id}/apply")
