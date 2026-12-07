@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 _MAX_CORRIDAS_POR_TENANT = 30
 _MAX_PASOS_POR_CORRIDA = 40
-_MAX_TEXTO_ERROR = 240
+_MAX_TEXTO_ERROR = 700
 _LOG_DIR = Path("logs")
 _LOG_FILE = _LOG_DIR / "bank_scraper.log"
 _LOGGER_BASE = "motoshop_api.erp.bankreconciliation"
@@ -94,8 +94,12 @@ def sanitizar_texto_error(
     """Redacta posibles secretos, tokens y numeros largos antes de loguear o exponer."""
     if texto is None:
         return ""
-    primera_linea = str(texto).strip().splitlines()[0] if str(texto).strip() else ""
-    limpio = primera_linea
+    lineas = [
+        linea.strip()
+        for linea in str(texto).strip().splitlines()
+        if linea.strip()
+    ]
+    limpio = " | ".join(lineas[:8])
     for secreto in secretos:
         if secreto and len(secreto) >= 3:
             limpio = limpio.replace(secreto, "[REDACTED]")
@@ -152,13 +156,14 @@ def capturar_snapshot_dom(page: Any) -> dict[str, Any]:
 
 
 def _inspeccionar_botones(locator_fn: Callable[[str], Any]) -> list[dict[str, Any]]:
-    """Lee texto corto, visibilidad y estado disabled de los primeros botones visibles."""
-    resumen: list[dict[str, Any]] = []
+    """Lista botones visibles primero y hasta algunos ocultos, sin leer valores sensibles."""
+    visibles: list[dict[str, Any]] = []
+    ocultos: list[dict[str, Any]] = []
     try:
         loc = locator_fn("button")
-        total = min(int(loc.count()), 6)
+        total = min(int(loc.count()), 25)
     except Exception:
-        return resumen
+        return visibles
 
     for idx in range(total):
         try:
@@ -167,16 +172,18 @@ def _inspeccionar_botones(locator_fn: Callable[[str], Any]) -> list[dict[str, An
             disabled = bool(_llamar_sin_romper_fakes(item.is_disabled, timeout=500))
             texto_raw = _llamar_sin_romper_fakes(item.inner_text, timeout=500)
             texto = sanitizar_texto_error(texto_raw, max_len=40)
-            resumen.append(
-                {
-                    "text": texto,
-                    "visible": visible,
-                    "disabled": disabled,
-                }
-            )
+            entrada = {
+                "text": texto,
+                "visible": visible,
+                "disabled": disabled,
+            }
+            if visible:
+                visibles.append(entrada)
+            elif len(ocultos) < 4:
+                ocultos.append(entrada)
         except Exception:
             continue
-    return resumen
+    return (visibles + ocultos)[:8]
 
 
 @dataclass(slots=True)

@@ -729,6 +729,21 @@ class BankScraper:
         except BankScrapeError as exc:
             page = getattr(session, "_pagina", None)
             traza.registrar_fallo(codigo=exc.codigo, exc=exc, page=page)
+            click_info = getattr(session, "ultimo_click_info", None)
+            tiempos_auth = getattr(session, "ultimo_tiempos_auth", None)
+            extras: list[str] = []
+            if isinstance(click_info, dict):
+                traza.dom_snapshot["click_info"] = click_info
+                extras.append("click: " + " ".join(f"{k}={v}" for k, v in click_info.items()))
+            if isinstance(tiempos_auth, dict):
+                extras.append("teclado: " + " ".join(f"{k}={v}" for k, v in tiempos_auth.items()))
+            if extras:
+                sufijo = " || ".join(extras)
+                traza.error_detalle = (
+                    f"{traza.error_detalle} || {sufijo}"
+                    if traza.error_detalle
+                    else sufijo
+                )[:700]
             reporte = traza.finalizar(estado="fallido")
             self.ultima_traza = reporte
             self._log.warning(
@@ -862,6 +877,9 @@ class BankScraper:
                 )
                 hito("boton_login_sigue_deshabilitado", snapshot_reintento, estado="warn")
         avisar("validando_acceso", 35)
+        tiempos_teclado = getattr(session, "ultimo_tiempos_auth", None)
+        if isinstance(tiempos_teclado, dict):
+            hito("tiempos_teclado", tiempos_teclado)
         if traza is not None:
             traza.iniciar_paso("enviar_login")
         session.enviar_formulario()
@@ -1395,6 +1413,8 @@ class PlaywrightPortalSession:
         self._contrato = contrato
         self._base_url = base_url.rstrip("/")
         self.ultima_estrategia: str | None = None
+        self.ultimo_tiempos_auth: dict[str, int] | None = None
+        self.ultimo_click_info: dict[str, Any] | None = None
 
     def _spec(self, nombre: str) -> Any:
         """Devuelve un selector del contrato.
@@ -1463,17 +1483,28 @@ class PlaywrightPortalSession:
         El campo de clave **nunca** se vuelve a leer: su valor visible es la
         máscara (`●●●●`), no el secreto.
         """
+        t0 = time.monotonic()
         campo_usuario = self._localizar(self._spec("login_usuario"))
         self._llamar(campo_usuario.click)
+        t_u_click = time.monotonic()
         self._limpiar_campo(campo_usuario)
         self._llamar(campo_usuario.press_sequentially, usuario, delay=45)
+        t_u_type = time.monotonic()
         campo_clave = self._localizar(self._spec("login_clave"))
         self._llamar(campo_clave.click)
+        t_p_click = time.monotonic()
         self._limpiar_campo(campo_clave)
         self._llamar(campo_clave.press_sequentially, clave, delay=60)
         with contextlib.suppress(Exception):
             campo_clave.press("Tab")
         time.sleep(0.25)
+        t_fin = time.monotonic()
+        self.ultimo_tiempos_auth = {
+            "click_u_ms": int((t_u_click - t0) * 1000),
+            "type_u_ms": int((t_u_type - t_u_click) * 1000),
+            "click_p_ms": int((t_p_click - t_u_type) * 1000),
+            "type_p_ms": int((t_fin - t_p_click) * 1000),
+        }
 
     def esperar_boton_login_habilitado(self, timeout_s: float = 2.5) -> bool:
         """Espera brevemente a que Angular habilite el botón de inicio de sesión."""
@@ -1490,10 +1521,37 @@ class PlaywrightPortalSession:
 
     def enviar_formulario(self) -> None:
         """Envía el formulario que esté en pantalla (login o código)."""
-        if self.hay_codigo_otp():
+        otp = self.hay_codigo_otp()
+        if otp:
             boton = self._localizar(self._spec("otp_enviar"))
         else:
             boton = self._localizar(self._spec("login_enviar"))
+        info: dict[str, Any] = {
+            "otp": otp,
+            "estrategia": getattr(self, "ultima_estrategia", None),
+        }
+        try:
+            cnt = int(boton.count())
+            info["count"] = cnt
+            if cnt > 0:
+                info["vis"] = bool(boton.first.is_visible())
+                info["en"] = bool(boton.first.is_enabled())
+                if hasattr(boton.first, "evaluate"):
+                    hit = boton.first.evaluate(
+                        """el => {
+                            const r = el.getBoundingClientRect();
+                            const cx = r.left + r.width / 2;
+                            const cy = r.top + r.height / 2;
+                            const top = document.elementFromPoint(cx, cy);
+                            return (top ? top.tagName + '.' + (top.className || '').toString().slice(0, 40) : 'none')
+                                + '|same=' + (top === el || el.contains(top))
+                                + '|dis=' + el.hasAttribute('disabled');
+                        }"""
+                    )
+                    info["hit"] = str(hit)[:120]
+        except Exception:
+            pass
+        self.ultimo_click_info = info
         self._llamar(boton.first.click)
 
     def hay_codigo_otp(self) -> bool:
