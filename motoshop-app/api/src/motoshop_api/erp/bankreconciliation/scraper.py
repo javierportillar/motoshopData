@@ -737,6 +737,9 @@ class BankScraper:
                 extras.append("click: " + " ".join(f"{k}={v}" for k, v in click_info.items()))
             if isinstance(tiempos_auth, dict):
                 extras.append("teclado: " + " ".join(f"{k}={v}" for k, v in tiempos_auth.items()))
+            alertas = traza.dom_snapshot.get("alertas")
+            if isinstance(alertas, list) and alertas:
+                extras.append("alertas: " + " / ".join(str(a) for a in alertas[:2]))
             if extras:
                 sufijo = " || ".join(extras)
                 traza.error_detalle = (
@@ -982,20 +985,25 @@ class BankScraper:
     def _abrir_cuenta(self, session: PortalSession, config: NodeConfig) -> str:
         """Abre la cuenta **por etiqueta** y devuelve la etiqueta leída."""
         etiquetas = self._esperar_cuentas(session, config)
+        if not etiquetas:
+            raise BankScrapeError(
+                CODIGO_PORTAL_NO_DISPONIBLE,
+                "el portal abrió /home pero no cargó tarjetas de cuenta a tiempo",
+            )
         elegida = self._buscar_etiqueta(etiquetas, config.account_label)
         if elegida is None:
             raise BankScrapeError(
                 CODIGO_CUENTA_NO_ENCONTRADA,
                 (
                     f"la etiqueta de cuenta '{config.account_label}' no está en la "
-                    "sesión del portal: no se leyó ninguna otra cuenta"
+                    f"sesión del portal (vistas={len(etiquetas)})"
                 ),
             )
         session.abrir_cuenta(elegida)
         return elegida
 
     def _esperar_cuentas(
-        self, session: PortalSession, config: NodeConfig, timeout: float = 45.0
+        self, session: PortalSession, config: NodeConfig, timeout: float = 25.0
     ) -> list[str]:
         """Espera a que el home renderice las cuentas.
 
@@ -1013,7 +1021,7 @@ class BankScraper:
             if etiquetas:
                 # Hay cuentas pero no la del tenant: no se espera más.
                 return etiquetas
-            if intento > 0 and intento % 6 == 0:
+            if intento > 0 and intento % 10 == 0:
                 self._responder_inactividad(session)
             intento += 1
             time.sleep(SONDEO_S)

@@ -149,10 +149,38 @@ def capturar_snapshot_dom(page: Any) -> dict[str, Any]:
             botones = _inspeccionar_botones(locator_fn)
             if botones:
                 snapshot["botones"] = botones
+            alertas = _inspeccionar_alertas(locator_fn)
+            if alertas:
+                snapshot["alertas"] = alertas
     except Exception:
         pass
 
     return snapshot
+
+
+def _inspeccionar_alertas(locator_fn: Callable[[str], Any]) -> list[str]:
+    """Lee textos cortos y visibles de alertas o encabezados (sanitizados sin PII)."""
+    encontrados: list[str] = []
+    try:
+        loc = locator_fn("[role='alert'], [role='alertdialog'], h1, h2")
+        total = min(int(loc.count()), 10)
+    except Exception:
+        return encontrados
+
+    for idx in range(total):
+        try:
+            item = loc.nth(idx)
+            if not _llamar_sin_romper_fakes(item.is_visible, timeout=300):
+                continue
+            texto_raw = _llamar_sin_romper_fakes(item.inner_text, timeout=300)
+            texto = sanitizar_texto_error(texto_raw, max_len=120)
+            if texto and texto not in encontrados:
+                encontrados.append(texto)
+            if len(encontrados) >= 3:
+                break
+        except Exception:
+            continue
+    return encontrados
 
 
 def _inspeccionar_botones(locator_fn: Callable[[str], Any]) -> list[dict[str, Any]]:

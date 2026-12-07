@@ -375,7 +375,7 @@ def test_snapshot_dom_prioriza_botones_visibles_sobre_ocultos() -> None:
                 ocultos = [_Item(f"oculto-{i}", False) for i in range(12)]
                 ocultos.append(_Item("Iniciar sesión", True))
                 return _Buttons(ocultos)
-            return _Buttons([])
+            return _Buttons([_Item("No pudimos cargar tus productos", True)])
 
     snap = capturar_snapshot_dom(_PageMuchosOcultos())
     assert snap["botones"][0] == {
@@ -383,3 +383,30 @@ def test_snapshot_dom_prioriza_botones_visibles_sobre_ocultos() -> None:
         "visible": True,
         "disabled": False,
     }
+    assert snap["alertas"] == ["No pudimos cargar tus productos"]
+
+
+def test_home_sin_tarjetas_reporta_portal_no_disponible(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from motoshop_api.erp.bankreconciliation import scraper as scraper_mod
+
+    config = _config_nodo(tmp_path)
+    scraper = BankScraper(vault=_VaultFalso("u", "p"))
+
+    class _SessionHomeVacio:
+        def tarjetas_de_cuenta(self) -> list[str]:
+            return []
+
+        def responder_inactividad(self) -> bool:
+            return False
+
+    monkeypatch.setattr(scraper_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        scraper,
+        "_esperar_cuentas",
+        lambda _s, _c, timeout=0.0: [],
+    )
+
+    with pytest.raises(BankScrapeError) as exc_info:
+        scraper._abrir_cuenta(_SessionHomeVacio(), config)  # type: ignore[arg-type]
+
+    assert exc_info.value.codigo == "portal_no_disponible"
