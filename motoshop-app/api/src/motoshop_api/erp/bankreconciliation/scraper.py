@@ -1555,23 +1555,35 @@ class PlaywrightPortalSession:
             if cnt > 0:
                 info["vis"] = bool(boton.first.is_visible())
                 info["en"] = self._esta_habilitado(boton.first, 400)
-                if hasattr(boton.first, "evaluate"):
-                    hit = boton.first.evaluate(
-                        """el => {
-                            const r = el.getBoundingClientRect();
-                            const cx = r.left + r.width / 2;
-                            const cy = r.top + r.height / 2;
-                            const top = document.elementFromPoint(cx, cy);
-                            return (top ? top.tagName + '.' + (top.className || '').toString().slice(0, 40) : 'none')
-                                + '|same=' + (top === el || el.contains(top))
-                                + '|dis=' + el.hasAttribute('disabled');
-                        }"""
-                    )
-                    info["hit"] = str(hit)[:120]
+                hit = self._hit_test(boton.first)
+                if hit:
+                    info["hit"] = hit
         except Exception:
             pass
         self.ultimo_click_info = info
         self._click_acotado(boton.first, timeout_ms)
+
+    @staticmethod
+    def _hit_test(objetivo: Any) -> str | None:
+        """Inspecciona qué elemento recibe el clic en el centro de `objetivo` (sin PII)."""
+        if not hasattr(objetivo, "evaluate"):
+            return None
+        try:
+            hit = objetivo.evaluate(
+                """el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return 'empty_rect';
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const top = document.elementFromPoint(cx, cy);
+                    return (top ? top.tagName + '.' + (top.className || '').toString().slice(0, 40) : 'none')
+                        + '|same=' + (top === el || el.contains(top))
+                        + '|dis=' + el.hasAttribute('disabled');
+                }"""
+            )
+            return str(hit)[:120]
+        except Exception:
+            return None
 
     @staticmethod
     def _esta_habilitado(objetivo: Any, timeout_ms: int = 400) -> bool:
@@ -1662,20 +1674,62 @@ class PlaywrightPortalSession:
 
     def abrir_cuenta(self, etiqueta: str) -> None:
         """Abre la cuenta con esa etiqueta (nunca por posición)."""
-        for elemento in self._llamar(self._localizar(self._spec("account_card_label")).all):
-            texto = str(self._llamar(elemento.inner_text) or "").strip()
-            if texto != etiqueta:
-                continue
+        elementos = self._llamar(self._localizar(self._spec("account_card_label")).all)
+        objetivo = " ".join(etiqueta.split()).casefold()
+        coincidencias = 0
+        ultimo_error: str | None = None
+        ultimo_hit: str | None = None
+        visibles_omitidos = 0
+
+        for elemento in elementos:
             try:
-                self._click_acotado(elemento, 5_000)
-                return
-            except BankScrapeError:
-                # La etiqueta aparece más de una vez (por ejemplo, el nombre del
-                # producto y el de la cuenta): se prueba con la siguiente.
+                if hasattr(elemento, "is_visible") and not elemento.is_visible():
+                    visibles_omitidos += 1
+                    continue
+            except Exception:
+                pass
+            try:
+                raw_texto = elemento.inner_text(timeout=1_000)
+            except TypeError:
+                raw_texto = self._llamar(elemento.inner_text)
+            except Exception as exc:
+                ultimo_error = f"inner_text:{type(exc).__name__}"
                 continue
+            texto = " ".join(str(raw_texto or "").split())
+            if texto.casefold() != objetivo:
+                continue
+            coincidencias += 1
+            ultimo_hit = self._hit_test(elemento) or ultimo_hit
+            try:
+                self._click_acotado(elemento, 3_000)
+                self.ultimo_click_info = {
+                    "spec": "account_card_label",
+                    "total_all": len(elementos),
+                    "coincidencias": coincidencias,
+                    "ocultos": visibles_omitidos,
+                    **({"hit": ultimo_hit} if ultimo_hit else {}),
+                }
+                return
+            except BankScrapeError as exc:
+                ultimo_error = str(exc)
+                continue
+
+        self.ultimo_click_info = {
+            "spec": "account_card_label",
+            "total_all": len(elementos),
+            "coincidencias": coincidencias,
+            "ocultos": visibles_omitidos,
+            **({"hit": ultimo_hit} if ultimo_hit else {}),
+            **({"click_err": ultimo_error[:160]} if ultimo_error else {}),
+        }
+        if coincidencias > 0:
+            raise BankScrapeError(
+                CODIGO_PORTAL_NO_DISPONIBLE,
+                f"la cuenta '{etiqueta}' ({coincidencias} nodos) no respondió al clic: {ultimo_error}",
+            )
         raise BankScrapeError(
             CODIGO_CUENTA_NO_ENCONTRADA,
-            f"la etiqueta de cuenta '{etiqueta}' no está en la pantalla de cuentas",
+            f"la etiqueta de cuenta '{etiqueta}' no está en la pantalla de cuentas (nodos={len(elementos)}, ocultos={visibles_omitidos})",
         )
 
     def filas_de_movimientos(self) -> list[list[str]]:
