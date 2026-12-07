@@ -937,22 +937,27 @@ class BankScraper:
         aceptó el usuario y la clave y está pidiendo el código.
         """
         limite = time.monotonic() + timeout
+        intento = 0
         while time.monotonic() < limite:
             actual = session.url_actual().rstrip("/")
             if not actual.endswith(self._spec("path_auth").rstrip("/")):
                 return True
             if session.hay_codigo_otp():
                 return True
-            if self._texto_indica(session, MARCAS_SESION_ABIERTA):
-                if hasattr(session, "resolver_conflicto_sesion") and session.resolver_conflicto_sesion():
-                    time.sleep(1.0)
-                    continue
-                raise BankScrapeError(
-                    CODIGO_SESION_CERRADA,
-                    "el banco cerró esta sesión: la cuenta se abrió en otro dispositivo",
-                )
-            if self._texto_indica(session, MARCAS_CREDENCIAL_INVALIDA):
-                return False
+            if intento % 3 == 0:
+                texto = session.texto_visible().casefold()
+                if any(marca in texto for marca in MARCAS_SESION_ABIERTA):
+                    if hasattr(session, "resolver_conflicto_sesion") and session.resolver_conflicto_sesion():
+                        time.sleep(1.0)
+                        intento += 1
+                        continue
+                    raise BankScrapeError(
+                        CODIGO_SESION_CERRADA,
+                        "el banco cerró esta sesión: la cuenta se abrió en otro dispositivo",
+                    )
+                if any(marca in texto for marca in MARCAS_CREDENCIAL_INVALIDA):
+                    return False
+            intento += 1
             time.sleep(SONDEO_S)
         return False
 
@@ -1002,15 +1007,15 @@ class BankScraper:
         etiquetas: list[str] = []
         intento = 0
         while time.monotonic() < limite:
-            if intento % 5 == 0:
-                self._responder_inactividad(session)
-            intento += 1
             etiquetas = session.tarjetas_de_cuenta()
             if self._buscar_etiqueta(etiquetas, config.account_label) is not None:
                 return etiquetas
             if etiquetas:
                 # Hay cuentas pero no la del tenant: no se espera más.
                 return etiquetas
+            if intento > 0 and intento % 6 == 0:
+                self._responder_inactividad(session)
+            intento += 1
             time.sleep(SONDEO_S)
         return etiquetas
 
@@ -1554,12 +1559,15 @@ class PlaywrightPortalSession:
         except Exception:
             pass
         self.ultimo_click_info = info
+        self._click_acotado(boton.first, timeout_ms)
+
+    def _click_acotado(self, objetivo: Any, timeout_ms: int) -> None:
+        """Hace clic con timeout acotado, tolerando doubles de prueba sin `timeout=`."""
         try:
-            self._llamar(boton.first.click, timeout=timeout_ms)
+            self._llamar(objetivo.click, timeout=timeout_ms)
         except BankScrapeError as exc:
-            # Doubles de prueba sin kwarg `timeout` lanzan TypeError envuelto en BankScrapeError.
             if isinstance(exc.__cause__, TypeError):
-                self._llamar(boton.first.click)
+                self._llamar(objetivo.click)
             else:
                 raise
 
@@ -1637,7 +1645,7 @@ class PlaywrightPortalSession:
             if texto != etiqueta:
                 continue
             try:
-                self._llamar(elemento.click)
+                self._click_acotado(elemento, 5_000)
                 return
             except BankScrapeError:
                 # La etiqueta aparece más de una vez (por ejemplo, el nombre del
@@ -1791,9 +1799,11 @@ class PlaywrightPortalSession:
         while time.monotonic() < limite:
             pestana = self._localizar(self._spec("movements_tab"))
             try:
-                if pestana.count() > 0 and pestana.is_visible():
-                    self._llamar(pestana.click)
-                    return
+                if pestana.count() > 0:
+                    objetivo = getattr(pestana, "first", pestana)
+                    if objetivo.is_visible():
+                        self._click_acotado(objetivo, 3_000)
+                        return
             except Exception:
                 # La pestaña puede no existir en el DOM real: la tabla manda.
                 pass

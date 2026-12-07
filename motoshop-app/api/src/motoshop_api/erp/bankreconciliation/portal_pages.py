@@ -170,12 +170,19 @@ class PortalContract:
         "text-ellipsis, p.bc-mb-1.bc-cibsans-font-style-4-bold.text-ellipsis",
     )
     # La pestaña real es un <span> con el texto exacto "Movimientos", dentro de
-    # un <nav> que también contiene "Detalles".
+    # un <nav> que también contiene "Detalles". Evitamos el selector genérico
+    # `nav span` porque matchea otros ítems (ej. "Detalles") mientras Angular
+    # termina de pintar "Movimientos" y provoca un timeout de 30 s en click().
     movements_tab: LocatorSpec = LocatorSpec(
         rol="tab",
         nombre="Movimientos",
         texto="Movimientos",
-        css="li[role='tab'][aria-label='Movimientos'], nav span",
+        css=(
+            "li[role='tab'][aria-label='Movimientos'], "
+            "[role='tab']:has-text('Movimientos'), "
+            "nav span:has-text('Movimientos'), "
+            "nav a:has-text('Movimientos')"
+        ),
     )
     movements_table: LocatorSpec = LocatorSpec(
         rol="table",
