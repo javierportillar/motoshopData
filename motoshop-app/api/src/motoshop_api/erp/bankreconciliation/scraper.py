@@ -1530,7 +1530,11 @@ class PlaywrightPortalSession:
         limite = time.monotonic() + timeout_s
         while time.monotonic() < limite:
             try:
-                if boton.count() > 0 and boton.first.is_visible() and boton.first.is_enabled():
+                if (
+                    boton.count() > 0
+                    and boton.first.is_visible()
+                    and self._esta_habilitado(boton.first, 400)
+                ):
                     return True
             except Exception:
                 pass
@@ -1550,7 +1554,7 @@ class PlaywrightPortalSession:
             info["count"] = cnt
             if cnt > 0:
                 info["vis"] = bool(boton.first.is_visible())
-                info["en"] = bool(boton.first.is_enabled())
+                info["en"] = self._esta_habilitado(boton.first, 400)
                 if hasattr(boton.first, "evaluate"):
                     hit = boton.first.evaluate(
                         """el => {
@@ -1568,6 +1572,16 @@ class PlaywrightPortalSession:
             pass
         self.ultimo_click_info = info
         self._click_acotado(boton.first, timeout_ms)
+
+    @staticmethod
+    def _esta_habilitado(objetivo: Any, timeout_ms: int = 400) -> bool:
+        """Consulta `is_enabled` con timeout acotado (evita esperas de 30 s al re-renderizar)."""
+        if not hasattr(objetivo, "is_enabled"):
+            return True
+        try:
+            return bool(objetivo.is_enabled(timeout=timeout_ms))
+        except TypeError:
+            return bool(objetivo.is_enabled())
 
     def _click_acotado(self, objetivo: Any, timeout_ms: int) -> None:
         """Hace clic con timeout acotado, tolerando doubles de prueba sin `timeout=`."""
@@ -1716,7 +1730,7 @@ class PlaywrightPortalSession:
                 return False
             if str(self._llamar(boton.get_attribute, "aria-disabled")).lower() == "true":
                 return False
-            return bool(boton.is_enabled())
+            return self._esta_habilitado(boton, 400)
         except Exception:
             return False
 
@@ -1816,12 +1830,7 @@ class PlaywrightPortalSession:
             try:
                 if pestana.count() > 0:
                     objetivo = getattr(pestana, "first", pestana)
-                    habilitado = (
-                        objetivo.is_enabled()
-                        if hasattr(objetivo, "is_enabled")
-                        else True
-                    )
-                    if objetivo.is_visible() and habilitado:
+                    if objetivo.is_visible() and self._esta_habilitado(objetivo, 400):
                         self._click_acotado(objetivo, 1_200)
                         return
             except Exception:

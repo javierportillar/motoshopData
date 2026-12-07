@@ -410,3 +410,21 @@ def test_home_sin_tarjetas_reporta_portal_no_disponible(tmp_path: Path, monkeypa
         scraper._abrir_cuenta(_SessionHomeVacio(), config)  # type: ignore[arg-type]
 
     assert exc_info.value.codigo == "portal_no_disponible"
+
+
+def test_esta_habilitado_pasa_timeout_acotado_y_tolera_fakes() -> None:
+    llamadas: list[int | None] = []
+
+    class _ConTimeout:
+        def is_enabled(self, *, timeout: int | None = None) -> bool:
+            llamadas.append(timeout)
+            return True
+
+    class _SinTimeout:
+        def is_enabled(self) -> bool:
+            llamadas.append(-1)
+            return False
+
+    assert PlaywrightPortalSession._esta_habilitado(_ConTimeout(), 400) is True
+    assert PlaywrightPortalSession._esta_habilitado(_SinTimeout(), 400) is False
+    assert llamadas == [400, -1]
