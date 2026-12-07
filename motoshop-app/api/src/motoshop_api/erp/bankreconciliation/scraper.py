@@ -120,9 +120,9 @@ MOTIVO_PERFIL_DENTRO_DEL_REPO = "perfil_dentro_del_repo"
 #: (dos tenants sobre el mismo perfil NO pueden raspar a la vez).
 NOMBRE_LOCK = ".banco-sesion.lock"
 
-#: Granularidad de los sondeos del portal. Reducido a 0.15 s para detectar
-#: cambios de pantalla sin desperdiciar tiempo en esperas fijas.
-SONDEO_S = 0.15
+#: Granularidad de los sondeos del portal. Ajustado a 0.08 s para reaccionar
+#: rápido a cambios de pantalla sin desperdiciar tiempo entre iteraciones.
+SONDEO_S = 0.08
 
 #: Prefijo de la marca de la corrida anterior. La marca es **por tenant**:
 #: el intervalo mínimo acota las corridas *de un nodo* (un tenant), no las de
@@ -944,7 +944,7 @@ class BankScraper:
                 return True
             if session.hay_codigo_otp():
                 return True
-            if intento % 3 == 0:
+            if intento % 5 == 0:
                 texto = session.texto_visible().casefold()
                 if any(marca in texto for marca in MARCAS_SESION_ABIERTA):
                     if hasattr(session, "resolver_conflicto_sesion") and session.resolver_conflicto_sesion():
@@ -1499,13 +1499,13 @@ class PlaywrightPortalSession:
         self._llamar(campo_usuario.click)
         t_u_click = time.monotonic()
         self._limpiar_campo(campo_usuario)
-        self._llamar(campo_usuario.press_sequentially, usuario, delay=20)
+        self._llamar(campo_usuario.press_sequentially, usuario, delay=10)
         t_u_type = time.monotonic()
         campo_clave = self._localizar(self._spec("login_clave"))
         self._llamar(campo_clave.click)
         t_p_click = time.monotonic()
         self._limpiar_campo(campo_clave)
-        self._llamar(campo_clave.press_sequentially, clave, delay=25)
+        self._llamar(campo_clave.press_sequentially, clave, delay=15)
         with contextlib.suppress(Exception):
             campo_clave.press("Tab")
         t_fin = time.monotonic()
@@ -1801,8 +1801,13 @@ class PlaywrightPortalSession:
             try:
                 if pestana.count() > 0:
                     objetivo = getattr(pestana, "first", pestana)
-                    if objetivo.is_visible():
-                        self._click_acotado(objetivo, 3_000)
+                    habilitado = (
+                        objetivo.is_enabled()
+                        if hasattr(objetivo, "is_enabled")
+                        else True
+                    )
+                    if objetivo.is_visible() and habilitado:
+                        self._click_acotado(objetivo, 1_200)
                         return
             except Exception:
                 # La pestaña puede no existir en el DOM real: la tabla manda.
