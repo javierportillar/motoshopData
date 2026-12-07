@@ -268,3 +268,118 @@ def test_worker_guarda_diagnostico_en_job_fallido_y_en_endpoint(tmp_path: Path) 
     assert all(c["tenant"] == TENANT_ID for c in body["ultimas_corridas"])
     assert body["ultimas_corridas"][0]["job_id"] == job.job_id
     assert body["resumen_tiempos"]
+
+
+def test_hay_codigo_otp_no_confunde_banner_informativo_y_enviar_login_no_toca_otp() -> None:
+    from motoshop_api.erp.bankreconciliation.portal_pages import CONTRATO_PORTAAL
+
+    assert CONTRATO_PORTAAL.otp_codigo.etiqueta is None
+
+    class _LocatorBanner:
+        def __init__(self, *, tag: str, count: int = 1) -> None:
+            self._tag = tag
+            self._count = count
+            self.clicks = 0
+
+        @property
+        def first(self) -> _LocatorBanner:
+            return self
+
+        def count(self) -> int:
+            return self._count
+
+        def is_visible(self) -> bool:
+            return self._count > 0
+
+        def is_enabled(self) -> bool:
+            return self._count > 0
+
+        def evaluate(self, _script: str) -> Any:
+            return self._tag in ("INPUT", "TEXTAREA")
+
+        def click(self, **_kwargs: object) -> None:
+            self.clicks += 1
+
+    class _PaginaConBanner:
+        def __init__(self) -> None:
+            self.login_btn = _LocatorBanner(tag="BUTTON", count=1)
+            self.otp_btn = _LocatorBanner(tag="BUTTON", count=0)
+            self.otp_field = _LocatorBanner(tag="ARTICLE", count=1)
+
+        def get_by_text(self, texto: str, **_kwargs: object) -> _LocatorBanner:
+            if texto == "Iniciar sesión":
+                return self.login_btn
+            return _LocatorBanner(tag="BUTTON", count=0)
+
+        def get_by_role(self, *_args: object, **_kwargs: object) -> _LocatorBanner:
+            return _LocatorBanner(tag="BUTTON", count=0)
+
+        def locator(self, css: str) -> _LocatorBanner:
+            if "login-button" in css:
+                return self.login_btn
+            if "Verificar" in css:
+                return self.otp_btn
+            return self.otp_field
+
+    pagina = _PaginaConBanner()
+    sesion = PlaywrightPortalSession(
+        gestor=None,
+        contexto=None,
+        pagina=pagina,
+        contrato=CONTRATO_PORTAAL,
+        base_url="https://svpersonas.apps.bancolombia.com",
+    )
+
+    assert sesion.hay_codigo_otp() is False
+    sesion.enviar_login()
+    assert pagina.login_btn.clicks == 1
+    assert pagina.otp_btn.clicks == 0
+
+    pagina.otp_field = _LocatorBanner(tag="INPUT", count=1)
+    assert sesion.hay_codigo_otp() is True
+
+
+def test_snapshot_dom_prioriza_botones_visibles_sobre_ocultos() -> None:
+    class _Item:
+        def __init__(self, text: str, visible: bool) -> None:
+            self._text = text
+            self._visible = visible
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def is_disabled(self) -> bool:
+            return False
+
+        def inner_text(self) -> str:
+            return self._text
+
+    class _Buttons:
+        def __init__(self, items: list[_Item]) -> None:
+            self._items = items
+
+        def count(self) -> int:
+            return len(self._items)
+
+        def nth(self, idx: int) -> _Item:
+            return self._items[idx]
+
+    class _PageMuchosOcultos:
+        url = "https://svpersonas.apps.bancolombia.com/autenticacion"
+
+        def title(self) -> str:
+            return "Bancolombia"
+
+        def locator(self, css: str) -> Any:
+            if css == "button":
+                ocultos = [_Item(f"oculto-{i}", False) for i in range(12)]
+                ocultos.append(_Item("Iniciar sesión", True))
+                return _Buttons(ocultos)
+            return _Buttons([])
+
+    snap = capturar_snapshot_dom(_PageMuchosOcultos())
+    assert snap["botones"][0] == {
+        "text": "Iniciar sesión",
+        "visible": True,
+        "disabled": False,
+    }

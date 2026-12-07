@@ -136,9 +136,19 @@ class PortalContract:
     )
 
     # --- verificación en dos pasos ---
+    # NOTA (2026-12-07): `get_by_label("Código")` sin filtro de etiqueta hacía
+    # match parcial con `<article role="alertdialog" aria-label="... códigos de seguridad ...">`
+    # en la pantalla de login, causando un falso positivo de OTP y colgando el
+    # clic en `otp_enviar`. Por eso se restringe a elementos `<input>` reales.
     otp_codigo: LocatorSpec = LocatorSpec(
-        etiqueta="Código",
-        css="input[autocomplete='one-time-code'], input[name='codigo'], input[maxlength='6']",
+        css=(
+            "input[autocomplete='one-time-code'], "
+            "input[name='codigo'], "
+            "input#codigo, "
+            "input[maxlength='6'], "
+            "input[aria-label*='Código' i], "
+            "input[aria-label*='codigo' i]"
+        ),
     )
     otp_enviar: LocatorSpec = LocatorSpec(
         rol="button",

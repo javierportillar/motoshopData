@@ -882,7 +882,10 @@ class BankScraper:
             hito("tiempos_teclado", tiempos_teclado)
         if traza is not None:
             traza.iniciar_paso("enviar_login")
-        session.enviar_formulario()
+        if hasattr(session, "enviar_login"):
+            session.enviar_login()
+        else:
+            session.enviar_formulario()
         hito(
             "enviar_login",
             {
@@ -910,7 +913,10 @@ class BankScraper:
             # registra: sólo viaja de la consola al formulario del navegador.
             codigo = self._pedir_codigo(self._spec("otp_prompt"))
             session.escribir_codigo_otp(codigo)
-            session.enviar_formulario()
+            if hasattr(session, "enviar_otp"):
+                session.enviar_otp()
+            else:
+                session.enviar_formulario()
             if not self._esperar_ingreso(session):
                 raise BankScrapeError(
                     CODIGO_CREDENCIAL_INVALIDA,
@@ -1488,16 +1494,15 @@ class PlaywrightPortalSession:
         self._llamar(campo_usuario.click)
         t_u_click = time.monotonic()
         self._limpiar_campo(campo_usuario)
-        self._llamar(campo_usuario.press_sequentially, usuario, delay=45)
+        self._llamar(campo_usuario.press_sequentially, usuario, delay=20)
         t_u_type = time.monotonic()
         campo_clave = self._localizar(self._spec("login_clave"))
         self._llamar(campo_clave.click)
         t_p_click = time.monotonic()
         self._limpiar_campo(campo_clave)
-        self._llamar(campo_clave.press_sequentially, clave, delay=60)
+        self._llamar(campo_clave.press_sequentially, clave, delay=25)
         with contextlib.suppress(Exception):
             campo_clave.press("Tab")
-        time.sleep(0.25)
         t_fin = time.monotonic()
         self.ultimo_tiempos_auth = {
             "click_u_ms": int((t_u_click - t0) * 1000),
@@ -1512,22 +1517,19 @@ class PlaywrightPortalSession:
         limite = time.monotonic() + timeout_s
         while time.monotonic() < limite:
             try:
-                if boton.count() > 0 and boton.first.is_enabled():
+                if boton.count() > 0 and boton.first.is_visible() and boton.first.is_enabled():
                     return True
             except Exception:
                 pass
             time.sleep(SONDEO_S)
         return False
 
-    def enviar_formulario(self) -> None:
-        """Envía el formulario que esté en pantalla (login o código)."""
-        otp = self.hay_codigo_otp()
-        if otp:
-            boton = self._localizar(self._spec("otp_enviar"))
-        else:
-            boton = self._localizar(self._spec("login_enviar"))
+    def _enviar_boton(self, spec_nombre: str, *, es_otp: bool, timeout_ms: int = 15_000) -> None:
+        """Localiza y pulsa un botón específico del formulario capturando diagnóstico seguro."""
+        boton = self._localizar(self._spec(spec_nombre))
         info: dict[str, Any] = {
-            "otp": otp,
+            "otp": es_otp,
+            "spec": spec_nombre,
             "estrategia": getattr(self, "ultima_estrategia", None),
         }
         try:
@@ -1552,13 +1554,47 @@ class PlaywrightPortalSession:
         except Exception:
             pass
         self.ultimo_click_info = info
-        self._llamar(boton.first.click)
+        try:
+            self._llamar(boton.first.click, timeout=timeout_ms)
+        except BankScrapeError as exc:
+            # Doubles de prueba sin kwarg `timeout` lanzan TypeError envuelto en BankScrapeError.
+            if isinstance(exc.__cause__, TypeError):
+                self._llamar(boton.first.click)
+            else:
+                raise
+
+    def enviar_login(self) -> None:
+        """Envía el formulario de usuario/clave sin confundirlo con el paso OTP."""
+        self._enviar_boton("login_enviar", es_otp=False)
+
+    def enviar_otp(self) -> None:
+        """Envía el formulario del código de verificación de un solo uso."""
+        self._enviar_boton("otp_enviar", es_otp=True)
+
+    def enviar_formulario(self) -> None:
+        """Compatibilidad: envía OTP si es visible, si no envía el login."""
+        if self.hay_codigo_otp():
+            self.enviar_otp()
+        else:
+            self.enviar_login()
 
     def hay_codigo_otp(self) -> bool:
-        """¿El portal pide un código de un solo uso?"""
+        """¿El portal pide un código de un solo uso en un input real?"""
         campo = self._localizar(self._spec("otp_codigo"))
         try:
-            return campo.count() > 0 and campo.is_visible()
+            if campo.count() <= 0:
+                return False
+            objetivo = getattr(campo, "first", campo)
+            if not objetivo.is_visible():
+                return False
+            if hasattr(objetivo, "evaluate"):
+                es_input = bool(
+                    objetivo.evaluate(
+                        "el => el.tagName === 'INPUT' || el.tagName === 'TEXTAREA'"
+                    )
+                )
+                return es_input
+            return True
         except Exception:
             return False
 
