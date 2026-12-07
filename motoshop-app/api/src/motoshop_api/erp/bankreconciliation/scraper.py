@@ -1796,15 +1796,22 @@ class PlaywrightPortalSession:
         url = f"{self._base_url}{ruta if ruta.startswith('/') else f'/{ruta}'}"
         self._llamar(self._pagina.goto, url, wait_until="domcontentloaded")
 
-    def _abrir_pestana_movimientos(self, timeout: float = 45.0) -> None:
-        """Abre la pestaña "Movimientos" en cuanto aparece.
+    def _abrir_pestana_movimientos(self, timeout: float = 12.0) -> None:
+        """Abre la pestaña "Movimientos" en cuanto aparece (máx. 12 s).
 
-        Al abrir la cuenta, el portal tarda unos segundos en pintar el panel con
-        las pestañas ("Detalles | Movimientos"). Buscarlas de inmediato daba
-        `count=0` y el scrape terminaba con cero movimientos.
+        Si la tabla de movimientos ya está visible en pantalla retorna de
+        inmediato sin perder tiempo intentando pulsar pestañas.
         """
         limite = time.monotonic() + timeout
         while time.monotonic() < limite:
+            tabla = self._localizar(self._spec("movements_table"))
+            try:
+                if tabla.count() > 0:
+                    obj_tabla = getattr(tabla, "first", tabla)
+                    if obj_tabla.is_visible():
+                        return
+            except Exception:
+                pass
             pestana = self._localizar(self._spec("movements_tab"))
             try:
                 if pestana.count() > 0:
