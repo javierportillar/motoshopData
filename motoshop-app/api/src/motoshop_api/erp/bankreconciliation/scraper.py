@@ -74,6 +74,11 @@ from motoshop_api.erp.bankreconciliation.portal_pages import (
     PortalContract,
 )
 from motoshop_api.erp.bankreconciliation.vault import CredentialVault, Entry, VaultError
+from motoshop_api.erp.bankreconciliation.warm_session import (
+    WarmSessionSlot,
+    obtener_warm_runner,
+    warm_session_enabled,
+)
 
 try:  # pragma: no cover - POSIX only
     import fcntl
@@ -632,6 +637,7 @@ class BankScraper:
         pedir_codigo: Callable[[str], str] | None = None,
         reloj: Callable[[], datetime.datetime] | None = None,
         logger: logging.Logger | None = None,
+        warm_session: bool | None = None,
     ) -> None:
         self._session_factory = session_factory or default_session_factory
         self._vault = vault
@@ -639,6 +645,11 @@ class BankScraper:
         self._pedir_codigo = pedir_codigo or _pedir_codigo_en_consola
         self._reloj = reloj or (lambda: datetime.datetime.now())
         self._log = logger or obtener_logger_scraper(__name__)
+        self._warm_enabled = (
+            warm_session
+            if warm_session is not None
+            else (session_factory is None and warm_session_enabled())
+        )
         self.ultima_traza: dict[str, Any] | None = None
 
     # --- API pública ---
@@ -666,22 +677,71 @@ class BankScraper:
         """
         self.ultima_traza = None
         with acquire_session_slot(config, reloj=self._reloj) as slot:
+            if self._warm_enabled:
+                runner = obtener_warm_runner(config, logger=self._log)
+                return runner.ejecutar(
+                    lambda warm_slot: self._raspar(
+                        config, slot, on_progress, warm_slot=warm_slot
+                    )
+                )
             return self._raspar(config, slot, on_progress)
 
     # --- implementación ---
+
+    def _leer_en_sesion(
+        self,
+        session: PortalSession,
+        config: NodeConfig,
+        avisar: Callable[[str, int], None],
+        traza: CorridaDiagnostico,
+    ) -> tuple[str, tuple[ScrapedMovement, ...], int]:
+        """Navega del home a la cuenta y lee movimientos sin re-autenticar."""
+        traza.iniciar_paso("ir_a_home")
+        self._ir_a_home(session)
+        avisar("buscando_cuenta", 55)
+        # Orden real del portal (verificado en vivo): desde el home se abre
+        # la cuenta por su etiqueta y DESPUÉS se pulsa la pestaña
+        # "Movimientos". Navegar por URL a una ruta profunda reinicia la SPA
+        # y rompe la sesión.
+        traza.iniciar_paso("abrir_cuenta")
+        cuenta = self._abrir_cuenta(session, config)
+        avisar("cuenta_abierta", 65)
+        traza.iniciar_paso("abrir_movimientos")
+        session.ir_a_movimientos()
+        avisar("cargando_movimientos", 75)
+        traza.iniciar_paso("leer_movimientos")
+        movimientos, paginas = self._leer_movimientos(session, config, cuenta)
+        avisar("movimientos_leidos", 85)
+        return cuenta, movimientos, paginas
+
+    def _sesion_tibia_lista(self, session: PortalSession) -> bool:
+        """Verifica si la sesión tibia sigue autenticada y puede volver a `/home`."""
+        esta_viva = getattr(session, "esta_viva", None)
+        if callable(esta_viva) and not esta_viva():
+            return False
+        sigue_ok = getattr(session, "sesion_autenticada_aparente", None)
+        if callable(sigue_ok) and not sigue_ok(self._spec("path_auth")):
+            return False
+        volver = getattr(session, "volver_a_home_spa", None)
+        if callable(volver):
+            return bool(volver(self._spec("path_home")))
+        return not session.url_actual().rstrip("/").endswith(self._spec("path_auth").rstrip("/"))
 
     def _raspar(
         self,
         config: NodeConfig,
         slot: SessionSlot,
         on_progress: Callable[[str, int], None] | None = None,
+        *,
+        warm_slot: WarmSessionSlot | None = None,
     ) -> ScrapeResult:
         traza = CorridaDiagnostico(tenant=config.tenant)
         self._log.info(
-            "Iniciando scrape [%s] ventana=%s..%s",
+            "Iniciando scrape [%s] ventana=%s..%s warm=%s",
             config.tenant,
             config.window_start.isoformat(),
             config.window_end.isoformat(),
+            warm_slot is not None,
         )
 
         def avisar(paso: str, pct: int) -> None:
@@ -700,32 +760,62 @@ class BankScraper:
                 on_progress(paso, pct)
 
         session: PortalSession | None = None
+        conservar_sesion = False
         try:
             traza.iniciar_paso("credencial")
             entrada = self._credencial(config)
             traza._secretos = (entrada.username, entrada.password)
             avisar("credencial_lista", 10)
-            traza.iniciar_paso("abrir_navegador")
-            session = self._session_factory(config)
-            avisar("navegador_abierto", 20)
-            self._autenticar(session, entrada, on_progress=avisar, traza=traza)
-            avisar("sesion_iniciada", 45)
-            traza.iniciar_paso("ir_a_home")
-            self._ir_a_home(session)
-            avisar("buscando_cuenta", 55)
-            # Orden real del portal (verificado en vivo): desde el home se abre
-            # la cuenta por su etiqueta y DESPUÉS se pulsa la pestaña
-            # "Movimientos". Navegar por URL a una ruta profunda reinicia la SPA
-            # y rompe la sesión.
-            traza.iniciar_paso("abrir_cuenta")
-            cuenta = self._abrir_cuenta(session, config)
-            avisar("cuenta_abierta", 65)
-            traza.iniciar_paso("abrir_movimientos")
-            session.ir_a_movimientos()
-            avisar("cargando_movimientos", 75)
-            traza.iniciar_paso("leer_movimientos")
-            movimientos, paginas = self._leer_movimientos(session, config, cuenta)
-            avisar("movimientos_leidos", 85)
+
+            leido_en_tibia = False
+            if warm_slot is not None and warm_slot.session is not None and warm_slot.autenticada:
+                sesion_previa = warm_slot.session
+                try:
+                    traza.iniciar_paso("sesion_tibia")
+                    if self._sesion_tibia_lista(sesion_previa):
+                        session = sesion_previa
+                        avisar("sesion_tibia_reutilizada", 45)
+                        cuenta, movimientos, paginas = self._leer_en_sesion(
+                            session, config, avisar, traza
+                        )
+                        leido_en_tibia = True
+                        conservar_sesion = True
+                    else:
+                        self._log.info(
+                            "Sesión tibia [%s] expiró o no volvió a /home; re-autenticando",
+                            config.tenant,
+                        )
+                except BankScrapeError as exc:
+                    if exc.codigo not in (
+                        CODIGO_SESION_EXPIRADA,
+                        CODIGO_SESION_CERRADA,
+                        CODIGO_PORTAL_NO_DISPONIBLE,
+                    ):
+                        session = sesion_previa
+                        raise
+                    self._log.info(
+                        "Sesión tibia [%s] cayó durante lectura (%s); re-autenticando limpio",
+                        config.tenant,
+                        exc.codigo,
+                    )
+                if not leido_en_tibia:
+                    warm_slot.descartar(self._log)
+                    session = None
+
+            if not leido_en_tibia:
+                traza.iniciar_paso("abrir_navegador")
+                session = self._session_factory(config)
+                avisar("navegador_abierto", 20)
+                self._autenticar(session, entrada, on_progress=avisar, traza=traza)
+                avisar("sesion_iniciada", 45)
+                cuenta, movimientos, paginas = self._leer_en_sesion(
+                    session, config, avisar, traza
+                )
+                if warm_slot is not None:
+                    warm_slot.session = session
+                    warm_slot.autenticada = True
+                    warm_slot.cuenta_abierta = cuenta
+                    conservar_sesion = True
         except BankScrapeError as exc:
             page = getattr(session, "_pagina", None)
             traza.registrar_fallo(codigo=exc.codigo, exc=exc, page=page)
@@ -759,6 +849,10 @@ class BankScraper:
                 reporte.get("error_detalle"),
                 reporte.get("dom_snapshot"),
             )
+            if warm_slot is not None:
+                previa = warm_slot.session
+                warm_slot.descartar(self._log)
+                conservar_sesion = session is previa
             raise
         except Exception as exc:
             page = getattr(session, "_pagina", None)
@@ -773,9 +867,13 @@ class BankScraper:
                 reporte.get("duracion_total_ms", 0),
                 reporte.get("error_detalle"),
             )
+            if warm_slot is not None:
+                previa = warm_slot.session
+                warm_slot.descartar(self._log)
+                conservar_sesion = session is previa
             raise
         finally:
-            if session is not None:
+            if session is not None and not conservar_sesion:
                 with contextlib.suppress(Exception):
                     session.cerrar()
 
@@ -1832,6 +1930,87 @@ class PlaywrightPortalSession:
         except Exception:
             pass
         return False
+
+    def esta_viva(self) -> bool:
+        """¿La pestaña del navegador sigue abierta y operativa?"""
+        try:
+            is_closed = getattr(self._pagina, "is_closed", None)
+            return not bool(is_closed()) if callable(is_closed) else True
+        except Exception:
+            return False
+
+    def sesion_autenticada_aparente(self, path_auth: str = "/autenticacion") -> bool:
+        """Comprueba sin navegar si la sesión tibia sigue autenticada."""
+        if not self.esta_viva():
+            return False
+        try:
+            actual = self.url_actual().rstrip("/")
+            if actual.endswith(path_auth.rstrip("/")):
+                return False
+        except Exception:
+            return False
+        self.responder_inactividad()
+        try:
+            texto = str(self.texto_visible() or "").casefold()
+        except Exception:
+            return False
+        if any(marca in texto for marca in MARCAS_SESION_EXPIRADA):
+            return False
+        if any(marca in texto for marca in MARCAS_SESION_ABIERTA):
+            return False
+        return True
+
+    def volver_a_home_spa(self, path_home: str = "/home", timeout_s: float = 4.0) -> bool:
+        """Regresa a `/home` por navegación client-side sin recargar la SPA."""
+        objetivo = path_home.rstrip("/")
+        if self.url_actual().rstrip("/").endswith(objetivo):
+            return True
+
+        for selector in (
+            "a[href$='/home']",
+            "a:has-text('Inicio')",
+            "button:has-text('Inicio')",
+            "[aria-label*='Inicio' i]",
+            "[aria-label*='Volver' i]",
+        ):
+            try:
+                loc = self._pagina.locator(selector)
+                if loc.count() > 0 and loc.first.is_visible():
+                    self._click_acotado(loc.first, 1_200)
+                    limite = time.monotonic() + 2.0
+                    while time.monotonic() < limite:
+                        if self.url_actual().rstrip("/").endswith(objetivo):
+                            return True
+                        time.sleep(SONDEO_S)
+            except Exception:
+                continue
+
+        try:
+            go_back = getattr(self._pagina, "go_back", None)
+            if callable(go_back):
+                go_back(wait_until="domcontentloaded")
+                limite = time.monotonic() + min(timeout_s, 2.5)
+                while time.monotonic() < limite:
+                    if self.url_actual().rstrip("/").endswith(objetivo):
+                        return True
+                    time.sleep(SONDEO_S)
+        except Exception:
+            pass
+        return self.url_actual().rstrip("/").endswith(objetivo)
+
+    def mantener_viva_en_idle(self) -> bool:
+        """Keep-alive periódico en el hilo de Playwright contra el cierre a los 2 min."""
+        if not self.sesion_autenticada_aparente(self._spec("path_auth")):
+            return False
+        try:
+            evaluate = getattr(self._pagina, "evaluate", None)
+            if callable(evaluate):
+                evaluate(
+                    "() => window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }))"
+                )
+        except Exception:
+            return False
+        return True
 
     def cerrar(self) -> None:
         """Cierra el navegador y su perfil."""
