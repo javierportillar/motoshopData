@@ -43,6 +43,7 @@ from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant
 from motoshop_api.erp.invoicing.repo import (
     INVOICE_CODCON,
+    LEGACY_CASH_REGISTER,
     FakeInvoicesRepo,
     RealInvoicesRepo,
     get_invoices_repo,
@@ -274,10 +275,15 @@ def create_pos_sale(
             status_code=HTTP_422,
             detail={"message": "La venta no tiene líneas", "fields": {"items": "vacío"}},
         )
+    # Devuelve el código de caja REAL que queda escrito en facventas, no el
+    # default crudo del tenant. El repo persiste LEGACY_CASH_REGISTER ("C1")
+    # cuando el payload trae el placeholder "01"/vacío (ver invoicing/repo.py).
+    raw_caja = str(getattr(tenant.erp, "caja", "01") or "01").strip()
+    codcaj = LEGACY_CASH_REGISTER if raw_caja in ("", "01") else raw_caja[:4]
     invoice = _to_invoice(
         sale,
         nitvend=_resolve_seller(repo),
-        codcaj=str(getattr(tenant.erp, "caja", "01") or "01"),
+        codcaj=codcaj,
         repo=repo,
     )
     try:
@@ -310,6 +316,7 @@ def create_pos_sale(
         "numfven": response["numfven"],
         "prefven": response["prefven"],
         "codclase": response.get("codclas") or INVOICE_CODCON,
+        "codcaj": codcaj,
         "totals": response["totals"],
         "documentNumber": f"{response['prefven']}{response['numfven']}",
     }
