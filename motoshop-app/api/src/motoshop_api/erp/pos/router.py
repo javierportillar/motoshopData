@@ -32,7 +32,8 @@ import re
 from decimal import Decimal
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam
 
@@ -41,6 +42,7 @@ from motoshop_api.auth.users import User
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant
 from motoshop_api.erp.invoicing.repo import (
+    INVOICE_CODCON,
     FakeInvoicesRepo,
     RealInvoicesRepo,
     get_invoices_repo,
@@ -55,6 +57,11 @@ from motoshop_api.erp.masters.validators import (
     LegacyValidationError,
 )
 from motoshop_api.erp.models import ProductSearchResult
+from motoshop_api.erp.pos.comprobantes_foto import (
+    ComprobanteFotoError,
+    ComprobantesFotoRepo,
+    get_comprobantes_foto_repo,
+)
 from motoshop_api.erp.repo import ERPRepository, get_erp_repo
 from motoshop_api.tenants import Tenant
 
@@ -302,6 +309,7 @@ def create_pos_sale(
         "success": True,
         "numfven": response["numfven"],
         "prefven": response["prefven"],
+        "codclase": response.get("codclas") or INVOICE_CODCON,
         "totals": response["totals"],
         "documentNumber": f"{response['prefven']}{response['numfven']}",
     }
@@ -436,4 +444,77 @@ async def list_pos_products(
 ) -> list[ProductSearchResult]:
     """Search products for the Web POS counter in active tenant."""
     return repo.search_products(tenant_id=tenant.id, q=q, limit=limit)
+
+
+@router.post("/sales/{cod_clase}/{num_documento}/comprobante-foto", status_code=201)
+async def upload_comprobante_foto(
+    cod_clase: str,
+    num_documento: str,
+    request: Request,
+    fecha: datetime.date = Query(...),
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    repo: ComprobantesFotoRepo = Depends(get_comprobantes_foto_repo),
+) -> dict[str, Any]:
+    """Guarda la foto opcional del comprobante de transferencia para una venta POS."""
+    contenido = await request.body()
+    content_type = request.headers.get("content-type") or ""
+    try:
+        return repo.subir(
+            tenant=tenant.id,
+            fecha=fecha.isoformat(),
+            cod_clase=cod_clase,
+            num_documento=num_documento,
+            contenido=contenido,
+            content_type=content_type,
+        )
+    except ComprobanteFotoError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.get("/comprobantes-foto")
+def list_comprobantes_foto(
+    fecha: datetime.date = Query(...),
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    repo: ComprobantesFotoRepo = Depends(get_comprobantes_foto_repo),
+) -> dict[str, Any]:
+    """Lista las facturas del día que tienen foto de comprobante guardada."""
+    try:
+        fotos = repo.listar(tenant=tenant.id, fecha=fecha.isoformat())
+    except ComprobanteFotoError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"fecha": fecha.isoformat(), "fotos": fotos}
+
+
+@router.get("/sales/{cod_clase}/{num_documento}/comprobante-foto")
+def get_comprobante_foto(
+    cod_clase: str,
+    num_documento: str,
+    fecha: datetime.date = Query(...),
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    repo: ComprobantesFotoRepo = Depends(get_comprobantes_foto_repo),
+) -> Response:
+    """Devuelve la foto guardada del comprobante de transferencia."""
+    try:
+        resultado = repo.obtener(
+            tenant=tenant.id,
+            fecha=fecha.isoformat(),
+            cod_clase=cod_clase,
+            num_documento=num_documento,
+        )
+    except ComprobanteFotoError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    if resultado is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No hay foto de comprobante para esta venta.",
+        )
+    contenido, content_type = resultado
+    return Response(
+        content=contenido,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 

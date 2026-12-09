@@ -65,6 +65,13 @@ ERP_ROUTE_MODULES: dict[tuple[str, str], tuple[str, ...]] = {
     ("POST", "/api/pos/sales"): ("erp-invoicing",),
     ("GET", "/api/pos/sales"): ("pos",),
     ("GET", "/api/pos/products"): ("erp-invoicing",),
+    ("POST", "/api/pos/sales/{cod_clase}/{num_documento}/comprobante-foto"): ("erp-invoicing",),
+    ("GET", "/api/pos/comprobantes-foto"): ("pos", "ventas-summary", "erp-cash"),
+    ("GET", "/api/pos/sales/{cod_clase}/{num_documento}/comprobante-foto"): (
+        "pos",
+        "ventas-summary",
+        "erp-cash",
+    ),
     ("GET", "/api/erp/invoices/{numfven}/receipt"): ("erp-invoicing",),
     ("POST", "/api/erp/receipts"): ("erp-cash",),
     ("POST", "/api/erp/cash/movements"): ("erp-cash",),
