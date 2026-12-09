@@ -287,3 +287,111 @@ def test_post_estampado_rechaza_campos_desconocidos(_supabase_configurado) -> No
     )
 
     assert respuesta.status_code == 422, respuesta.text
+
+
+def test_listar_y_guardar_preservan_duracion_segundos(_supabase_configurado, monkeypatch) -> None:
+    fila = {
+        "cod_clase": "S15",
+        "num_documento": "4771",
+        "fecha_venta": "2026-12-08",
+        "valor": 3800,
+        "estado": "verificado",
+        "pagador": "DENIS LIZETH",
+        "referencia": "0092055984",
+        "fecha_movimiento": "2026-12-08",
+        "job_id": "job-dur",
+        "verificado_por": "admin",
+        "verificado_at": "2026-12-09T15:10:52Z",
+        "duracion_segundos": 7,
+    }
+    falso = _ClienteFalso(get=_Respuesta(200, [fila]), post=_Respuesta(201))
+    monkeypatch.setattr(repo, "_cliente", lambda: falso)
+
+    guardado = repo.guardar(
+        tenant=TENANT_ID,
+        cod_clase="S15",
+        num_documento="4771",
+        fecha_venta="2026-12-08",
+        valor=Decimal("3800.00"),
+        estado="verificado",
+        verificado_por="admin",
+        duracion_segundos=7,
+    )
+    items = repo.listar(TENANT_ID, "2026-12-08")
+
+    assert guardado is True
+    assert falso.llamadas[0][3]["duracion_segundos"] == 7
+    assert items[0]["duracion_segundos"] == 7
+
+
+def test_degrada_limpio_si_supabase_aun_no_tiene_columna_duracion(
+    _supabase_configurado, monkeypatch
+) -> None:
+    class _ClienteMigracionPendiente:
+        def __init__(self) -> None:
+            self.llamadas: list[tuple[str, dict, dict | None]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def get(self, ruta: str, params: dict | None = None):
+            self.llamadas.append(("GET", params or {}, None))
+            if "duracion_segundos" in (params or {}).get("select", ""):
+                return _Respuesta(400)
+            return _Respuesta(200, [{"cod_clase": "S15", "num_documento": "4771"}])
+
+        def post(self, ruta: str, params: dict | None = None, json: dict | None = None, headers: dict | None = None):
+            self.llamadas.append(("POST", params or {}, json))
+            if json and "duracion_segundos" in json:
+                return _Respuesta(400)
+            return _Respuesta(201)
+
+    cliente = _ClienteMigracionPendiente()
+    monkeypatch.setattr(repo, "_cliente", lambda: cliente)
+
+    guardado = repo.guardar(
+        tenant=TENANT_ID,
+        cod_clase="S15",
+        num_documento="4771",
+        fecha_venta="2026-12-08",
+        valor=Decimal("3800.00"),
+        estado="verificado",
+        verificado_por="admin",
+        duracion_segundos=7,
+    )
+    items = repo.listar(TENANT_ID, "2026-12-08")
+
+    assert guardado is True
+    assert items[0]["duracion_segundos"] is None
+    assert "duracion_segundos" not in cliente.llamadas[1][2]
+
+
+def test_post_estampa_duracion_segundos(_supabase_configurado, monkeypatch) -> None:
+    capturado: dict = {}
+
+    def fake_guardar(**kwargs):
+        capturado.update(kwargs)
+        return True
+
+    monkeypatch.setattr(repo, "guardar", fake_guardar)
+
+    respuesta = _cliente_api().post(
+        "/api/erp/bank/ventas/S15/4771/verificacion",
+        headers=_headers(),
+        json={
+            "fecha_venta": "2026-12-08",
+            "valor": "3800.00",
+            "estado": "verificado",
+            "job_id": "job-7",
+            "pagador": "DENIS LIZETH",
+            "referencia": "0092055984",
+            "fecha_movimiento": "2026-12-08",
+            "duracion_segundos": 7,
+        },
+    )
+
+    assert respuesta.status_code == 200, respuesta.text
+    assert capturado["duracion_segundos"] == 7

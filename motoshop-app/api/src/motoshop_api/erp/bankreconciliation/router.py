@@ -161,6 +161,7 @@ class VerificacionVentaCreate(BaseModel):
     pagador: str | None = Field(default=None, max_length=160)
     referencia: str | None = Field(default=None, max_length=64)
     fecha_movimiento: datetime.date | None = None
+    duracion_segundos: int | None = Field(default=None, ge=0, le=86_400)
 
 
 def get_node_config() -> NodeConfig | None:
@@ -664,6 +665,7 @@ def guardar_verificacion_venta(
             fecha_movimiento=body.fecha_movimiento.isoformat()
             if body.fecha_movimiento
             else None,
+            duracion_segundos=body.duracion_segundos,
         )
     except repo.VerificacionVentaError:
         raise HTTPException(

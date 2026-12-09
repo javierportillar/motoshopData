@@ -31,6 +31,11 @@ logger = logging.getLogger(__name__)
 
 TABLA = "bank_invoice_verifications"
 ESTADOS = ("verificado", "sin_coincidencia", "ambiguo")
+_COLUMNAS_BASE = (
+    "cod_clase,num_documento,fecha_venta,valor,estado,pagador,"
+    "referencia,fecha_movimiento,job_id,verificado_por,verificado_at"
+)
+_COLUMNAS_CON_DURACION = f"{_COLUMNAS_BASE},duracion_segundos"
 
 #: Tope de filas por consulta: una pantalla mira un día, no un año.
 _LIMITE = 500
@@ -59,6 +64,14 @@ def _cliente() -> httpx.Client:
     )
 
 
+def _normalizar_duracion(valor: Any) -> int | None:
+    if isinstance(valor, bool):
+        return None
+    if isinstance(valor, int) and valor >= 0:
+        return valor
+    return None
+
+
 def _json_de_fila(fila: dict[str, Any]) -> dict[str, Any]:
     """Fila de Supabase → JSON de la API (el importe viaja como texto)."""
     return {
@@ -73,6 +86,7 @@ def _json_de_fila(fila: dict[str, Any]) -> dict[str, Any]:
         "job_id": fila.get("job_id") or "",
         "verificado_por": fila.get("verificado_por") or "",
         "verificado_at": fila.get("verificado_at") or "",
+        "duracion_segundos": _normalizar_duracion(fila.get("duracion_segundos")),
     }
 
 
@@ -81,10 +95,7 @@ def listar(tenant: str, fecha: str) -> list[dict[str, Any]]:
     if not configurado():
         return []
     params = {
-        "select": (
-            "cod_clase,num_documento,fecha_venta,valor,estado,pagador,"
-            "referencia,fecha_movimiento,job_id,verificado_por,verificado_at"
-        ),
+        "select": _COLUMNAS_CON_DURACION,
         "tenant": f"eq.{tenant}",
         "fecha_venta": f"eq.{fecha}",
         "order": "num_documento.asc",
@@ -93,6 +104,15 @@ def listar(tenant: str, fecha: str) -> list[dict[str, Any]]:
     try:
         with _cliente() as cliente:
             respuesta = cliente.get(f"/{TABLA}", params=params)
+            # Compatibilidad previa a aplicar la migración `duracion_segundos` en Supabase.
+            if respuesta.status_code == 400:
+                logger.warning(
+                    "Verificaciones de venta: columna duracion_segundos ausente en Supabase; leyendo columnas base"
+                )
+                respuesta = cliente.get(
+                    f"/{TABLA}",
+                    params={**params, "select": _COLUMNAS_BASE},
+                )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning(
             "Verificaciones de venta: Supabase no respondió (%s)", type(exc).__name__
@@ -121,6 +141,7 @@ def guardar(
     pagador: str | None = None,
     referencia: str | None = None,
     fecha_movimiento: str | None = None,
+    duracion_segundos: int | None = None,
 ) -> bool:
     """Estampa la verificación sobre la venta (upsert por tenant + documento).
 
@@ -131,7 +152,7 @@ def guardar(
         return False
     if estado not in ESTADOS:
         raise VerificacionVentaError(f"estado desconocido: {estado}")
-    fila = {
+    fila: dict[str, Any] = {
         "tenant": tenant,
         "cod_clase": cod_clase,
         "num_documento": num_documento,
@@ -144,6 +165,8 @@ def guardar(
         "job_id": job_id,
         "verificado_por": verificado_por,
     }
+    if duracion_segundos is not None:
+        fila["duracion_segundos"] = duracion_segundos
     try:
         with _cliente() as cliente:
             respuesta = cliente.post(
@@ -152,6 +175,19 @@ def guardar(
                 json=fila,
                 headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
             )
+            if respuesta.status_code == 400 and "duracion_segundos" in fila:
+                logger.warning(
+                    "Verificaciones de venta: columna duracion_segundos ausente en Supabase; guardando sin duración"
+                )
+                fila_sin_duracion = {
+                    k: v for k, v in fila.items() if k != "duracion_segundos"
+                }
+                respuesta = cliente.post(
+                    f"/{TABLA}",
+                    params={"on_conflict": "tenant,cod_clase,num_documento"},
+                    json=fila_sin_duracion,
+                    headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+                )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning("Verificaciones de venta: no se pudo guardar (%s)", type(exc).__name__)
         raise VerificacionVentaError("no se pudo escribir en Supabase") from exc
