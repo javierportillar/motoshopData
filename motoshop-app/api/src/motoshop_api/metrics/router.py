@@ -17,7 +17,7 @@ from time import time
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
@@ -153,6 +153,8 @@ def _podar_cache(ahora: float, ttl: int) -> None:
 
 
 def _cached_or_fetch(key: str, fetch_fn, ttl: int = _CACHE_TTL):
+    if ttl <= 0:
+        return fetch_fn()
     tenant = key.partition(":")[0]
     versioned_key = (get_snapshot_generation(tenant), key)
     now = time()
@@ -166,6 +168,34 @@ def _cached_or_fetch(key: str, fetch_fn, ttl: int = _CACHE_TTL):
     _cache[versioned_key] = (now, val)
     _podar_cache(now, ttl)
     return val
+
+
+def _ttl_ventas_en_vivo(
+    repo: object,
+    response: Response | None = None,
+    *,
+    date_str: str | None = None,
+    month_str: str | None = None,
+) -> int:
+    """Bypassea caché para la ventana abierta cuando el nodo lee MySQL en vivo."""
+    puede_mysql = getattr(repo, "_mysql_vivo_para_tenant", None)
+    if not callable(puede_mysql) or not puede_mysql():
+        return _CACHE_TTL
+    en_vivo = False
+    if date_str is not None:
+        es_abierta = getattr(repo, "_es_fecha_abierta_mysql", None)
+        en_vivo = bool(callable(es_abierta) and es_abierta(date_str))
+    elif month_str is not None:
+        mes_actual = datetime.now(ZoneInfo("America/Bogota")).strftime("%Y-%m")
+        en_vivo = month_str >= mes_actual
+    else:
+        en_vivo = True
+    if not en_vivo:
+        return _CACHE_TTL
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return 0
 
 
 def _fetch_product_metrics_consistent(
@@ -321,15 +351,17 @@ def sales_summary(
     response_model=SalesSummaryV2Response,
     dependencies=[Depends(require_module("ventas-summary"))],
 )
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 def sales_summary_v2(
     request: Request,
+    response: Response,
     repo: MetricsRepoProtocol = Depends(get_repo),
     _user: User = Depends(get_current_user),
     tenant: str = Depends(get_tenant),
 ):
     """Ventas con comparación justa: parcial vs parcial, años anteriores."""
-    return _cached_or_fetch(f"{tenant}:sales-summary-v2", repo.get_sales_summary_v2)
+    ttl = _ttl_ventas_en_vivo(repo, response)
+    return _cached_or_fetch(f"{tenant}:sales-summary-v2", repo.get_sales_summary_v2, ttl=ttl)
 
 
 # ── Sales Daily Month (V1.8) ─────────────────────────────────────────────
@@ -339,16 +371,18 @@ def sales_summary_v2(
     response_model=SalesDailyMonthResponse,
     dependencies=[Depends(require_module("ventas-summary"))],
 )
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 def sales_daily_month(
     request: Request,
+    response: Response,
     month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
     repo: MetricsRepoProtocol = Depends(get_repo),
     _user: User = Depends(get_current_user),
     tenant: str = Depends(get_tenant),
 ):
     """Evolución diaria de ventas para un mes específico."""
-    return _cached_or_fetch(f"{tenant}:sales-daily-month:{month}", lambda: repo.get_sales_daily_month(month))
+    ttl = _ttl_ventas_en_vivo(repo, response, month_str=month)
+    return _cached_or_fetch(f"{tenant}:sales-daily-month:{month}", lambda: repo.get_sales_daily_month(month), ttl=ttl)
 
 
 # ── Inventory Detail + Discrepancies (V1.8) ──────────────────────────────
@@ -497,9 +531,10 @@ def sales_historical_products(
     response_model=SalesDayDetailResponse,
     dependencies=[Depends(require_module("ventas-summary"))],
 )
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 def sales_day_detail(
     request: Request,
+    response: Response,
     date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$", description="YYYY-MM-DD"),
     repo: MetricsRepoProtocol = Depends(get_repo),
     _user: User = Depends(get_current_user),
@@ -507,9 +542,11 @@ def sales_day_detail(
 ) -> SalesDayDetailResponse:
     """Detalle completo de un dia: KPIs, distribucion horaria, productos, vendedores,
     forma de pago, margen, comparativas. Sirve al popup del calendario de la tab Diaria."""
+    ttl = _ttl_ventas_en_vivo(repo, response, date_str=date)
     return _cached_or_fetch(
         f"{tenant}:sales-day-detail:{date}",
         lambda: SalesDayDetailResponse(**repo.get_sales_day_detail(date)),
+        ttl=ttl,
     )
 
 
@@ -542,9 +579,10 @@ def sales_month_detail(
     response_model=SalesDayInvoicesResponse,
     dependencies=[Depends(require_module("ventas-summary"))],
 )
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 def sales_day_invoices(
     request: Request,
+    response: Response,
     date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$", description="YYYY-MM-DD"),
     repo: MetricsRepoProtocol = Depends(get_repo),
     _user: User = Depends(get_current_user),
@@ -553,9 +591,11 @@ def sales_day_invoices(
     """Facturas del dia con detalle expandido de items por factura.
     Sirve a la pagina dedicada del dia (no popup) — cada factura con
     sus lineas: producto, cantidad, valor unitario, descuento, IVA, total."""
+    ttl = _ttl_ventas_en_vivo(repo, response, date_str=date)
     return _cached_or_fetch(
         f"{tenant}:sales-day-invoices:{date}",
         lambda: SalesDayInvoicesResponse(**repo.get_sales_day_invoices(date)),
+        ttl=ttl,
     )
 
 
@@ -564,9 +604,10 @@ def sales_day_invoices(
     response_model=CashClosureResponse,
     dependencies=[Depends(require_module("ventas-summary"))],
 )
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 def cash_closure(
     request: Request,
+    response: Response,
     date: str = Query(..., pattern=r"^\d{4}-\d{2}-\d{2}$", description="YYYY-MM-DD"),
     repo: MetricsRepoProtocol = Depends(get_repo),
     _user: User = Depends(get_current_user),
@@ -575,9 +616,11 @@ def cash_closure(
     """Cierre de caja del dia tipo Z-report del POS: desglose por forma de
     pago, lista de facturas con su forma+hora+cliente+vendedor, top 5
     facturas grandes del dia."""
+    ttl = _ttl_ventas_en_vivo(repo, response, date_str=date)
     return _cached_or_fetch(
         f"{tenant}:cash-closure:{date}",
         lambda: CashClosureResponse(**repo.get_cash_closure(date)),
+        ttl=ttl,
     )
 
 

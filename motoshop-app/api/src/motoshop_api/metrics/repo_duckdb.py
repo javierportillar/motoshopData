@@ -16,6 +16,7 @@ import os
 import shutil
 import statistics
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -30,6 +31,17 @@ import duckdb
 
 from motoshop_api.db.duckdb_limits import aplicar_limites
 
+from motoshop_api.metrics.mysql_live_sales import (
+    build_live_cash_closure,
+    build_live_day_detail,
+    build_live_day_invoices,
+    es_fecha_abierta_mysql,
+    fecha_inicio_ventana_mysql,
+    fetch_mysql_daily_totals,
+    fetch_mysql_day_bundle,
+    hoy_bogota,
+    mysql_vivo_disponible,
+)
 from motoshop_api.metrics.repo import MetricsRepoProtocol
 from motoshop_api.metrics.schemas import (
     AbcBucket,
@@ -1131,8 +1143,15 @@ class DuckDBMetricsRepo:
     Misma interfaz que RealMetricsRepo pero sin dependencia de Databricks.
     """
 
-    def __init__(self, db_path: str | Path | None = None, tenant: str = "motoshop") -> None:
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        tenant: str = "motoshop",
+        *,
+        mysql_engine_factory: Callable[[], Any] | None = None,
+    ) -> None:
         self._tenant = tenant
+        self._mysql_engine_factory = mysql_engine_factory
         self._snapshot_read_local = threading.local()
         if db_path is None:
             db_path = _make_db_path(tenant)
@@ -1182,6 +1201,89 @@ class DuckDBMetricsRepo:
                 self._snapshot_read_local.active = False
 
     # ── Helpers ──────────────────────────────────────────────────────────
+
+    def _mysql_vivo_para_tenant(self) -> bool:
+        return mysql_vivo_disponible(
+            self._tenant,
+            mysql_engine_factory=self._mysql_engine_factory,
+        )
+
+    def _es_fecha_abierta_mysql(self, date_str: str) -> bool:
+        return es_fecha_abierta_mysql(date_str)
+
+    def _abrir_conexion_mysql(self):
+        if self._mysql_engine_factory is not None:
+            return self._mysql_engine_factory().connect()
+        from motoshop_api.db.engine import get_engine
+
+        return get_engine().connect()
+
+    def _live_day_bundle(self, date_str: str) -> dict[str, Any] | None:
+        if not self._mysql_vivo_para_tenant() or not self._es_fecha_abierta_mysql(date_str):
+            return None
+        try:
+            with self._abrir_conexion_mysql() as conn:
+                return fetch_mysql_day_bundle(conn, date_str)
+        except Exception as exc:
+            logger.warning("Lectura en vivo MySQL (%s) no disponible: %s", date_str, type(exc).__name__)
+            return None
+
+    def _live_daily_totals(self, desde: date, hasta: date) -> dict[str, tuple[float, int]] | None:
+        if not self._mysql_vivo_para_tenant():
+            return None
+        try:
+            with self._abrir_conexion_mysql() as conn:
+                return fetch_mysql_daily_totals(conn, desde, hasta)
+        except Exception as exc:
+            logger.warning("Totales diarios MySQL no disponibles: %s", type(exc).__name__)
+            return None
+
+    def _costo_ref_y_presentaciones(
+        self, skus: list[str]
+    ) -> tuple[dict[str, float], dict[str, str | None]]:
+        if not skus:
+            return {}, {}
+        costo_map: dict[str, float] = {}
+        pres_map: dict[str, str | None] = {}
+        try:
+            rows_cost = self._query(f"WITH costo_ref AS ({COSTO_REF_CTE}) SELECT cod_producto, costo_producto FROM costo_ref")
+            for r in rows_cost:
+                costo_map[str(r["cod_producto"])] = float(r["costo_producto"] or 0.0)
+        except Exception:
+            pass
+        try:
+            rows_pres = self._query("SELECT cod_producto, presentacion FROM silver_dim_producto")
+            for r in rows_pres:
+                pres_map[str(r["cod_producto"])] = r.get("presentacion")
+        except Exception:
+            pass
+        return costo_map, pres_map
+
+    def _comparativas_dia(self, date_str: str, total_ventas: float) -> list[dict[str, Any]]:
+        comparativas = []
+        for label, days_back in [("semana pasada", 7), ("mes pasado", 30), ("año pasado", 365)]:
+            comp_rows = self._query(
+                f"""
+                SELECT
+                    CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY AS fecha_comp,
+                    ROUND(COALESCE(SUM(total_factura), 0), 2) AS tv
+                FROM silver_fact_ventas
+                WHERE business_date = CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY
+                  AND estado_documento != 'A'
+                """,
+                [date_str, date_str],
+            )
+            if comp_rows and comp_rows[0].get("fecha_comp"):
+                fecha_c = str(comp_rows[0]["fecha_comp"])[:10]
+                tv_c = float(comp_rows[0]["tv"] or 0)
+                delta = round(((total_ventas - tv_c) / tv_c) * 100, 2) if tv_c > 0 else None
+                comparativas.append({
+                    "label": label,
+                    "fecha_comparada": fecha_c,
+                    "total_ventas": tv_c,
+                    "delta_porcentaje": delta,
+                })
+        return comparativas
 
     def _query(self, sql: str, params: list | None = None) -> list[dict]:
         """Ejecuta SQL contra DuckDB y devuelve lista de dicts.
@@ -2351,10 +2453,25 @@ class DuckDBMetricsRepo:
         silver_fact_ventas por misma razón que get_sales_daily_month — el gold
         se quedó sin data de Jun 2026.
         """
-        # Max date from silver (siempre actualizada)
+        # Max date from silver + ventana abierta en vivo desde MySQL local.
         max_d = self._con.execute(
             "SELECT MAX(business_date) FROM silver_fact_ventas WHERE estado_documento != 'A'"
         ).fetchone()[0]
+        if isinstance(max_d, str):
+            max_d = date.fromisoformat(max_d[:10])
+        hoy = hoy_bogota()
+        ventana_inicio = fecha_inicio_ventana_mysql(hoy=hoy)
+        live_totals = self._live_daily_totals(ventana_inicio, hoy) or {}
+        live_dates = [
+            date.fromisoformat(k)
+            for k, (_v, f_cnt) in live_totals.items()
+            if f_cnt > 0
+        ]
+        if live_dates:
+            live_max = max(live_dates)
+            if max_d is None or live_max > max_d:
+                max_d = live_max
+
         if max_d is None:
             return {
                 "business_month": None,
@@ -2377,16 +2494,28 @@ class DuckDBMetricsRepo:
         current_month = max_date.strftime("%Y-%m")
         day_num = max_date.day
 
-        # Current month accumulated
-        curr = self._con.execute("""
-            SELECT ROUND(COALESCE(SUM(total_factura),0),2),
-                   COUNT(*) AS facturas,
-                   ROUND(COALESCE(SUM(total_factura),0)/NULLIF(COUNT(*),0),2),
-                   COUNT(DISTINCT business_date)
+        # Current month accumulated (DuckDB + overlay en vivo para ventana abierta)
+        month_rows = self._query("""
+            SELECT business_date,
+                   ROUND(COALESCE(SUM(total_factura),0),2) AS ventas,
+                   COUNT(*) AS facturas
             FROM silver_fact_ventas
             WHERE STRFTIME(business_date, '%Y-%m') = ?
               AND estado_documento != 'A'
-        """, [current_month]).fetchone()
+            GROUP BY business_date
+        """, [current_month])
+        por_dia: dict[str, tuple[float, int]] = {
+            str(r["business_date"])[:10]: (float(r["ventas"] or 0), int(r["facturas"] or 0))
+            for r in month_rows
+        }
+        for fecha_s, par in live_totals.items():
+            if fecha_s.startswith(f"{current_month}-"):
+                por_dia[fecha_s] = par
+
+        va_curr = round(sum(v for v, _ in por_dia.values()), 2)
+        num_facturas_curr = sum(c for _, c in por_dia.values())
+        dias_con_venta_curr = sum(1 for _v, c in por_dia.values() if c > 0)
+        ticket_curr = round(va_curr / num_facturas_curr, 2) if num_facturas_curr > 0 else 0.0
 
         # Previous month, same day window
         prev_month_date = max_date.replace(day=1) - timedelta(days=1)
@@ -2402,7 +2531,6 @@ class DuckDBMetricsRepo:
               AND estado_documento != 'A'
         """, [prev_start, prev_end]).fetchone()
 
-        va_curr = float(curr[0] or 0)
         va_prev = float(prev[0] or 0)
         delta = round((va_curr - va_prev) / va_prev * 100, 1) if va_prev else None
 
@@ -2440,7 +2568,7 @@ class DuckDBMetricsRepo:
             "max_sales_date": max_date_str,
             "as_of_business_date": max_date_str,
             "current_month_accumulated": va_curr,
-            "current_month_days_with_sales": int(curr[3] or 0),
+            "current_month_days_with_sales": dias_con_venta_curr,
             "previous_month_same_window": {
                 "from": prev_start,
                 "to": prev_end,
@@ -2448,8 +2576,8 @@ class DuckDBMetricsRepo:
                 "delta_pct": delta,
             },
             "same_month_previous_years": years_prev,
-            "ticket_promedio": float(curr[2] or 0),
-            "num_facturas": int(curr[1] or 0),
+            "ticket_promedio": ticket_curr,
+            "num_facturas": num_facturas_curr,
         }
 
 
@@ -2469,6 +2597,8 @@ class DuckDBMetricsRepo:
             FROM valid_sales_headers
         """)
         max_d = max_rows[0]["max_date"] if max_rows else None
+        if isinstance(max_d, str):
+            max_d = date.fromisoformat(max_d[:10])
         rows = self._query(f"""
             WITH valid_sales_headers AS ({_VALID_SALES_HEADERS_CTE})
             SELECT business_date,
@@ -2481,18 +2611,41 @@ class DuckDBMetricsRepo:
             ORDER BY business_date
         """, [month])
 
+        por_dia: dict[str, tuple[float, int]] = {
+            str(r["business_date"])[:10]: (float(r["ventas"] or 0), int(r["facturas"] or 0))
+            for r in rows
+        }
+
+        hoy = hoy_bogota()
+        ventana_inicio = fecha_inicio_ventana_mysql(hoy=hoy)
+        live_totals = self._live_daily_totals(ventana_inicio, hoy) or {}
+        live_dates = [
+            date.fromisoformat(k)
+            for k, (_v, f_cnt) in live_totals.items()
+            if f_cnt > 0
+        ]
+        if live_dates:
+            live_max = max(live_dates)
+            if max_d is None or live_max > max_d:
+                max_d = live_max
+        for fecha_s, (ventas_l, fact_l) in live_totals.items():
+            if fecha_s.startswith(f"{month}-"):
+                if fact_l > 0:
+                    por_dia[fecha_s] = (ventas_l, fact_l)
+                else:
+                    por_dia.pop(fecha_s, None)
+
         days = []
         accum = 0.0
-        for row in rows:
-            d_str = str(row["business_date"])
-            sales = float(row["ventas"] or 0)
+        for d_str in sorted(por_dia):
+            sales, fact_cnt = por_dia[d_str]
             accum += sales
             days.append({
                 "date": d_str,
                 "day": int(d_str.split("-")[2]),
-                "sales": sales,
-                "invoices": int(row["facturas"] or 0),
-                "avg_ticket": float(row["ticket"] or 0),
+                "sales": round(sales, 2),
+                "invoices": fact_cnt,
+                "avg_ticket": round(sales / fact_cnt, 2) if fact_cnt > 0 else 0.0,
                 "accumulated": round(accum, 2),
             })
         return {
@@ -3428,6 +3581,22 @@ class DuckDBMetricsRepo:
           6. Forma de pago breakdown
           7. Comparativas (semana, mes, ano)
         """
+        bundle_vivo = self._live_day_bundle(date)
+        if bundle_vivo is not None:
+            skus = [str(d.get("codprod") or "").strip() for d in bundle_vivo.get("details", [])]
+            costo_ref_map, pres_map = self._costo_ref_y_presentaciones(skus)
+            parcial = build_live_day_detail(
+                date,
+                bundle_vivo,
+                costo_ref_map,
+                pres_map,
+                [],
+                _formapago_label,
+                _presentacion_to_unidad,
+            )
+            parcial["comparativas"] = self._comparativas_dia(date, parcial["total_ventas"])
+            return parcial
+
         # 1. KPIs - de silver para tener acceso a ticket maximo e items/factura
         kpis_rows = self._query(
             """
@@ -3894,6 +4063,18 @@ class DuckDBMetricsRepo:
                 valor_unitario, descuento_valor, iva_valor,
                 total_detalle, cod_bodega}]
         """
+        bundle_vivo = self._live_day_bundle(date)
+        if bundle_vivo is not None:
+            skus = [str(d.get("codprod") or "").strip() for d in bundle_vivo.get("details", [])]
+            costo_ref_map, _pres = self._costo_ref_y_presentaciones(skus)
+            return build_live_day_invoices(
+                date,
+                bundle_vivo,
+                costo_ref_map,
+                _formapago_label,
+                _es_forma_transferencia,
+            )
+
         # V1.10.4: query DRIVEN POR EL DETALLE (silver_fact_ventas_detalle),
         # con LEFT JOIN a la cabecera (silver_fact_ventas). Antes era un
         # INNER JOIN a la cabecera, pero la tabla de cabeceras a veces esta
@@ -4256,6 +4437,15 @@ class DuckDBMetricsRepo:
         sgHermes los registra como un solo codigo y el desglose va a
         tener un delta vs caja fisica.
         """
+        bundle_vivo = self._live_day_bundle(date)
+        if bundle_vivo is not None:
+            return build_live_cash_closure(
+                date,
+                bundle_vivo,
+                _formapago_label,
+                _es_forma_transferencia,
+            )
+
         # 1. Resumen por forma de pago
         # V1.35: Usar desglose real de detapago / silver_fact_ventas_pagos cuando esté disponible
         formas_desglosadas = False
