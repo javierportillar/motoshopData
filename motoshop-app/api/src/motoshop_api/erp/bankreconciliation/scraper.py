@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -1454,6 +1455,39 @@ def _bloquear_redirecciones(contexto: Any) -> None:
         contexto.on("page", _al_abrir_pagina)
 
 
+def _sanear_perfil_chrome(profile_dir: Path) -> None:
+    """Limpia el estado de cierre previo para evitar 'Restore pages?' y Translate."""
+    prefs_path = profile_dir / "Default" / "Preferences"
+    if not prefs_path.is_file():
+        return
+    try:
+        raw = json.loads(prefs_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return
+        changed = False
+        profile_cfg = raw.get("profile")
+        if not isinstance(profile_cfg, dict):
+            profile_cfg = {}
+            raw["profile"] = profile_cfg
+        if profile_cfg.get("exit_type") != "Normal":
+            profile_cfg["exit_type"] = "Normal"
+            changed = True
+        if profile_cfg.get("exited_cleanly") is not True:
+            profile_cfg["exited_cleanly"] = True
+            changed = True
+        translate_cfg = raw.get("translate")
+        if not isinstance(translate_cfg, dict):
+            translate_cfg = {}
+            raw["translate"] = translate_cfg
+        if translate_cfg.get("enabled") is not False:
+            translate_cfg["enabled"] = False
+            changed = True
+        if changed:
+            prefs_path.write_text(json.dumps(raw), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
     """Abre el navegador persistente con la huella menos automatizable posible.
 
@@ -1465,8 +1499,10 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
     Si Chrome no está instalado, se cae al Chromium de Playwright (con un
     mensaje claro, porque probablemente el portal lo rechace).
     """
+    profile_dir = config.profile_dir.expanduser()
+    _sanear_perfil_chrome(profile_dir)
     argumentos = dict(
-        user_data_dir=str(config.profile_dir.expanduser()),
+        user_data_dir=str(profile_dir),
         headless=_headless(),
         locale=os.environ.get(ENV_LOCALE, "es-CO"),
         timezone_id=os.environ.get(ENV_TIMEZONE, "America/Bogota"),
@@ -1486,6 +1522,12 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
             "--disable-blink-features=AutomationControlled",
             "--window-position=-32000,-32000",
             "--window-size=1920,1080",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
+            "--hide-crash-restore-bubble",
+            "--disable-features=Translate,TranslateUI",
+            "--lang=es-CO",
         ],
     )
     canal = os.environ.get(ENV_CANAL, "").strip() or "chrome"
