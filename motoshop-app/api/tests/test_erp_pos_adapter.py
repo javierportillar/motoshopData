@@ -196,3 +196,39 @@ def test_empty_cart_is_422():
     )
     assert response.status_code == 422
     assert store.facventas == []
+
+
+def test_default_and_legacy_consumidor_final_resolve_to_9_digit_tercero():
+    store = FakeInvoiceStore()
+    store.terceros.pop("222222222222", None)
+    store.terceros["222222222"] = {
+        "nitter": "222222222",
+        "nomter": "CONSUMIDOR FINAL",
+        "inater": "NO",
+        "cupblo": "R",
+    }
+    client, store, _journal = _client(store=store)
+
+    # 1. Default sin NIT explícito usa DEFAULT_CLIENT_NIT (222222222)
+    body_default = {**_BODY, "customer": {"name": "CONSUMIDOR FINAL"}}
+    r1 = client.post(
+        "/api/pos/sales",
+        json=body_default,
+        headers=_headers(key="11111111-1111-4111-8111-111111111111"),
+    )
+    assert r1.status_code == 201, r1.text
+    assert store.facventas[0]["nitter"] == "222222222"
+
+    # 2. Cliente legacy con 12 doses (222222222222) cae al 222222222 real del ERP
+    body_legacy = {
+        **_BODY,
+        "id": "22222222-2222-4222-8222-222222222222",
+        "customer": {"id": "CF-222222222222", "nit": "222222222222", "name": "Consumidor Final"},
+    }
+    r2 = client.post(
+        "/api/pos/sales",
+        json=body_legacy,
+        headers=_headers(key="22222222-2222-4222-8222-222222222222"),
+    )
+    assert r2.status_code == 201, r2.text
+    assert store.facventas[1]["nitter"] == "222222222"

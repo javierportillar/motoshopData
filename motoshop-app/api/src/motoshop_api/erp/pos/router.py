@@ -85,7 +85,8 @@ PAYMENT_FORM_BY_METHOD = {
 }
 
 #: The consumer final NIT used when the POS does not capture a client.
-DEFAULT_CLIENT_NIT = "222222222222"
+DEFAULT_CLIENT_NIT = "222222222"
+_CONSUMIDOR_FINAL_NITS = ("222222222", "222222222222")
 
 
 class PosSaleItem(BaseModel):
@@ -169,8 +170,26 @@ def _form_of(method: str) -> str:
     return PAYMENT_FORM_BY_METHOD.get(key, "F01")
 
 
+def _resolve_client_nit(
+    raw_nit: str | None, raw_id: str | None, repo: Any = None
+) -> str:
+    """Resolve customer NIT and bridge 9-digit/12-digit Consumidor Final."""
+    client_nit = (raw_nit or raw_id or "").strip()
+    if client_nit.upper().startswith("CF-"):
+        client_nit = client_nit[3:]
+    candidate = client_nit or DEFAULT_CLIENT_NIT
+    if candidate in _CONSUMIDOR_FINAL_NITS:
+        store = getattr(repo, "store", None)
+        terceros = getattr(store, "terceros", None)
+        if terceros is not None and terceros.get(candidate) is None:
+            alternate = "222222222" if candidate == "222222222222" else "222222222222"
+            if terceros.get(alternate) is not None:
+                return alternate
+    return candidate
+
+
 def _to_invoice(
-    sale: PosSaleCreate, *, nitvend: str, codcaj: str
+    sale: PosSaleCreate, *, nitvend: str, codcaj: str, repo: Any = None
 ) -> InvoiceCreate:
     """Map the POS payload onto the invoice contract."""
     lines = [
@@ -198,11 +217,11 @@ def _to_invoice(
         for payment in sale.payments
         if payment.amount > 0
     ]
-    client_nit = (sale.customer.nit or sale.customer.id or "").strip()
-    if client_nit.upper().startswith("CF-"):
-        client_nit = client_nit[3:]
+    resolved_nit = _resolve_client_nit(
+        sale.customer.nit, sale.customer.id, repo=repo
+    )
     return InvoiceCreate(
-        nitter=client_nit or DEFAULT_CLIENT_NIT,
+        nitter=resolved_nit,
         nomclien=(sale.customer.name or "").strip()[:120] or None,
         nitvend=nitvend,
         codcaj=codcaj,
@@ -252,6 +271,7 @@ def create_pos_sale(
         sale,
         nitvend=_resolve_seller(repo),
         codcaj=str(getattr(tenant.erp, "caja", "01") or "01"),
+        repo=repo,
     )
     try:
         response = repo.create(
