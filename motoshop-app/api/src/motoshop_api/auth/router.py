@@ -12,9 +12,10 @@ from motoshop_api.auth.hash import verify_password
 from motoshop_api.auth.jwt import create_access_token, create_refresh_token, decode_token
 from motoshop_api.auth.schemas import LoginRequest, RefreshRequest, TokenPair, UserMeResponse
 from motoshop_api.auth.tenant_dep import get_tenant
-from motoshop_api.auth.users import User, get_user_by_username
+from motoshop_api.auth.users import User
 from motoshop_api.config import settings
 from motoshop_api.tenants import get_tenant_config
+from motoshop_api.users.service import get_user_for_auth
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -29,7 +30,7 @@ _DUMMY_BCRYPT_HASH = bcrypt.hashpw(b"dummy_password_that_never_matches", bcrypt.
 @limiter.limit("10/minute")
 async def login(request: Request, body: LoginRequest) -> TokenPair:
     """Login con username/password. Retorna access + refresh tokens."""
-    user = get_user_by_username(body.username)
+    user = await get_user_for_auth(body.username)
 
     if user is None:
         # Timing-safe: ejecutar verify contra hash dummy para consumir tiempo
@@ -51,7 +52,11 @@ async def login(request: Request, body: LoginRequest) -> TokenPair:
             detail="Usuario inactivo. Contactá al administrador.",
         )
 
-    access = create_access_token(subject=user.username, role=user.role, tenants_allowed=user.tenants_allowed)
+    access = create_access_token(
+        subject=user.username,
+        role=user.role,
+        tenants_allowed=user.tenants_allowed,
+    )
     refresh = create_refresh_token(subject=user.username)
 
     return TokenPair(
@@ -73,14 +78,18 @@ async def refresh(request: Request, body: RefreshRequest) -> TokenPair:
         )
 
     username = payload.get("sub")
-    user = get_user_by_username(username)
+    user = await get_user_for_auth(username)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Usuario no encontrado",
         )
 
-    access = create_access_token(subject=user.username, role=user.role, tenants_allowed=user.tenants_allowed)
+    access = create_access_token(
+        subject=user.username,
+        role=user.role,
+        tenants_allowed=user.tenants_allowed,
+    )
     refresh_new = create_refresh_token(subject=user.username)
 
     return TokenPair(

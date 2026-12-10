@@ -8,7 +8,8 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from motoshop_api.auth.jwt import decode_token
-from motoshop_api.auth.users import User, get_user_by_username
+from motoshop_api.auth.users import User
+from motoshop_api.users.service import get_user_for_auth
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -39,7 +40,7 @@ async def get_current_user(
         )
 
     username = payload.get("sub")
-    user = get_user_by_username(username)
+    user = await get_user_for_auth(username)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -149,7 +150,7 @@ async def require_refresh_token_or_admin(
         )
 
     username = payload.get("sub")
-    user = get_user_by_username(username)
+    user = await get_user_for_auth(username)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

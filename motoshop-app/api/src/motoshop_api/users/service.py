@@ -2,16 +2,19 @@
 
 Modelo híbrido: los usuarios de users.yaml se cargan al arrancar y siguen
 funcionando; los de Supabase se superponen encima (Supabase gana por username).
-El hot-path (get_current_user) lee siempre la cache en memoria, así que tras
-cada mutación se re-sincroniza la cache desde Supabase.
+La caché se sincroniza al arrancar y tras mutaciones; cada autenticación también
+revalida el usuario en Supabase con un TTL corto para propagar cambios entre nodos.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from threading import Lock
+from time import monotonic
 
-from motoshop_api.auth.users import User, _users_cache, get_all_users
+from motoshop_api.auth.users import User, _users_cache, get_all_users, get_user_by_username
 from motoshop_api.tenants import get_all_tenants
 from motoshop_api.users import supabase_repo
 
@@ -42,12 +45,22 @@ MANAGEABLE_MODULES: list[dict[str, str]] = [
     {"key": "pos", "label": "POS: consultar ventas y comprobantes"},
     {"key": "erp-cash", "label": "Caja y bancos: movimientos y arqueos"},
     {"key": "erp-masters", "label": "Maestros: consultar productos, proveedores y terceros"},
-    {"key": "erp-masters-write", "label": "Maestros: crear y editar productos y terceros (solo admin/gerente)"},
+    {
+        "key": "erp-masters-write",
+        "label": "Maestros: crear y editar productos y terceros (solo admin/gerente)",
+    },
     {"key": "erp-anulaciones", "label": "Anular documentos (solo admin/gerente)"},
 ]
 
 _VALID_MODULE_KEYS = {m["key"] for m in MANAGEABLE_MODULES}
 VALID_ROLES = ("admin", "gerente", "vendedor")
+
+# Cada proceso (Render y cada PC del negocio) mantiene su propia caché de
+# usuarios. Una mutación de Supabase solo actualiza el proceso que la recibió;
+# revalidamos por usuario para que las demás instancias adopten roles/permisos.
+_AUTH_USER_SYNC_TTL_SECONDS = 30
+_auth_user_sync_checked_at: dict[str, float] = {}
+_auth_user_sync_lock = Lock()
 
 
 def valid_modules(modules: list[str]) -> list[str]:
@@ -158,6 +171,7 @@ def sync_users_from_supabase() -> int:
         logger.warning("sync de usuarios Supabase omitido: %s", exc)
         return 0
     synced_users = 0
+    synced_usernames: list[str] = []
     for row in rows:
         uname = row.get("username", "")
         if uname == "_system_config":
@@ -170,8 +184,58 @@ def sync_users_from_supabase() -> int:
                         os.environ[k_upper] = v_val
             continue
         _users_cache[uname] = row_to_user(row)
+        synced_usernames.append(uname)
         synced_users += 1
+    now = monotonic()
+    with _auth_user_sync_lock:
+        for username in synced_usernames:
+            _auth_user_sync_checked_at[username] = now
     return synced_users
+
+
+def refresh_auth_user_from_supabase(username: str) -> None:
+    """Actualiza en este proceso el usuario gestionado antes de autorizarlo.
+
+    La consulta es por usuario y se limita a una cada 30 s por proceso. Si
+    Supabase no está configurado o no responde, se conserva la caché existente
+    para mantener el comportamiento de degradación offline.
+    """
+    username = username.strip()
+    if (
+        not username
+        or os.getenv("SUPABASE_USERS_OVERRIDE", "true").lower() == "false"
+        or not supabase_repo.is_configured()
+    ):
+        return
+
+    now = monotonic()
+    with _auth_user_sync_lock:
+        last_checked = _auth_user_sync_checked_at.get(username, 0.0)
+        if now - last_checked < _AUTH_USER_SYNC_TTL_SECONDS:
+            return
+        _auth_user_sync_checked_at[username] = now
+
+    try:
+        row = supabase_repo.get_user(username)
+    except Exception as exc:  # noqa: BLE001 — auth conserva caché ante caída de Supabase
+        logger.warning("sync de usuario Supabase omitido: %s", type(exc).__name__)
+        return
+
+    if row is not None:
+        _users_cache[username] = row_to_user(row)
+        return
+
+    cached = _users_cache.get(username)
+    if cached is not None and cached.source == "supabase":
+        _users_cache.pop(username, None)
+
+
+async def get_user_for_auth(username: str | None) -> User | None:
+    """Resuelve el usuario con una revalidación Supabase acotada por TTL."""
+    if not isinstance(username, str) or not username.strip():
+        return None
+    await asyncio.to_thread(refresh_auth_user_from_supabase, username)
+    return get_user_by_username(username.strip())
 
 
 def count_active_admins() -> int:
