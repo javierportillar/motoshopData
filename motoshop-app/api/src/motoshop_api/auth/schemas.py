@@ -29,6 +29,7 @@ class RefreshRequest(BaseModel):
 
 class UserMeResponse(BaseModel):
     username: str
+    display_name: str = ""
     email: str
     role: str
     tenants_allowed: list[str] = []

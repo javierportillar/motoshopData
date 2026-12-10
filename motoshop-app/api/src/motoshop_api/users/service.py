@@ -69,6 +69,7 @@ def row_to_user(row: dict) -> User:
     """Construye un User de dominio desde una fila de app_users."""
     return User(
         username=row["username"],
+        display_name=(row.get("display_name") or "").strip(),
         hashed_password=row["hashed_password"],
         email=row.get("email") or "",
         role=row["role"],
@@ -83,6 +84,7 @@ def public_view(row: dict) -> dict:
     """Vista de un usuario sin el hash de contraseña, para respuestas de la API."""
     return {
         "username": row["username"],
+        "display_name": (row.get("display_name") or "").strip(),
         "email": row.get("email") or "",
         "role": row["role"],
         "tenants_allowed": list(row.get("tenants_allowed") or []),
@@ -100,6 +102,7 @@ def legacy_public_view(user: User) -> dict:
     """Represent a YAML user without pretending it can be edited in Supabase."""
     return {
         "username": user.username,
+        "display_name": user.display_name,
         "email": user.email,
         "role": user.role,
         "tenants_allowed": list(user.tenants_allowed),

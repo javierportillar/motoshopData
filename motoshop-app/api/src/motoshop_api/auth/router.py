@@ -109,6 +109,7 @@ async def get_me(
         effective = [f for f in enabled if f in allowed]
     return UserMeResponse(
         username=user.username,
+        display_name=user.display_name or user.username,
         email=user.email,
         role=user.role,
         tenants_allowed=user.tenants_allowed,

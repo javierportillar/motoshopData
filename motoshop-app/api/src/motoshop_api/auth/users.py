@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 class User(BaseModel):
     username: str
+    display_name: str = ""
     hashed_password: str
     email: str
     role: str

@@ -77,6 +77,7 @@ def create_user(
         raise HTTPException(status_code=409, detail=detail)
     row = {
         "username": payload.username,
+        "display_name": payload.display_name,
         "hashed_password": hash_password(payload.password),
         "email": payload.email.strip(),
         "role": payload.role,
@@ -111,6 +112,8 @@ def update_user(
         )
 
     patch: dict = {}
+    if payload.display_name is not None:
+        patch["display_name"] = payload.display_name
     if payload.email is not None:
         patch["email"] = payload.email.strip()
     if payload.role is not None:

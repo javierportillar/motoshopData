@@ -13,6 +13,7 @@ _USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,64}$")
 
 class UserCreate(BaseModel):
     username: str = Field(..., description="3-64 chars: letras, números, . _ -")
+    display_name: str = Field(default="", max_length=160)
     password: str = Field(..., min_length=4, max_length=128)
     email: str = Field(default="", max_length=255)
     role: str
@@ -30,6 +31,11 @@ class UserCreate(BaseModel):
         if not _USERNAME_RE.match(v):
             raise ValueError("username inválido (3-64 chars: letras, números, . _ -)")
         return v
+
+    @field_validator("display_name")
+    @classmethod
+    def validar_display_name(cls, v: str) -> str:
+        return v.strip()
 
     @field_validator("role")
     @classmethod
@@ -52,12 +58,18 @@ class UserCreate(BaseModel):
 class UserUpdate(BaseModel):
     """Edición parcial. Sólo los campos presentes se modifican."""
 
+    display_name: str | None = Field(default=None, max_length=160)
     password: str | None = Field(default=None, min_length=4, max_length=128)
     email: str | None = Field(default=None, max_length=255)
     role: str | None = None
     tenants_allowed: list[str] | None = None
     allowed_modules: list[str] | None = None
     active: bool | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def validar_display_name(cls, v: str | None) -> str | None:
+        return v.strip() if v is not None else None
 
     @field_validator("role")
     @classmethod
@@ -79,6 +91,7 @@ class UserUpdate(BaseModel):
 
 class UserPublic(BaseModel):
     username: str
+    display_name: str = ""
     email: str
     role: str
     tenants_allowed: list[str]

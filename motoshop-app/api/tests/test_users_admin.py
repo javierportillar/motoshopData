@@ -144,6 +144,7 @@ def test_empty_supabase_table_still_lists_legacy_admin(
     admin = next(item for item in body["items"] if item["username"] == "admin")
     assert admin == {
         "username": "admin",
+        "display_name": "",
         "email": "admin@test.com",
         "role": "admin",
         "tenants_allowed": [],
