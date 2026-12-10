@@ -38,6 +38,7 @@ __all__ = [
     "assert_period_open",
     "hay_cie_eli",
     "require_erp_annul",
+    "require_erp_bank_verification",
     "require_erp_collections_write",
     "require_erp_masters_write",
     "require_erp_tenant",
@@ -307,6 +308,23 @@ async def require_erp_collections_write(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Rol '{user.role}' no tiene permiso de escribir recaudos/cargos",
+        )
+    return user
+
+
+async def require_erp_bank_verification(
+    user: User = Depends(get_current_user),
+) -> User:
+    """Allow POS roles to request a bank check; ``erp-cash`` gates the route.
+
+    This creates a read-only verification job, not a receipt or cash movement.
+    Keep the role population aligned with POS invoice creation and leave the
+    route-module matrix as the explicit permission check.
+    """
+    if user.role not in ERP_WRITE_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Rol '{user.role}' no tiene permiso para verificar pagos",
         )
     return user
 

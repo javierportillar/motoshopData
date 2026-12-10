@@ -5,14 +5,15 @@ responde `202` al instante; el nodo local lo corre y el front sondea `GET`.
 
 Se verifica aquí: `POST` → **202** con `job_id`/`estado`/`expira_en`; **503**
 `scraper_no_habilitado` en la nube y **503** `tenant_no_servido` cuando el
-nodo sirve a otro tenant (nunca se cruzan tenants); **403** sin permiso de
-cobranzas (un `vendedor` no crea jobs) y **403** sin el tenant ERP
-habilitado; `GET` → **200** con el estado (y el error si lo hubo) y **404**
+nodo sirve a otro tenant (nunca se cruzan tenants); un `vendedor` con
+`erp-cash` puede crear un job y sin ese módulo recibe **403**; también **403**
+sin el tenant ERP habilitado; `GET` → **200** con el estado (y el error si lo
+hubo) y **404**
 para un job inexistente **o** de otro tenant (no se filtra la existencia de
 jobs ajenos).
 
 La cadena de guardas completa corre (JWT → matriz de módulos → tenant ERP →
-rol de cobranzas); sólo el store de jobs y el nodo son dobles.
+rol habilitado para POS); sólo el store de jobs y el nodo son dobles.
 """
 
 from __future__ import annotations
@@ -191,15 +192,37 @@ def test_post_verificaciones_503_tenant_no_servido(tmp_path: Path) -> None:
     assert jobs.jobs == {}
 
 
-def test_post_verificaciones_403_sin_permisos_de_cobranzas(tmp_path: Path) -> None:
-    """Un `vendedor` no crea jobs de verificación (es escritura de cobranzas)."""
+def test_post_verificaciones_permite_vendedor_con_erp_cash(tmp_path: Path) -> None:
+    """La persona que factura en POS puede verificar pagos con permiso erp-cash."""
+    jobs = FakeVerificationJobStore()
+    despachados: list = []
+    client = _cliente(
+        tmp_path,
+        jobs=jobs,
+        config=_config_nodo(tmp_path),
+        despachados=despachados,
+    )
+
+    response = client.post(
+        "/api/erp/bank/verificaciones",
+        json=BODY,
+        headers=_headers("ven1", "vendedor", ("erp-cash",)),
+    )
+
+    assert response.status_code == 202, response.text
+    assert jobs.get_job(TENANT_ID, response.json()["job_id"]) is not None
+    assert len(despachados) == 1
+
+
+def test_post_verificaciones_403_sin_modulo_erp_cash(tmp_path: Path) -> None:
+    """El permiso erp-cash sigue siendo obligatorio aunque el rol opere POS."""
     jobs = FakeVerificationJobStore()
     client = _cliente(tmp_path, jobs=jobs, config=_config_nodo(tmp_path))
 
     response = client.post(
         "/api/erp/bank/verificaciones",
         json=BODY,
-        headers=_headers("ven1", "vendedor", ("erp-cash",)),
+        headers=_headers("ven2", "vendedor", ("erp-invoicing",)),
     )
 
     assert response.status_code == 403, response.text

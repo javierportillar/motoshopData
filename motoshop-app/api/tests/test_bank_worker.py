@@ -277,6 +277,38 @@ def test_worker_marca_fallido_con_el_codigo_de_error_del_portal(tmp_path: Path) 
     assert "sesiÃ³n" not in str(guardado.error_codigo)
 
 
+def test_worker_cierra_el_job_si_falla_la_ingesta(tmp_path: Path) -> None:
+    """Un fallo de base tras el scrape deja estado fallido y diagnóstico visible."""
+    jobs = FakeVerificationJobStore()
+    store = FakeBankStore()
+    config = _config(tmp_path)
+    job = jobs.create_job(config.tenant, FACTURA, VALOR)
+
+    def _fallar_ingesta(*_args) -> int:
+        raise RuntimeError("base local no disponible")
+
+    store.upsert_movements = _fallar_ingesta  # type: ignore[method-assign]
+    worker = _worker(
+        tmp_path,
+        jobs=jobs,
+        store=store,
+        scraper_factory=lambda _pedir: _ScraperFalso(
+            _resultado(_movimiento(VALOR, id_externo="t-error-ingesta"))
+        ),
+    )
+
+    worker.run_once(job)
+
+    guardado = jobs.get_job(config.tenant, job.job_id)
+    assert guardado is not None
+    assert guardado.estado == EstadoJob.FALLIDO
+    assert guardado.error_codigo == "error_interno_scraper"
+    diagnostico = (guardado.resultado or {}).get("diagnostico") or {}
+    assert diagnostico["paso_final"] == "ingesta_o_clasificacion"
+    assert diagnostico["error_tipo"] == "RuntimeError"
+    assert diagnostico["error_detalle"] == "base local no disponible"
+
+
 def test_worker_no_deja_movimientos_parciales_ante_un_error(tmp_path: Path) -> None:
     """Un antibot en la pÃ¡gina 2 deja cero movimientos ingeridos."""
     jobs = FakeVerificationJobStore()

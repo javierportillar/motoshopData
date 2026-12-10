@@ -210,7 +210,11 @@ ROUTE_MODULES: dict[RouteKey, tuple[str, ...]] = {
     ("PATCH", "/api/gastos/{gasto_id}"): ("analisis",),
     ("DELETE", "/api/gastos/{gasto_id}"): ("analisis",),
     ("POST", "/api/llm/qa/chat"): ("chat-ia",),
-    **_routes("chat-ia", "/api/llm/chat/conversations", "/api/llm/chat/conversations/{conversation_id}/messages"),
+    **_routes(
+        "chat-ia",
+        "/api/llm/chat/conversations",
+        "/api/llm/chat/conversations/{conversation_id}/messages",
+    ),
     ("POST", "/api/llm/chat/conversations"): ("chat-ia",),
     ("PATCH", "/api/llm/chat/conversations/{conversation_id}"): ("chat-ia",),
     # Dedicated analysis surfaces
@@ -233,12 +237,23 @@ ROUTE_MODULES: dict[RouteKey, tuple[str, ...]] = {
 # Routes intentionally outside module RBAC. They remain protected by the stated
 # independent policy. This is exported so the CI coverage test audits the list.
 ROUTE_MODULE_EXCEPTIONS: Mapping[RouteKey, str] = {
-    ("GET", "/api/reports/download/{report_id}"): "report route rechecks bearer, tenant, and user ownership",
+    ("GET", "/api/reports/download/{report_id}"): (
+        "report route rechecks bearer, tenant, and user ownership"
+    ),
     ("POST", "/api/auth/login"): "public credential exchange",
     ("POST", "/api/auth/refresh"): "public refresh-token exchange",
     ("GET", "/api/auth/me"): "authenticated session/module bootstrap",
     ("GET", "/api/health/ready"): "public readiness probe",
     ("GET", "/api/health/data-freshness"): "public data freshness probe",
+    # Bank scraper agent control plane: every route requires the shared
+    # X-Node-Token and is not a human-user/module surface.
+    ("POST", "/api/erp/bank/node/heartbeat"): "bank node agent requires X-Node-Token",
+    ("POST", "/api/erp/bank/node/claim"): "bank node agent requires X-Node-Token",
+    ("POST", "/api/erp/bank/node/lock/renew"): "bank node agent requires X-Node-Token",
+    ("POST", "/api/erp/bank/node/lock/release"): "bank node agent requires X-Node-Token",
+    ("POST", "/api/erp/bank/node/jobs/{job_id}/progress"): "bank node agent requires X-Node-Token",
+    ("POST", "/api/erp/bank/node/jobs/{job_id}/result"): "bank node agent requires X-Node-Token",
+    ("GET", "/api/erp/bank/node/status"): "bank node agent requires X-Node-Token",
     ("POST", "/api/admin/data/refresh"): "admin JWT or machine refresh token",
     ("POST", "/api/admin/pipeline/refresh"): "admin JWT or machine refresh token",
     ("POST", "/api/llm/briefing/generate"): "admin JWT or machine refresh token",

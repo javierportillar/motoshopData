@@ -81,6 +81,7 @@ ESPERA_REINTENTO_SEG = 35.0
 #: Pausa mínima tras un fallo del portal cuando el intento fallido ya consumió
 #: el intervalo mínimo entre corridas (evita dormir 35 s extras innecesarios).
 ESPERA_MINIMA_REINTENTO_SEG = 3.0
+CODIGO_ERROR_INTERNO = "error_interno_scraper"
 
 #: Intentos de turno de sesión cuando hay ejecución concurrente o intervalo mínimo:
 #: da tiempo a que la corrida previa termine o se cumpla el intervalo de seguridad
@@ -469,33 +470,41 @@ class BankVerificationWorker:
                 error_codigo=exc.motivo,
             )
             return
+        except Exception as exc:  # noqa: BLE001 - un fallo inesperado no debe dejar el job ejecutando
+            self._fallar_por_error_inesperado(job, exc, paso_final="scraper")
+            return
         finally:
             self._job_actual = None
 
         # La ingesta ocurre DESPUÉS del scrape completo: un fallo del portal
         # deja cero movimientos (nada de filas parciales).
-        self._ingerir(resultado)
-        self._jobs.update_job(
-            job.tenant,
-            job.job_id,
-            EstadoJob.EJECUTANDO,
-            resultado={"progreso": {"paso": "buscando_el_pago", "pct": 95}},
-        )
-        coincidencia = match_by_value(
-            job.valor,
-            [
-                desde_movimiento_raspado(movimiento, resultado.tenant)
-                for movimiento in resultado.movimientos
-            ],
-            resultado.ventana,
-        )
-        self._actualizar(
-            job,
-            _estado_del_job(coincidencia),
-            resultado=self._resultado_json(
-                job, resultado, coincidencia, diagnostico=diagnostico_corrida
-            ),
-        )
+        try:
+            self._ingerir(resultado)
+            self._jobs.update_job(
+                job.tenant,
+                job.job_id,
+                EstadoJob.EJECUTANDO,
+                resultado={"progreso": {"paso": "buscando_el_pago", "pct": 95}},
+            )
+            coincidencia = match_by_value(
+                job.valor,
+                [
+                    desde_movimiento_raspado(movimiento, resultado.tenant)
+                    for movimiento in resultado.movimientos
+                ],
+                resultado.ventana,
+            )
+            self._actualizar(
+                job,
+                _estado_del_job(coincidencia),
+                resultado=self._resultado_json(
+                    job, resultado, coincidencia, diagnostico=diagnostico_corrida
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - persiste un fallo visible incluso tras leer el portal
+            self._fallar_por_error_inesperado(
+                job, exc, paso_final="ingesta_o_clasificacion"
+            )
 
     # --- implementación ---
 
@@ -699,6 +708,53 @@ class BankVerificationWorker:
             # El nodo que corre el job queda en la fila (columna `nodo`).
             nodo=self._nodo,
         )
+
+    def _fallar_por_error_inesperado(
+        self, job: VerificationJob, exc: Exception, *, paso_final: str
+    ) -> None:
+        """Cierra fallos internos con un código estable y diagnóstico saneado."""
+        causa = exc.__cause__ or exc
+        diagnostico = {
+            "job_id": job.job_id,
+            "tenant": job.tenant,
+            "iniciado_en": self._reloj().isoformat(),
+            "estado": "fallido",
+            "paso_final": paso_final,
+            "duracion_total_ms": 0,
+            "pasos": [],
+            "error_codigo": CODIGO_ERROR_INTERNO,
+            "error_tipo": type(causa).__name__,
+            "error_detalle": sanitizar_texto_error(str(exc)),
+        }
+        try:
+            registrar_corrida(job.tenant, diagnostico)
+        except Exception as error_registro:  # noqa: BLE001 - no ocultar el fallo principal
+            self._log.error(
+                "No se pudo registrar diagnóstico del job %s (%s)",
+                job.job_id,
+                type(error_registro).__name__,
+            )
+        self._log.error(
+            "Error inesperado en job %s: codigo=%s paso=%s tipo=%s detalle=%s",
+            job.job_id,
+            CODIGO_ERROR_INTERNO,
+            paso_final,
+            diagnostico["error_tipo"],
+            diagnostico["error_detalle"],
+        )
+        try:
+            self._actualizar(
+                job,
+                EstadoJob.FALLIDO,
+                resultado={"diagnostico": diagnostico},
+                error_codigo=CODIGO_ERROR_INTERNO,
+            )
+        except Exception as error_actualizacion:  # noqa: BLE001 - la base puede estar inaccesible
+            self._log.error(
+                "No se pudo persistir el fallo del job %s (%s)",
+                job.job_id,
+                type(error_actualizacion).__name__,
+            )
 
     def _ingerir(self, resultado: ScrapeResult) -> None:
         """Ingesta idempotente de los movimientos leídos."""

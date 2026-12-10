@@ -18,9 +18,10 @@ Errores (el cuerpo es `{"detail": {...}}`):
 - **404 `job_no_encontrado`**: el job no existe **o** es de otro tenant (la
   respuesta es la misma: no se revela la existencia de jobs ajenos).
 
-Guardas: `POST` exige `require_erp_tenant` **+** `require_erp_collections_write`
-(crear un job es una escritura de cobranzas); `GET` exige `require_erp_tenant`
-y el módulo `erp-cash` (es el sondeo del POS).
+Guardas: `POST` exige `require_erp_tenant`, un rol operativo de POS y el módulo
+`erp-cash`; crear una solicitud de verificación no es un recaudo ni un
+movimiento de caja. Las escrituras de cobranzas siguen reservadas a
+admin/gerente. `GET` exige `require_erp_tenant` y `erp-cash`.
 
 Además, `GET /api/erp/bank/candidates` (S7) devuelve los **candidatos por
 importe** del tenant activo: es la lectura que la UI del POS usa para
@@ -62,7 +63,11 @@ from motoshop_api.erp.bankreconciliation.value_match import (
     match_by_value,
 )
 from motoshop_api.erp.bankreconciliation.worker import BankVerificationWorker
-from motoshop_api.erp.guards import require_erp_collections_write, require_erp_tenant
+from motoshop_api.erp.guards import (
+    require_erp_bank_verification,
+    require_erp_collections_write,
+    require_erp_tenant,
+)
 from motoshop_api.tenants import Tenant
 
 router = APIRouter(prefix="/erp", tags=["erp-cash"])
@@ -233,7 +238,7 @@ def _exigir_nodo_capaz(config: NodeConfig | None, tenant: Tenant) -> None:
 def crear_verificacion(
     body: VerificacionCreate,
     tenant: Tenant = Depends(require_erp_tenant),
-    user: User = Depends(require_erp_collections_write),
+    user: User = Depends(require_erp_bank_verification),
     jobs: VerificationJobStore = Depends(get_verification_job_store),
     config: NodeConfig | None = Depends(get_node_config),
     despachar: Callable[[VerificationJob], None] = Depends(get_despachador),

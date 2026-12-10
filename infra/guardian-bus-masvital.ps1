@@ -5,8 +5,8 @@
 
   Cada vuelta:
     1. git pull --rebase de la rama de trabajo (aborta y reporta si hay conflicto).
-    2. Cambios sin commitear: corre la suite bancaria. Verde -> commit wip + push.
-       Rojo -> no commitea y lo reporta.
+    2. Cambios sin commitear: los reporta, pero no ejecuta pruebas pesadas en
+       la PC de caja ni commitea cambios del árbol de trabajo.
     3. /health de la API. Si no responde, arranca la tarea MasVitalBackendService.
     4. Latido al bus (FROM: masvital-guardian) con SHA, arbol, pull, API y suite.
 
@@ -110,18 +110,12 @@ while ($true) {
   $status = (& git -C $Repo status --porcelain) -join "`n"
   if ($status.Trim().Length -gt 0) {
     $limpio = $false
-    Push-Location (Join-Path $Repo "motoshop-app\api")
-    $out = & ".\.venv\Scripts\python.exe" -m pytest tests/ -q -k bank 2>&1
-    $codigo = $LASTEXITCODE
-    Pop-Location
-    $suite = ($out | Select-Object -Last 1)
-    # El guardián YA NO commitea. Antes hacía `git add -A` + commit "wip(banco)"
-    # cuando la suite de banco pasaba, y eso metió en main dos commits con
-    # mensaje falso que en realidad contenían el fix del ImportError (27/10).
-    # Ahora sólo avisa: un cambio sin commitear es del humano, no del vigilante.
+    $suite = "omitida: pruebas se ejecutan fuera de la PC de caja"
+    # Ejecutar pytest cada cinco minutos sobre el mismo host del scraper
+    # provoca picos de CPU/IO y contamina logs de producción. La suite corre
+    # en desarrollo/CI; el guardián sólo reporta el árbol sucio.
     $archivos = ($status -split "`n" | Where-Object { $_.Trim() } | Select-Object -First 5) -join "; "
-    Log "cambios sin commitear (suite: $suite): NO se commitea, revisar a mano: $archivos"
-    $limpio = $false
+    Log "cambios sin commitear ($suite): revisar fuera de la PC de caja: $archivos"
   }
 
   # El pull va DESPUES del rescate: con el arbol sucio `pull --rebase` se niega (128).
