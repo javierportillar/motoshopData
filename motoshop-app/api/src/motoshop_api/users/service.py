@@ -18,21 +18,32 @@ from motoshop_api.users import supabase_repo
 logger = logging.getLogger(__name__)
 
 
-# Catálogo de módulos asignables (fuente única). Las keys deben coincidir con las
-# `feature` de los items de navegación del frontend y con enabled_features del tenant.
+# Catálogo de permisos asignables desde Administración de usuarios. Incluye
+# módulos de navegación y scopes de las rutas ERP; la habilitación del tenant
+# sigue siendo un control independiente.
 MANAGEABLE_MODULES: list[dict[str, str]] = [
-    {"key": "ventas-summary", "label": "Movimientos (ventas/compras)"},
+    {"key": "ventas-summary", "label": "Movimientos, compras, proveedores y clientes"},
     {"key": "inventario", "label": "Inventario"},
     {"key": "decisiones", "label": "Decisiones"},
     {"key": "analisis", "label": "Análisis (gastos, balance)"},
     {"key": "forecast", "label": "Proyección"},
+    {"key": "abc", "label": "Análisis ABC"},
+    {"key": "dormidos", "label": "Productos dormidos"},
     {"key": "alerts", "label": "Alertas"},
     {"key": "acciones", "label": "Acciones"},
     {"key": "cohortes", "label": "Cohortes"},
     {"key": "vendedores", "label": "Vendedores"},
     {"key": "drift", "label": "Drift"},
+    {"key": "chat-ia", "label": "Asistente IA"},
+    {"key": "expiry-lots", "label": "Vencimientos y lotes"},
     {"key": "pipeline-observability", "label": "Pipeline"},
     {"key": "data-catalog", "label": "Catálogo de datos"},
+    {"key": "erp-invoicing", "label": "POS: facturar ventas y buscar productos"},
+    {"key": "pos", "label": "POS: consultar ventas y comprobantes"},
+    {"key": "erp-cash", "label": "Caja y bancos: movimientos y arqueos"},
+    {"key": "erp-masters", "label": "Maestros: consultar productos, proveedores y terceros"},
+    {"key": "erp-masters-write", "label": "Maestros: crear y editar productos y terceros (solo admin/gerente)"},
+    {"key": "erp-anulaciones", "label": "Anular documentos (solo admin/gerente)"},
 ]
 
 _VALID_MODULE_KEYS = {m["key"] for m in MANAGEABLE_MODULES}

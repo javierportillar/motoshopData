@@ -99,6 +99,9 @@ def authorize_modules(user: User, modules: tuple[str, ...]) -> User:
     if user.source == "legacy" and user.allowed_modules is None:
         return user
     granted = set(user.allowed_modules or [])
+    # Editing a master necessarily includes reading its list and detail pages.
+    if "erp-masters-write" in granted:
+        granted.add("erp-masters")
     if not granted.intersection(modules):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
