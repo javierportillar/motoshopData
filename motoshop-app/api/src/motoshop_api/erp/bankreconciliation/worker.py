@@ -78,12 +78,24 @@ LIMITE_CUENTA = 64
 #: apretar el boton. El reintento espera el turno de sesion del nodo.
 REINTENTOS_PORTAL = 1
 ESPERA_REINTENTO_SEG = 35.0
+#: Pausa mínima tras un fallo del portal cuando el intento fallido ya consumió
+#: el intervalo mínimo entre corridas (evita dormir 35 s extras innecesarios).
+ESPERA_MINIMA_REINTENTO_SEG = 3.0
 
 #: Intentos de turno de sesión cuando hay ejecución concurrente o intervalo mínimo:
 #: da tiempo a que la corrida previa termine o se cumpla el intervalo de seguridad
 #: sin abortar la verificación del operador en el POS / móvil.
 REINTENTOS_TURNO_SESION = 4
 ESPERA_TURNO_SESION_SEG = 8.0
+
+
+def _calcular_espera_reintento(traza: Any) -> float:
+    """Descuenta el tiempo ya consumido por el intento fallido para no dormir 35 s de más."""
+    duracion_ms = traza.get("duracion_total_ms") if isinstance(traza, dict) else 0
+    transcurrido_s = max(0.0, float(duracion_ms or 0) / 1000.0)
+    if transcurrido_s <= 0.0:
+        return ESPERA_REINTENTO_SEG
+    return max(ESPERA_MINIMA_REINTENTO_SEG, ESPERA_REINTENTO_SEG - transcurrido_s)
 
 
 def _pedir_codigo_en_consola(prompt: str) -> str:
@@ -362,6 +374,7 @@ class BankVerificationWorker:
                         resultado = cached
 
             diagnostico_corrida: dict[str, Any] | None = None
+            intentos_previos: list[dict[str, Any]] = []
             if resultado is not None:
                 diagnostico_corrida = {
                     "job_id": job.job_id,
@@ -375,7 +388,7 @@ class BankVerificationWorker:
                     "paginas_leidas": resultado.paginas,
                 }
             else:
-                resultado = self._raspar(job)
+                resultado = self._raspar(job, intentos_previos=intentos_previos)
                 self._recordar_scrape(job.tenant, resultado)
                 traza = getattr(self._scraper, "ultima_traza", None)
                 if isinstance(traza, dict):
@@ -388,6 +401,8 @@ class BankVerificationWorker:
                         movimientos_leidos=len(resultado.movimientos),
                         paginas_leidas=resultado.paginas,
                     )
+                if intentos_previos:
+                    diagnostico_corrida["intentos_previos"] = list(intentos_previos)
             registrar_corrida(job.tenant, diagnostico_corrida)
         except BankScrapeError as exc:
             # Sólo el código estable + traza estructural sin secretos.
@@ -408,6 +423,8 @@ class BankVerificationWorker:
                     "error_tipo": type(causa).__name__,
                     "error_detalle": sanitizar_texto_error(str(exc)),
                 }
+            if intentos_previos:
+                diagnostico_fallo["intentos_previos"] = list(intentos_previos)
             registrar_corrida(job.tenant, diagnostico_fallo)
             self._log.warning(
                 "Job de verificación fallido %s: codigo=%s paso=%s tipo=%s total=%s ms detalle=%s",
@@ -482,7 +499,12 @@ class BankVerificationWorker:
 
     # --- implementación ---
 
-    def _raspar(self, job: VerificationJob) -> ScrapeResult:
+    def _raspar(
+        self,
+        job: VerificationJob,
+        *,
+        intentos_previos: list[dict[str, Any]] | None = None,
+    ) -> ScrapeResult:
         """Raspa con reintentos para turno de sesión y fallos transitorios del portal.
 
         El portal detras de Imperva corta un click con timeout de 30 s cada
@@ -531,28 +553,48 @@ class BankVerificationWorker:
                 self._esperar(ESPERA_TURNO_SESION_SEG)
             except BankScrapeError as exc:
                 intento_portal += 1
+                traza_intento = getattr(self._scraper, "ultima_traza", None)
+                espera = _calcular_espera_reintento(traza_intento)
                 reintentable = (
                     exc.codigo == CODIGO_PORTAL_NO_DISPONIBLE
                     and intento_portal <= REINTENTOS_PORTAL
-                    and self._hay_tiempo_para_reintentar(job, ESPERA_REINTENTO_SEG)
+                    and self._hay_tiempo_para_reintentar(job, espera)
                 )
                 if not reintentable:
                     raise
-                traza_intento = getattr(self._scraper, "ultima_traza", None)
                 if isinstance(traza_intento, dict):
-                    registrar_corrida(
-                        job.tenant,
-                        {**traza_intento, "job_id": job.job_id, "estado": "reintentado"},
-                    )
+                    registro_reintento = {
+                        **traza_intento,
+                        "job_id": job.job_id,
+                        "estado": "reintentado",
+                    }
+                    registrar_corrida(job.tenant, registro_reintento)
+                else:
+                    causa = exc.__cause__ or exc
+                    registro_reintento = {
+                        "job_id": job.job_id,
+                        "tenant": job.tenant,
+                        "iniciado_en": self._reloj().isoformat(),
+                        "estado": "reintentado",
+                        "paso_final": "desconocido",
+                        "duracion_total_ms": 0,
+                        "pasos": [],
+                        "error_codigo": exc.codigo,
+                        "error_tipo": type(causa).__name__,
+                        "error_detalle": sanitizar_texto_error(str(exc)),
+                    }
+                if intentos_previos is not None:
+                    intentos_previos.append(registro_reintento)
+                progreso("reintentando_portal", 15)
                 self._log.warning(
                     "El portal no respondio (job %s, paso=%s); reintento %d/%d en %.0f s",
                     job.job_id,
-                    (traza_intento or {}).get("paso_final") if isinstance(traza_intento, dict) else "desconocido",
+                    registro_reintento.get("paso_final", "desconocido"),
                     intento_portal,
                     REINTENTOS_PORTAL,
-                    ESPERA_REINTENTO_SEG,
+                    espera,
                 )
-                self._esperar(ESPERA_REINTENTO_SEG)
+                self._esperar(espera)
 
     def _resultado_en_cache(self, job: VerificationJob) -> tuple[datetime.datetime, ScrapeResult] | None:
         """Reutiliza la última lectura si es reciente y de la misma ventana.

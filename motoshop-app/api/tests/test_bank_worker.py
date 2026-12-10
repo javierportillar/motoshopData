@@ -38,6 +38,7 @@ from motoshop_api.erp.bankreconciliation.scraper import (
 from motoshop_api.erp.bankreconciliation.store import FakeBankStore
 from motoshop_api.erp.bankreconciliation.vault import Entry, VaultNotFound
 from motoshop_api.erp.bankreconciliation.worker import (
+    ESPERA_MINIMA_REINTENTO_SEG,
     ESPERA_REINTENTO_SEG,
     ESPERA_TURNO_SESION_SEG,
     BankVerificationWorker,
@@ -527,6 +528,73 @@ def test_worker_reintenta_una_vez_cuando_el_portal_no_responde(tmp_path: Path) -
     assert scraper.llamadas == 2
     assert esperas == [ESPERA_REINTENTO_SEG]
     assert guardado.estado != EstadoJob.FALLIDO
+
+
+def test_worker_reintenta_rapido_y_conserva_traza_del_fallo_previo(tmp_path: Path) -> None:
+    """Si el primer intento tardo mas que la espera minima y fallo, reintenta rapido y preserva la traza."""
+    jobs = FakeVerificationJobStore()
+    store = FakeBankStore()
+    config = _config(tmp_path)
+    job = jobs.create_job(config.tenant, FACTURA, VALOR)
+    esperas: list[float] = []
+    pasos_publicados: list[str] = []
+
+    original_update = jobs.update_job
+
+    def _spy_update(tenant_id: str, job_id: str, estado: EstadoJob, **kwargs):
+        res = kwargs.get("resultado")
+        if isinstance(res, dict) and isinstance(res.get("progreso"), dict):
+            pasos_publicados.append(str(res["progreso"].get("paso")))
+        return original_update(tenant_id, job_id, estado, **kwargs)
+
+    jobs.update_job = _spy_update  # type: ignore[method-assign]
+
+    class _ScraperConTrazas:
+        def __init__(self) -> None:
+            self.llamadas = 0
+            self.ultima_traza: dict | None = None
+
+        def scrape(self, _config: NodeConfig, on_progress=None) -> ScrapeResult:
+            self.llamadas += 1
+            if self.llamadas == 1:
+                self.ultima_traza = {
+                    "tenant": config.tenant,
+                    "estado": "fallido",
+                    "paso_final": "enviar_login",
+                    "duracion_total_ms": 59000,
+                    "error_codigo": "portal_no_disponible",
+                }
+                raise BankScrapeError("portal_no_disponible", "timeout")
+            self.ultima_traza = {
+                "tenant": config.tenant,
+                "estado": "ok",
+                "paso_final": "movimientos_leidos",
+                "duracion_total_ms": 29800,
+            }
+            return _resultado()
+
+    worker = _worker(
+        tmp_path,
+        jobs=jobs,
+        store=store,
+        scraper_factory=lambda _pedir: _ScraperConTrazas(),
+        esperar=esperas.append,
+    )
+    worker.run_once(job)
+
+    guardado = jobs.get_job(config.tenant, job.job_id)
+    assert guardado is not None
+    assert guardado.estado != EstadoJob.FALLIDO
+    assert esperas == [ESPERA_MINIMA_REINTENTO_SEG]
+    assert "reintentando_portal" in pasos_publicados
+    diag = (guardado.resultado or {}).get("diagnostico") or {}
+    assert diag.get("estado") == "ok"
+    assert diag.get("duracion_total_ms") == 29800
+    intentos_previos = diag.get("intentos_previos") or []
+    assert len(intentos_previos) == 1
+    assert intentos_previos[0]["estado"] == "reintentado"
+    assert intentos_previos[0]["paso_final"] == "enviar_login"
+    assert intentos_previos[0]["error_codigo"] == "portal_no_disponible"
 
 
 def test_worker_no_reintenta_mas_de_una_vez(tmp_path: Path) -> None:
