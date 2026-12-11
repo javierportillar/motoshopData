@@ -55,6 +55,7 @@ class LocalRefreshStatusResponse(BaseModel):
     auto_pull_lock_exists: bool = False
     auto_pull_lock_age_seconds: float | None = None
     auto_pull_log_tail: list[str]
+    manual_auto_pull_log_tail: list[str]
     refresh_log_tail: list[str]
 
 
@@ -111,16 +112,21 @@ async def trigger_local_etl_refresh(
     creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
     )
+    manual_log_path = repo_root / "infra" / "logs" / "manual_auto_pull.log"
+    manual_log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        process = subprocess.Popen(
-            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-            cwd=str(repo_root),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-            close_fds=True,
-        )
+        with manual_log_path.open("a", encoding="utf-8") as output:
+            output.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S %z')}] Starting auto-pull process.\n")
+            output.flush()
+            process = subprocess.Popen(
+                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                cwd=str(repo_root),
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                creationflags=creation_flags,
+                close_fds=True,
+            )
     except OSError as exc:
         logger.exception("Unable to start local ETL refresh")
         raise HTTPException(status_code=503, detail="No se pudo iniciar el auto-pull local.") from exc
@@ -162,6 +168,7 @@ async def local_etl_refresh_status(
         auto_pull_lock_exists=lock_exists,
         auto_pull_lock_age_seconds=lock_age,
         auto_pull_log_tail=_safe_log_tail(log_dir / "auto_pull.log"),
+        manual_auto_pull_log_tail=_safe_log_tail(log_dir / "manual_auto_pull.log"),
         refresh_log_tail=_safe_log_tail(log_dir / "refresh_v15.log"),
     )
 
