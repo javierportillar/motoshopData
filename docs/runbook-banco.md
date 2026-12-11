@@ -260,6 +260,8 @@ de scraping corre en el nodo local del tenant, no en Render.
 | `sesion_expirada` | El portal cerró la sesión (el perfil no la renovó). | Re-logueá **a mano** en el perfil del nodo y volvé a correr. |
 | `antibot` | El portal pidió una verificación automática. | **Pará y re-logueá a mano.** No automatices ni reintentes en bucle: el job falla sin dejar movimientos parciales. |
 | `portal_no_disponible` | El portal no respondió (o el DOM cambió). | Reintentá más tarde. Si persiste, el contrato del portal (`PortalContract`) puede haber cambiado: revisar con el equipo backend. |
+| `banco_pide_esperar` | Bancolombia mostró «Debes esperar para volver a intentarlo» tras el login. | El nodo pausa los logins (15 min, luego 30/60/120). Revisá https://estadocanales.bancolombia.com (Sucursal Virtual Personas → Iniciar sesión). No reintentes a mano. |
+| `acceso_en_pausa` | El nodo tiene los logins en pausa (aviso del banco, credencial rechazada o dos logins fallidos seguidos). No se abrió el navegador. | Se levanta sola. Estado y logins del día: `GET /api/erp/bank/diagnostico` (campo `acceso`) o `uv run python scripts/bank_pausa.py` en la PC del negocio. Liberar a mano sólo con el banco en verde: `scripts/bank_pausa.py --liberar` o `POST /api/erp/bank/pausa/liberar` (admin/gerente). Variables: `BANK_PAUSA_BASE_MINUTOS`, `BANK_PAUSA_MAX_MINUTOS`, `BANK_PAUSA_FALLOS_LOGIN`. |
 
 Motivos propios del diagnóstico local del nodo:
 
