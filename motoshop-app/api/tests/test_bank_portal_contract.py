@@ -547,6 +547,72 @@ def test_credencial_invalida_falla_con_codigo_explicito(tmp_path: Path) -> None:
     assert error.value.codigo == "credencial_invalida"
 
 
+def test_login_no_se_da_por_confirmado_si_home_rebota_a_autenticacion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Un salto breve a /home seguido del regreso a login no es sesión válida."""
+
+    class _SesionRebota:
+        def __init__(self) -> None:
+            self.rutas = iter(("/home", "/autenticacion"))
+
+        def url_actual(self) -> str:
+            return next(self.rutas, "/autenticacion")
+
+        def hay_codigo_otp(self) -> bool:
+            return False
+
+        def texto_visible(self) -> str:
+            return "Mensaje informativo del banco"
+
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _segundos: None)
+    resultado = _scraper(_sesion())._esperar_ingreso_o_otp(
+        _SesionRebota(), timeout=1.0  # type: ignore[arg-type]
+    )
+
+    assert resultado is False
+
+
+def test_login_sin_rechazo_explicito_no_informa_credencial_invalida(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Un estado ambiguo del banco no se reporta como clave incorrecta."""
+    scraper = _scraper(_sesion())
+    monkeypatch.setattr(scraper, "_esperar_ingreso_o_otp", lambda *_args, **_kwargs: False)
+
+    with pytest.raises(BankScrapeError) as error:
+        scraper._autenticar(
+            _sesion(),
+            Entry(
+                username="u",
+                password="p",
+                updated_at=datetime.datetime(2026, 1, 1, 12, 0, 0),
+            ),
+        )
+
+    assert error.value.codigo == "portal_no_disponible"
+    assert "no mostró tarjetas" in str(error.value)
+
+
+def test_no_espera_tarjetas_si_bancolombia_regresa_a_autenticacion(
+    tmp_path: Path,
+) -> None:
+    """Corta el polling de 25 s al detectar que la sesión volvió al login."""
+
+    class _SesionAutenticacion:
+        def url_actual(self) -> str:
+            return "/autenticacion"
+
+        def tarjetas_de_cuenta(self) -> list[str]:
+            raise AssertionError("no debe buscar tarjetas en la pantalla de login")
+
+    with pytest.raises(BankScrapeError) as error:
+        _scraper(_sesion())._esperar_cuentas(_SesionAutenticacion(), _config(tmp_path))
+
+    assert error.value.codigo == "portal_no_disponible"
+    assert "volvió a /autenticacion" in str(error.value)
+
+
 def test_sesion_expirada_falla_con_codigo_explicito(tmp_path: Path) -> None:
     """La sesión caduca antes de leer movimientos: `sesion_expirada`."""
     sesion = _sesion(sesion_expirada=True)

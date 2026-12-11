@@ -1005,9 +1005,16 @@ class BankScraper:
                     CODIGO_CREDENCIAL_INVALIDA,
                     "el portal rechazó las credenciales de este tenant",
                 )
+            ruta = _url_segura()
+            if ruta.rstrip("/").endswith(self._spec("path_auth").rstrip("/")):
+                detalle = "el portal volvió a /autenticacion; no confirmó el ingreso"
+            elif ruta.rstrip("/").endswith(self._spec("path_home").rstrip("/")):
+                detalle = "el portal abrió /home, pero no mostró tarjetas de cuenta visibles"
+            else:
+                detalle = f"el portal no confirmó el ingreso (ruta final: {ruta or 'desconocida'})"
             raise BankScrapeError(
-                CODIGO_CREDENCIAL_INVALIDA,
-                "el portal no dejó entrar con la credencial de este tenant",
+                CODIGO_PORTAL_NO_DISPONIBLE,
+                detalle,
             )
 
         if session.hay_codigo_otp():
@@ -1028,11 +1035,12 @@ class BankScraper:
     def _esperar_ingreso_o_otp(
         self, session: PortalSession, timeout: float = 45.0
     ) -> bool:
-        """Espera a que la sesión quede abierta (o a que pida el código).
+        """Confirma el home bancario (o detecta que el banco pide código OTP).
 
         El portal procesa el login de forma asíncrona: la URL cambia un par de
-        segundos después del clic. Consultarla de inmediato daba un falso
-        negativo ("no dejó entrar") aunque el login fuera correcto.
+        segundos después del clic. Un cambio momentáneo fuera de autenticación
+        no basta para confirmar el acceso: el portal puede volver a
+        `/autenticacion` y dejar la sesión sin cuentas.
 
         La pantalla de verificación en dos pasos es un estado **intermedio
         válido**: la URL sigue siendo la de autenticación, pero el portal ya
@@ -1040,25 +1048,48 @@ class BankScraper:
         """
         limite = time.monotonic() + timeout
         intento = 0
+        vio_home = False
+        home_sin_cuentas_desde: float | None = None
+        ruta_auth = self._spec("path_auth").rstrip("/")
+        ruta_home = self._spec("path_home").rstrip("/")
         while time.monotonic() < limite:
-            actual = session.url_actual().rstrip("/")
-            if not actual.endswith(self._spec("path_auth").rstrip("/")):
-                return True
-            if session.hay_codigo_otp():
-                return True
-            if intento % 5 == 0:
-                texto = session.texto_visible().casefold()
-                if any(marca in texto for marca in MARCAS_SESION_ABIERTA):
-                    if hasattr(session, "resolver_conflicto_sesion") and session.resolver_conflicto_sesion():
-                        time.sleep(1.0)
-                        intento += 1
-                        continue
-                    raise BankScrapeError(
-                        CODIGO_SESION_CERRADA,
-                        "el banco cerró esta sesión: la cuenta se abrió en otro dispositivo",
-                    )
-                if any(marca in texto for marca in MARCAS_CREDENCIAL_INVALIDA):
+            actual = session.url_actual().split("?", 1)[0].rstrip("/")
+            if actual.endswith(ruta_auth):
+                if session.hay_codigo_otp():
+                    return True
+                # El home apareció durante el envío y luego el banco devolvió
+                # la sesión al formulario: no sigas esperando tarjetas ni
+                # permitas el falso positivo de "sesión iniciada".
+                if vio_home:
                     return False
+                if intento % 5 == 0:
+                    texto = session.texto_visible().casefold()
+                    if any(marca in texto for marca in MARCAS_SESION_ABIERTA):
+                        if hasattr(session, "resolver_conflicto_sesion") and session.resolver_conflicto_sesion():
+                            time.sleep(1.0)
+                            intento += 1
+                            continue
+                        raise BankScrapeError(
+                            CODIGO_SESION_CERRADA,
+                            "el banco cerró esta sesión: la cuenta se abrió en otro dispositivo",
+                        )
+                    if any(marca in texto for marca in MARCAS_CREDENCIAL_INVALIDA):
+                        return False
+            elif actual.endswith(ruta_home):
+                vio_home = True
+                tarjetas = getattr(session, "tarjetas_de_cuenta", None)
+                if callable(tarjetas):
+                    try:
+                        if tarjetas():
+                            return True
+                    except Exception:
+                        pass
+                if home_sin_cuentas_desde is None:
+                    home_sin_cuentas_desde = time.monotonic()
+                elif time.monotonic() - home_sin_cuentas_desde >= 25.0:
+                    return False
+            else:
+                home_sin_cuentas_desde = None
             intento += 1
             time.sleep(SONDEO_S)
         return False
@@ -1114,6 +1145,15 @@ class BankScraper:
         etiquetas: list[str] = []
         intento = 0
         while time.monotonic() < limite:
+            try:
+                ruta = session.url_actual().split("?", 1)[0].rstrip("/")
+            except Exception:
+                ruta = ""
+            if ruta.endswith(self._spec("path_auth").rstrip("/")):
+                raise BankScrapeError(
+                    CODIGO_PORTAL_NO_DISPONIBLE,
+                    "el portal volvió a /autenticacion mientras se cargaban las cuentas; no confirmó la sesión",
+                )
             etiquetas = session.tarjetas_de_cuenta()
             if self._buscar_etiqueta(etiquetas, config.account_label) is not None:
                 return etiquetas
