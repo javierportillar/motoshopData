@@ -118,6 +118,9 @@ function Invoke-Step {
         $excerpt = $excerptLines -join "`n"
 
         if ($exitCode -ne 0) {
+            $failureLines = $excerptLines | Select-Object -Last 15
+            $failureSummary = ($failureLines -join "`n") -replace '(?i)(password|token|secret|access[_-]?key|api[_-]?key)(\s*[:=]\s*)[^\s,;]+', '$1$2[REDACTED]'
+            Write-Log "$StepName failed with exit code $exitCode. Last output lines:`n$failureSummary" "ERROR"
             Complete-PipelineStep -StepId $stepId -DurationSeconds $dur -LogExcerpt $excerpt -Status "failed" -ErrorMessage "Exit code $exitCode"
             throw "$StepName failed with exit code $exitCode"
         }
