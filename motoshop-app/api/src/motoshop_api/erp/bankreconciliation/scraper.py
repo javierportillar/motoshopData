@@ -1823,6 +1823,9 @@ class PlaywrightPortalSession:
 
         for elemento in elementos:
             try:
+                if self._esta_oculto_para_aria(elemento):
+                    visibles_omitidos += 1
+                    continue
                 if hasattr(elemento, "is_visible") and not elemento.is_visible():
                     visibles_omitidos += 1
                     continue
@@ -1871,6 +1874,24 @@ class PlaywrightPortalSession:
             CODIGO_CUENTA_NO_ENCONTRADA,
             f"la etiqueta de cuenta '{etiqueta}' no está en la pantalla de cuentas (nodos={len(elementos)}, ocultos={visibles_omitidos})",
         )
+
+    @staticmethod
+    def _esta_oculto_para_aria(elemento: Any) -> bool:
+        """Excluye etiquetas dentro de copias marcadas `aria-hidden=true`.
+
+        `Locator.is_visible()` sólo evalúa visibilidad CSS; el portal también
+        renderiza una copia responsive fuera del árbol accesible que puede
+        recibir el texto, pero no el clic de la tarjeta real.
+        """
+        evaluar = getattr(elemento, "evaluate", None)
+        if not callable(evaluar):
+            return False
+        try:
+            return bool(
+                evaluar("el => el.closest('[aria-hidden=\"true\"]') !== null")
+            )
+        except Exception:
+            return False
 
     def filas_de_movimientos(self) -> list[list[str]]:
         """Celdas de cada fila de la tabla "Tus movimientos".
