@@ -43,6 +43,9 @@ dev = [
 # importa perezosamente, así que el paquete importa sin esta dependencia.
 bank = [
   "playwright>=1.47",
+  # Motor del scraper desde 2026-12-11: Bancolombia rechaza los logins de
+  # Playwright estándar. Versión fija: es la probada en producción.
+  "patchright==1.64.4",
 ]
 
 [tool.ruff]
