@@ -278,13 +278,14 @@ def test_campos_de_login_solo_seleccionan_inputs_visibles() -> None:
     assert "input[formcontrolname='password']:visible" in clave_css
 
 
-def test_escribir_credenciales_acota_click_de_campos_a_cinco_segundos() -> None:
-    """Un input oculto falla rápido en vez de bloquear 30 segundos."""
+def test_escribir_credenciales_espera_angular_y_acota_clicks() -> None:
+    """Espera los campos visibles y deja que terminen de estabilizarse."""
     from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
 
     class _Campo:
         def __init__(self) -> None:
             self.timeouts: list[int | None] = []
+            self.waits: list[tuple[str, int]] = []
 
         @property
         def first(self):
@@ -292,6 +293,9 @@ def test_escribir_credenciales_acota_click_de_campos_a_cinco_segundos() -> None:
 
         def count(self) -> int:
             return 1
+
+        def wait_for(self, *, state: str, timeout: int) -> None:
+            self.waits.append((state, timeout))
 
         def click(self, timeout: int | None = None) -> None:
             self.timeouts.append(timeout)
@@ -325,7 +329,11 @@ def test_escribir_credenciales_acota_click_de_campos_a_cinco_segundos() -> None:
 
     sesion.escribir_credenciales("usuario-de-prueba", "clave-de-prueba")
 
-    assert [campo.timeouts for campo in pagina.campos] == [[5_000], [5_000]]
+    assert [campo.waits for campo in pagina.campos] == [
+        [("visible", 20_000)],
+        [("visible", 20_000)],
+    ]
+    assert [campo.timeouts for campo in pagina.campos] == [[15_000], [15_000]]
 
 
 def test_esperar_cuentas_no_termina_con_una_copia_oculta(

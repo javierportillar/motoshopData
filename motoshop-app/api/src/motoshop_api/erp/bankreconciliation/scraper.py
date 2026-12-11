@@ -1644,13 +1644,15 @@ class PlaywrightPortalSession:
         """
         t0 = time.monotonic()
         campo_usuario = self._localizar(self._spec("login_usuario"))
-        self._click_acotado(campo_usuario, 5_000)
+        self._esperar_campo_login(campo_usuario, "usuario")
+        self._click_acotado(campo_usuario, 15_000)
         t_u_click = time.monotonic()
         self._limpiar_campo(campo_usuario)
         self._llamar(campo_usuario.press_sequentially, usuario, delay=10)
         t_u_type = time.monotonic()
         campo_clave = self._localizar(self._spec("login_clave"))
-        self._click_acotado(campo_clave, 5_000)
+        self._esperar_campo_login(campo_clave, "clave")
+        self._click_acotado(campo_clave, 15_000)
         t_p_click = time.monotonic()
         self._limpiar_campo(campo_clave)
         self._llamar(campo_clave.press_sequentially, clave, delay=15)
@@ -1664,8 +1666,45 @@ class PlaywrightPortalSession:
             "type_p_ms": int((t_fin - t_p_click) * 1000),
         }
 
-    def esperar_boton_login_habilitado(self, timeout_s: float = 2.5) -> bool:
-        """Espera brevemente a que Angular habilite el botón de inicio de sesión."""
+    def _esperar_campo_login(
+        self, campo: Any, nombre: str, timeout_ms: int = 20_000
+    ) -> None:
+        """Espera el render visible de Angular antes de interactuar con el campo."""
+        objetivo = getattr(campo, "first", campo)
+        esperar = getattr(objetivo, "wait_for", None)
+        if callable(esperar):
+            try:
+                self._llamar(esperar, state="visible", timeout=timeout_ms)
+            except BankScrapeError as exc:
+                raise BankScrapeError(
+                    CODIGO_PORTAL_NO_DISPONIBLE,
+                    (
+                        "el portal abrió la autenticación, pero Angular no dejó "
+                        f"visible el campo de {nombre} tras {timeout_ms // 1000} s"
+                    ),
+                ) from exc
+            return
+
+        # Compatibilidad con dobles de prueba o sesiones alternativas sin
+        # Locator.wait_for; producción usa la espera nativa de Playwright.
+        limite = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < limite:
+            try:
+                if objetivo.count() > 0 and objetivo.is_visible():
+                    return
+            except Exception:
+                pass
+            time.sleep(SONDEO_S)
+        raise BankScrapeError(
+            CODIGO_PORTAL_NO_DISPONIBLE,
+            (
+                "el portal abrió la autenticación, pero Angular no dejó "
+                f"visible el campo de {nombre} tras {timeout_ms // 1000} s"
+            ),
+        )
+
+    def esperar_boton_login_habilitado(self, timeout_s: float = 8.0) -> bool:
+        """Da tiempo a Angular para validar y habilitar el formulario."""
         boton = self._localizar(self._spec("login_enviar"))
         limite = time.monotonic() + timeout_s
         while time.monotonic() < limite:
