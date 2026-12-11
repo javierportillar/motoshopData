@@ -226,28 +226,55 @@ async def duckdb_not_ready_handler(request: Request, _exc: DuckDBNotReadyError) 
     )
 
 
-# â”€â”€ MySQL offline â†’ 503 graceful (mitigaciÃ³n SPOF Windows, F6-D) â”€â”€â”€â”€â”€â”€
+# MySQL operational errors return a diagnostic 503 without exposing SQL data.
 @app.exception_handler(sqlalchemy.exc.OperationalError)
-async def mysql_offline_handler(request: Request, _exc: sqlalchemy.exc.OperationalError) -> JSONResponse:
-    """Endpoints que dependen de MySQL devuelven 503 elegante cuando la PC estÃ¡ apagada."""
+async def mysql_offline_handler(
+    request: Request, exc: sqlalchemy.exc.OperationalError
+) -> JSONResponse:
+    """Return a safe diagnostic when a MySQL-backed operation fails."""
     logger = structlog.get_logger("motoshop")
-    logger.warning("mysql_unavailable", path=str(request.url.path))
+    driver_error = getattr(exc, "orig", None)
+    driver_args = getattr(driver_error, "args", ())
+    mysql_code = (
+        driver_args[0]
+        if driver_args and isinstance(driver_args[0], int)
+        else None
+    )
+    logger.error(
+        "mysql_operational_error",
+        path=str(request.url.path),
+        mysql_code=mysql_code,
+        driver_error_type=(
+            type(driver_error).__name__ if driver_error is not None else None
+        ),
+    )
     if _assistant_path(request):
         return problem_response(
             503,
             "https://api.motoshop/errors/dependency-unavailable",
-            "La fuente de datos no estÃ¡ disponible temporalmente.",
+            "La fuente de datos no está disponible temporalmente.",
             _assistant_request_id(request),
+        )
+    if settings.env == "prod":
+        detail = (
+            "Funcionalidad no disponible en cloud. "
+            "Requiere el sistema operativo encendido. "
+            "Predicciones y alertas están disponibles 24/7."
+        )
+    else:
+        code_hint = f" (MySQL {mysql_code})" if mysql_code is not None else ""
+        detail = (
+            "El nodo respondió, pero falló una operación en la base de datos del ERP"
+            f"{code_hint}. El PC puede seguir encendido; confirma el estado de la "
+            "factura en SgHermes antes de reintentar."
         )
     return JSONResponse(
         status_code=503,
         content={
-            "detail": (
-                "Funcionalidad no disponible en cloud. "
-                "Requiere el sistema operativo encendido. "
-                "Predicciones y alertas estÃ¡n disponibles 24/7."
-            ),
+            "detail": detail,
             "status": "degraded",
+            "error_code": "database_operational_error",
+            "database_error_code": mysql_code,
             "available_endpoints": ["/health", "/api/auth/*", "/api/alerts/*", "/api/forecast/*", "/api/metrics/*", "/api/products/*", "/api/purchase-plans/*"],
         },
     )
