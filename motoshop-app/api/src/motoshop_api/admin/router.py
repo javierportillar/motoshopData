@@ -115,28 +115,18 @@ async def trigger_local_etl_refresh(
     if not script.is_file() or not powershell:
         raise HTTPException(status_code=503, detail="No se encontró el auto-pull local de MotoShop.")
 
-    creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
-        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
-    )
+    if _manual_refresh_process is not None and _manual_refresh_process.poll() is None:
+        raise HTTPException(status_code=409, detail="Ya hay un auto-pull manual en ejecución.")
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     manual_log_path = repo_root / "infra" / "logs" / "manual_auto_pull.log"
     manual_log_path.parent.mkdir(parents=True, exist_ok=True)
-    script_literal = str(script).replace("'", "''")
-    log_literal = str(manual_log_path).replace("'", "''")
-    powershell_literal = powershell.replace("'", "''")
-    command = (
-        "$ErrorActionPreference='Stop'; "
-        f"Add-Content -LiteralPath '{log_literal}' -Value ('['+(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')+'] PowerShell wrapper started.'); "
-        f"& '{powershell_literal}' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{script_literal}'; "
-        "$childExit = $LASTEXITCODE; "
-        f"Add-Content -LiteralPath '{log_literal}' -Value ('['+(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')+'] Child exit='+$childExit); "
-        "exit $childExit"
-    )
     try:
         with manual_log_path.open("a", encoding="utf-8") as output:
             output.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S %z')}] Starting auto-pull process.\n")
             output.flush()
             process = subprocess.Popen(
-                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
                 cwd=str(repo_root),
                 stdin=subprocess.DEVNULL,
                 stdout=output,
