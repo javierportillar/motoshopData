@@ -31,6 +31,10 @@ GRANT SELECT, INSERT, UPDATE ON `detfventas` TO 'app_writer'@'localhost';
 GRANT SELECT, INSERT, UPDATE ON `detapago` TO 'app_writer'@'localhost';
 GRANT SELECT, INSERT, UPDATE ON `detcuentas` TO 'app_writer'@'localhost';
 
+-- POS annulment (slice 5): flip financing state and write the audit reason.
+GRANT UPDATE ON `financiacion` TO 'app_writer'@'localhost';
+GRANT INSERT ON `motanudoc` TO 'app_writer'@'localhost';
+
 -- Stock (slice 3): product master carries `existencia` stock; ubiprodbod is
 -- the per-warehouse allocation.
 GRANT SELECT, UPDATE ON `productos` TO 'app_writer'@'localhost';
