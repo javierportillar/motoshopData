@@ -34,6 +34,7 @@ from motoshop_api.erp.bankreconciliation.portal_pages import CONTRATO_PORTAAL, P
 from motoshop_api.erp.bankreconciliation.scraper import (
     BankScrapeError,
     BankScraper,
+    PlaywrightPortalSession,
     SessionSlotError,
     acquire_session_slot,
 )
@@ -140,6 +141,97 @@ def test_cuenta_se_selecciona_por_etiqueta_y_nunca_por_indice(tmp_path: Path) ->
     assert sesion.cuenta_abierta == ETIQUETA_TENANT
     assert sesion.tarjetas_de_cuenta() == [ETIQUETA_OTRO_TENANT, ETIQUETA_TENANT]
     assert resultado.cuenta == ETIQUETA_TENANT
+
+
+def test_tarjetas_de_cuenta_ignora_copias_ocultas_y_devuelve_solo_visibles() -> None:
+    """La copia `aria-hidden`/CSS oculta no cuenta como tarjeta abrible."""
+
+    class _Elemento:
+        def __init__(self, texto: str, visible: bool, aria_oculto: bool) -> None:
+            self._texto = texto
+            self._visible = visible
+            self._aria_oculto = aria_oculto
+            self._scripts: list[str] = []
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def inner_text(self, timeout: int | None = None) -> str:
+            return self._texto
+
+        def evaluate(self, script: str) -> bool:
+            self._scripts.append(script)
+            return self._aria_oculto
+
+    class _ElementoQueFalla(_Elemento):
+        def is_visible(self) -> bool:
+            raise RuntimeError("visibilidad no disponible")
+
+    class _Localizador:
+        def __init__(self, elementos: list[_Elemento]) -> None:
+            self._elementos = elementos
+
+        def all(self) -> list[_Elemento]:
+            return self._elementos
+
+    class _Sesion:
+        def __init__(self, elementos: list[_Elemento]) -> None:
+            self._elementos = elementos
+
+        def _spec(self, nombre: str) -> str:
+            return nombre
+
+        def _localizar(self, _spec: str) -> _Localizador:
+            return _Localizador(self._elementos)
+
+        def _llamar(self, accion, *args, **kwargs):
+            return accion(*args, **kwargs)
+
+        _esta_oculto_para_aria = staticmethod(
+            PlaywrightPortalSession._esta_oculto_para_aria
+        )
+
+    elementos = [
+        _Elemento(ETIQUETA_TENANT, True, True),  # copia aria-hidden
+        _Elemento(ETIQUETA_TENANT, False, False),  # copia CSS oculta
+        _ElementoQueFalla(ETIQUETA_TENANT, True, False),  # visibilidad ilegible
+        _Elemento(ETIQUETA_TENANT, True, False),  # tarjeta real
+        _Elemento(ETIQUETA_OTRO_TENANT, True, False),
+    ]
+    assert PlaywrightPortalSession.tarjetas_de_cuenta(_Sesion(elementos)) == [
+        ETIQUETA_TENANT,
+        ETIQUETA_OTRO_TENANT,
+    ]
+    assert any("aria-hidden" in script for script in elementos[0]._scripts)
+    assert PlaywrightPortalSession.tarjetas_de_cuenta(_Sesion(elementos[:2])) == []
+
+
+def test_esperar_cuentas_no_termina_con_una_copia_oculta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sólo la aparición de una tarjeta visible corta la espera del home."""
+
+    class _Sesion:
+        def __init__(self) -> None:
+            self.llamadas = 0
+
+        def tarjetas_de_cuenta(self) -> list[str]:
+            self.llamadas += 1
+            return [] if self.llamadas < 3 else [ETIQUETA_TENANT]
+
+        def responder_inactividad(self) -> bool:
+            return False
+
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _s: None)
+    sesion = _Sesion()
+    scraper = BankScraper(vault=_VaultFalso())
+
+    etiquetas = scraper._esperar_cuentas(
+        sesion, _config(tmp_path), timeout=1.0  # type: ignore[arg-type]
+    )
+
+    assert etiquetas == [ETIQUETA_TENANT]
+    assert sesion.llamadas >= 3
 
 
 def test_etiquetas_de_distintos_tenants_solo_abre_la_del_tenant_actual(tmp_path: Path) -> None:

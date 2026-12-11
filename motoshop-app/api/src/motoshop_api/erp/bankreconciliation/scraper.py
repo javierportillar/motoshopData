@@ -1789,28 +1789,35 @@ class PlaywrightPortalSession:
     # --- cuentas y movimientos ---
 
     def tarjetas_de_cuenta(self) -> list[str]:
-        """Etiquetas de las cuentas de la pantalla, en el orden en que aparecen.
+        """Etiquetas de las cuentas **visibles** de la pantalla, en orden.
 
-        En el home real cada producto es una tarjeta y su etiqueta es el `<p>`
-        con la clase `text-ellipsis` (ver `account_card_label` del contrato).
+        El portal renderiza copias responsive dentro de `aria-hidden` o con
+        CSS oculto; esas copias no son la tarjeta que se puede abrir. Se
+        excluyen para que la espera del home no termine antes de que la
+        tarjeta real esté en pantalla.
         """
-        loc = self._localizar(self._spec("account_card_label"))
-        try:
-            etiquetas = self._llamar(
-                loc.evaluate_all,
-                "elements => elements.map(el => (el.innerText || '').trim()).filter(Boolean)",
-            )
-            if isinstance(etiquetas, list):
-                return etiquetas
-        except Exception:
-            pass
-
-        etiquetas_fallback: list[str] = []
-        for elemento in self._llamar(loc.all):
-            texto = str(self._llamar(elemento.inner_text) or "").strip()
+        etiquetas: list[str] = []
+        elementos = self._llamar(self._localizar(self._spec("account_card_label")).all)
+        for elemento in elementos:
+            try:
+                if self._esta_oculto_para_aria(elemento):
+                    continue
+                if hasattr(elemento, "is_visible") and not elemento.is_visible():
+                    continue
+            except Exception:
+                # Si no se puede determinar la visibilidad, no se acepta como
+                # tarjeta abrible.
+                continue
+            try:
+                raw_texto = elemento.inner_text(timeout=1_000)
+            except TypeError:
+                raw_texto = self._llamar(elemento.inner_text)
+            except Exception:
+                continue
+            texto = str(raw_texto or "").strip()
             if texto:
-                etiquetas_fallback.append(texto)
-        return etiquetas_fallback
+                etiquetas.append(texto)
+        return etiquetas
 
     def abrir_cuenta(self, etiqueta: str) -> None:
         """Abre la cuenta con esa etiqueta (nunca por posición)."""
