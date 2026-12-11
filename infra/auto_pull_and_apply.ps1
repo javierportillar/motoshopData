@@ -53,6 +53,25 @@ function Log {
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
 
+function Test-FileLocked {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open(
+            $Path,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+        )
+        return $false
+    } catch {
+        return $true
+    } finally {
+        if ($stream) { $stream.Dispose() }
+    }
+}
+
 # ─── Pre-flight ─────────────────────────────────────────────
 
 if (!(Test-Path $RepoRoot)) {
@@ -76,6 +95,18 @@ if (Test-Path $LockFile) {
         Log "WARN" "Lock file presente (otra instancia corriendo o stale). Aborting."
         exit 0
     } else {
+        $refreshLocks = @(
+            "$RepoRoot\infra\logs\refresh_motoshop.lock",
+            "$RepoRoot\infra\logs\refresh_masvital.lock",
+            "$RepoRoot\infra\logs\step_run_all.tmp",
+            "$RepoRoot\infra\logs\step_motoshop_run_all.tmp",
+            "$RepoRoot\infra\logs\step_masvital_run_all.tmp"
+        )
+        $activeRefreshLock = $refreshLocks | Where-Object { Test-FileLocked -Path $_ } | Select-Object -First 1
+        if ($activeRefreshLock) {
+            Log "WARN" "Lock auto-pull >10min, pero el ETL sigue activo ($activeRefreshLock). Se conserva el bloqueo."
+            exit 0
+        }
         Log "WARN" "Lock file stale (>10min). Removing."
         Remove-Item $LockFile -Force
     }
