@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 1540" role="img" aria-labelledby="title desc">
+  <title id="title">Flujo de venta, transferencia y anulación</title>
+  <desc id="desc">El cajero registra una venta local. Si el pago es por transferencia, un job y un worker bancario verifican el resultado y lo vinculan a la factura. El historial permite iniciar una anulación autorizada con motivo, que revierte pagos, contabilidad e inventario.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#64748b"/></marker>
+    <style>
+      text{font-family:Segoe UI,Arial,sans-serif;fill:#172033}.title{font-size:32px;font-weight:700}.sub{font-size:20px;fill:#526176}.head{font-size:24px;font-weight:700}.body{font-size:19px;fill:#39465a}.label{font-size:18px;fill:#526176}.card{stroke-width:3}.edge{fill:none;stroke:#64748b;stroke-width:4;marker-end:url(#arrow)}.dashed{fill:none;stroke:#94a3b8;stroke-width:3;stroke-dasharray:10 8;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="840" height="1540" rx="28" fill="#f8fafc"/>
+  <text class="title" x="420" y="48" text-anchor="middle">Venta, transferencia y anulación</text>
+  <text class="sub" x="420" y="79" text-anchor="middle">Las operaciones transaccionales se ejecutan en el nodo del negocio</text>
+
+  <rect class="card" x="170" y="110" width="500" height="92" rx="18" fill="#dbeafe" stroke="#2563eb"/>
+  <text class="head" x="420" y="148" text-anchor="middle">Cajero · frontfambus</text>
+  <text class="body" x="420" y="178" text-anchor="middle">Inicia el cobro desde el POS</text>
+  <path class="edge" d="M420 202V250"/>
+
+  <polygon points="420,248 555,330 420,412 285,330" fill="#fef3c7" stroke="#d97706" stroke-width="3"/>
+  <text class="head" x="420" y="325" text-anchor="middle">Forma de pago</text>
+  <text class="body" x="420" y="354" text-anchor="middle">¿Transferencia?</text>
+
+  <path class="edge" d="M330 384C280 425 215 430 215 470"/>
+  <text class="label" x="155" y="430">No / otros medios</text>
+  <path class="edge" d="M510 384C560 425 625 430 625 470"/>
+  <text class="label" x="670" y="430">Sí</text>
+
+  <rect class="card" x="45" y="475" width="340" height="100" rx="18" fill="#e0f2fe" stroke="#0284c7"/>
+  <text class="head" x="215" y="516" text-anchor="middle">Registrar venta</text>
+  <text class="body" x="215" y="547" text-anchor="middle">en el nodo local</text>
+  <rect class="card" x="455" y="475" width="340" height="100" rx="18" fill="#fef3c7" stroke="#d97706"/>
+  <text class="head" x="625" y="516" text-anchor="middle">Crear verificación</text>
+  <text class="body" x="625" y="547" text-anchor="middle">job asíncrono por tenant</text>
+
+  <path class="edge" d="M625 575V625"/>
+  <rect class="card" x="455" y="630" width="340" height="100" rx="18" fill="#ffedd5" stroke="#c2410c"/>
+  <text class="head" x="625" y="671" text-anchor="middle">Worker bancario</text>
+  <text class="body" x="625" y="702" text-anchor="middle">verifica la transferencia</text>
+  <path class="edge" d="M625 730V780"/>
+  <rect class="card" x="455" y="785" width="340" height="100" rx="18" fill="#fef3c7" stroke="#d97706"/>
+  <text class="head" x="625" y="826" text-anchor="middle">Resultado visible</text>
+  <text class="body" x="625" y="857" text-anchor="middle">se vincula a la factura</text>
+
+  <path class="edge" d="M215 575V925H420V970"/>
+  <path class="edge" d="M625 885V925H420V970"/>
+  <rect class="card" x="170" y="975" width="500" height="100" rx="18" fill="#e2e8f0" stroke="#475569"/>
+  <text class="head" x="420" y="1017" text-anchor="middle">MySQL sgHermes</text>
+  <text class="body" x="420" y="1048" text-anchor="middle">venta e historial de facturas</text>
+
+  <path class="edge" d="M420 1075V1130"/>
+  <rect class="card" x="170" y="1135" width="500" height="105" rx="18" fill="#fef3c7" stroke="#d97706"/>
+  <text class="head" x="420" y="1177" text-anchor="middle">Anulación autorizada</text>
+  <text class="body" x="420" y="1209" text-anchor="middle">Admin/gerencia · grant · motivo · idempotencia</text>
+  <path class="edge" d="M420 1240V1295"/>
+  <rect class="card" x="170" y="1300" width="500" height="105" rx="18" fill="#fee2e2" stroke="#dc2626"/>
+  <text class="head" x="420" y="1342" text-anchor="middle">Reversar en el ERP local</text>
+  <text class="body" x="420" y="1374" text-anchor="middle">pagos · contabilidad · inventario</text>
+  <path class="edge" d="M420 1405V1450"/>
+  <rect class="card" x="250" y="1455" width="340" height="60" rx="16" fill="#ffedd5" stroke="#c2410c"/>
+  <text class="head" x="420" y="1494" text-anchor="middle">FastAPI local</text>
+</svg>
