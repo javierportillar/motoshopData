@@ -655,13 +655,16 @@ def test_worker_no_reintenta_mas_de_una_vez(tmp_path: Path) -> None:
     assert guardado.error_codigo == "portal_no_disponible"
 
 
-def test_worker_no_reintenta_codigos_que_no_son_del_portal(tmp_path: Path) -> None:
-    """Una sesion expirada no se reintenta: no es un timeout de red."""
+@pytest.mark.parametrize("codigo", ["sesion_expirada", "banco_pide_esperar"])
+def test_worker_no_reintenta_codigos_que_no_son_del_portal(
+    tmp_path: Path, codigo: str
+) -> None:
+    """Errores explícitos de acceso no se repiten como si fueran timeout."""
     jobs = FakeVerificationJobStore()
     store = FakeBankStore()
     config = _config(tmp_path)
     job = jobs.create_job(config.tenant, FACTURA, VALOR)
-    scraper = _ScraperIntermitente(_resultado(), fallos=1, codigo="sesion_expirada")
+    scraper = _ScraperIntermitente(_resultado(), fallos=1, codigo=codigo)
     esperas: list[float] = []
 
     worker = _worker_con_scraper(
@@ -677,7 +680,7 @@ def test_worker_no_reintenta_codigos_que_no_son_del_portal(tmp_path: Path) -> No
     assert guardado is not None
     assert scraper.llamadas == 1
     assert esperas == []
-    assert guardado.error_codigo == "sesion_expirada"
+    assert guardado.error_codigo == codigo
 
 
 def test_worker_no_reintenta_si_el_job_ya_vencio(tmp_path: Path) -> None:

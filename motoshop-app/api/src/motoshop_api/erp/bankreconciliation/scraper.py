@@ -117,6 +117,10 @@ CODIGO_CREDENCIAL_INVALIDA = "credencial_invalida"
 #: de redondeo cuando en realidad la cuenta está siendo usada en otra PC.
 CODIGO_SESION_CERRADA = "sesion_cerrada_por_otro_dispositivo"
 
+#: Bancolombia aplica enfriamiento temporal después de varios accesos.
+#: No se debe reintentar automáticamente: cada login adicional prolonga el bloqueo.
+CODIGO_BANCO_PIDE_ESPERAR = "banco_pide_esperar"
+
 #: Motivos por los que no se puede tomar el turno de sesión del nodo.
 MOTIVO_CONCURRENTE = "ejecucion_concurrente"
 MOTIVO_INTERVALO = "intervalo_minimo"
@@ -169,6 +173,10 @@ MARCAS_CREDENCIAL_INVALIDA = (
     "clave incorrecta",
     "datos incorrectos",
     "usuario o contraseña",
+)
+MARCAS_BANCO_PIDE_ESPERAR = (
+    "debes esperar para volver a intentarlo",
+    "debes esperar para volver a intentarlo.",
 )
 MARCAS_SESION_EXPIRADA = (
     "sesión expiró",
@@ -1054,6 +1062,17 @@ class BankScraper:
         ruta_home = self._spec("path_home").rstrip("/")
         while time.monotonic() < limite:
             actual = session.url_actual().split("?", 1)[0].rstrip("/")
+            texto = ""
+            if intento % 5 == 0:
+                try:
+                    texto = session.texto_visible().casefold()
+                except Exception:
+                    texto = ""
+                if any(marca in texto for marca in MARCAS_BANCO_PIDE_ESPERAR):
+                    raise BankScrapeError(
+                        CODIGO_BANCO_PIDE_ESPERAR,
+                        "Bancolombia pidió esperar antes de otro intento; se detuvo el acceso automático.",
+                    )
             if actual.endswith(ruta_auth):
                 if session.hay_codigo_otp():
                     return True
@@ -1063,7 +1082,6 @@ class BankScraper:
                 if vio_home:
                     return False
                 if intento % 5 == 0:
-                    texto = session.texto_visible().casefold()
                     if any(marca in texto for marca in MARCAS_SESION_ABIERTA):
                         if hasattr(session, "resolver_conflicto_sesion") and session.resolver_conflicto_sesion():
                             time.sleep(1.0)

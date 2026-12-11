@@ -573,6 +573,30 @@ def test_login_no_se_da_por_confirmado_si_home_rebota_a_autenticacion(
     assert resultado is False
 
 
+def test_login_detiene_intentos_si_bancolombia_pide_esperar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """El bloqueo temporal del banco falla sin consumir el timeout de login."""
+
+    class _SesionConBloqueo:
+        def url_actual(self) -> str:
+            return "/error-page"
+
+        def hay_codigo_otp(self) -> bool:
+            return False
+
+        def texto_visible(self) -> str:
+            return "Debes esperar para volver a intentarlo"
+
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _segundos: None)
+    with pytest.raises(BankScrapeError) as error:
+        _scraper(_sesion())._esperar_ingreso_o_otp(
+            _SesionConBloqueo(), timeout=10.0  # type: ignore[arg-type]
+        )
+
+    assert error.value.codigo == "banco_pide_esperar"
+
+
 def test_login_sin_rechazo_explicito_no_informa_credencial_invalida(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
