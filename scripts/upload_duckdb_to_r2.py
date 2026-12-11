@@ -74,7 +74,8 @@ def main():
         print("Set eas from Render Dashboard > Environment Variables.")
         sys.exit(1)
 
-    if not DB_PATH.exists():
+    pipeline_only = os.environ.get("UPLOAD_PIPELINE_ONLY", "").strip().lower() in {"1", "true", "yes"}
+    if not pipeline_only and not DB_PATH.exists():
         print(f"ERROR: DuckDB no encontrado en {DB_PATH}")
         print("Corré primero: python -m pipeline.run_all")
         sys.exit(1)
@@ -87,6 +88,11 @@ def main():
         aws_secret_access_key=R2_SECRET,
         region_name="auto",
     )
+
+    if pipeline_only:
+        _upload_file(s3, PIPELINE_DB_PATH, f"{TENANT}_pipeline_runs.duckdb")
+        _upload_file(s3, PIPELINE_DB_PATH, "pipeline_runs.duckdb")
+        return
 
     _upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb")
 

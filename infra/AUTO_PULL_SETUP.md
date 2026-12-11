@@ -176,6 +176,18 @@ if (Test-Path $logFile) {
 
 Asimetría histórica resuelta: ahora los 3 ambientes son self-updating.
 
+### Refresh del snapshot DuckDB tras cambios del ETL
+
+Cuando un commit cambia `pipeline/`, `scripts/upload_duckdb_to_r2.py`,
+`scripts/build_metrics_duckdb.py` o `infra/refresh_v15.ps1`, el auto-pull ejecuta
+`infra/refresh_v15.ps1 -Tenant motoshop -RequireSalesReturns`. Copia el DuckDB
+actual a staging, reconstruye Bronze/Silver/Gold y exige que existan tanto la
+referencia S16 en `detcuentas` como sus líneas enlazadas antes de publicar. Luego
+publica el snapshot completo a R2 y solicita el refresh de las APIs local y cloud.
+Si falla, publica solo el estado de la corrida, nunca un snapshot parcial. Los
+cambios de notebooks y Jobs siguen sincronizándose con Databricks. El resultado
+queda en `infra/logs/refresh_v15.log`.
+
 ---
 
 ## V1.5 Refresh — DuckDB Data Refresh (NEW)

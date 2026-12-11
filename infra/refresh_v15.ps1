@@ -10,8 +10,10 @@
 
 param(
     [string]$ApiBaseUrl = "https://api.fragloesja.uk",
+    [string]$LocalApiBaseUrl = "http://127.0.0.1:8000",
     [string]$ApiToken = $env:MOTO_API_TOKEN,
-    [string]$Tenant = "motoshop"
+    [string]$Tenant = "motoshop",
+    [switch]$RequireSalesReturns
 )
 
 # Fallback a REFRESH_TOKEN si no hay MOTO_API_TOKEN
@@ -19,10 +21,12 @@ if (-not $ApiToken) { $ApiToken = $env:REFRESH_TOKEN }
 
 $ErrorActionPreference = "Stop"
 $logFile = Join-Path $PSScriptRoot "logs\refresh_v15.log"
-$rootDir = Resolve-Path (Join-Path $PSScriptRoot "..")
+$rootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+Set-Location -LiteralPath $rootDir
 $python = Join-Path $rootDir ".venv-infra\Scripts\python.exe"
 $dbHelper = Join-Path $rootDir "scripts\pipeline_runs_db.py"
 $uploadScript = Join-Path $rootDir "scripts\upload_duckdb_to_r2.py"
+$stagingDuckdbPath = $null
 
 # ── Helpers de logging a archivo ──────────────────────────────────────────────
 function Write-Log {
@@ -137,18 +141,23 @@ if (-not (Test-Path $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
 
-# Cargar vars del .env al entorno
-$envFile = Join-Path $PSScriptRoot "..\.env"
-if (Test-Path $envFile) {
-    Get-Content $envFile | ForEach-Object {
-        if ($_ -match "^\s*([^#=]+)=(.*)$") {
-            $key = $matches[1].Trim()
-            $val = $matches[2].Trim('"', "'")
-            Set-Item -Path "env:$key" -Value $val -ErrorAction SilentlyContinue
+# Cargar vars del .env del repo y de la API (donde se documentan R2 y el token).
+foreach ($envFile in @(
+    (Join-Path $rootDir ".env"),
+    (Join-Path $rootDir "motoshop-app\api\.env")
+)) {
+    if (Test-Path $envFile) {
+        Get-Content $envFile | ForEach-Object {
+            if ($_ -match "^\s*([^#=]+)=(.*)$") {
+                $key = $matches[1].Trim()
+                $val = $matches[2].Trim('"', "'")
+                Set-Item -Path "env:$key" -Value $val -ErrorAction SilentlyContinue
+            }
         }
+        Write-Log "Variables de entorno cargadas desde $envFile"
     }
-    Write-Log "Variables de entorno cargadas desde .env"
 }
+$originalDuckdbPath = $env:DUCKDB_PATH
 
 if (-not $ApiToken) { $ApiToken = $env:MOTO_API_TOKEN }
 
@@ -159,6 +168,22 @@ if (-not $ApiToken) {
 
 $env:PYTHONPATH = $rootDir
 $globalStart = Get-Date
+
+# Construir en un archivo temporal: el API puede seguir leyendo el snapshot
+# actual; solo se publica el nuevo después de completar y subir el pipeline.
+$stagingDuckdbPath = Join-Path $rootDir "out\${Tenant}_gold_refresh_$((Get-Date).ToString('yyyyMMdd_HHmmss')).duckdb"
+New-Item -ItemType Directory -Path (Split-Path -Parent $stagingDuckdbPath) -Force | Out-Null
+$activeDuckdbPath = if ($originalDuckdbPath) {
+    if ([System.IO.Path]::IsPathRooted($originalDuckdbPath)) { $originalDuckdbPath }
+    else { Join-Path $rootDir $originalDuckdbPath }
+} else {
+    Join-Path $rootDir "out\${Tenant}_gold.duckdb"
+}
+if (Test-Path $activeDuckdbPath) {
+    Copy-Item -LiteralPath $activeDuckdbPath -Destination $stagingDuckdbPath -Force
+    Write-Log "Snapshot actual copiado a staging antes del refresh" "INFO"
+}
+$env:DUCKDB_PATH = $stagingDuckdbPath
 
 # ── Helpers de post-publish (no loguean al DB para evitar estado stale) ───────
 function Invoke-ApiEndpoint {
@@ -197,6 +222,18 @@ try {
         $env:TENANT = $Tenant
         & $python (Join-Path $rootDir "pipeline\run_all.py")
     }
+    if (-not (Test-Path $stagingDuckdbPath) -or (Get-Item $stagingDuckdbPath).Length -le 0) {
+        throw "Pipeline terminó sin producir un snapshot DuckDB válido."
+    }
+    if ($RequireSalesReturns) {
+        $validator = Join-Path $rootDir "scripts\validate_sales_returns.py"
+        $validationOutput = & $python $validator --db-path $stagingDuckdbPath 2>&1
+        $validationExitCode = $LASTEXITCODE
+        foreach ($line in $validationOutput) { Write-Log "$line" "INFO" }
+        if ($validationExitCode -ne 0) {
+            throw "El snapshot no contiene las devoluciones S16 requeridas; no se publica."
+        }
+    }
 
     # ── Cerrar run (local) ANTES de publicar a R2 ─────────────────────────
     $totalDur = [math]::Round(((Get-Date) - $globalStart).TotalSeconds, 1)
@@ -212,23 +249,38 @@ try {
     }
     Write-Log "Upload a R2 completado para $Tenant" "OK"
 
-    # ── Refrescar API desde R2 (encuentra datos frescos + run completo) ───
+    # ── Refrescar API local y nube desde R2 ───────────────────────────────
+    Invoke-ApiEndpoint -Method POST -Url "$LocalApiBaseUrl/api/admin/data/refresh"
     Invoke-ApiEndpoint -Method POST -Url "$ApiBaseUrl/api/admin/data/refresh"
     Invoke-ApiEndpoint -Method POST -Url "$ApiBaseUrl/api/admin/pipeline/refresh"
 
     Write-Log "Pipeline refresh de $Tenant completado exitosamente" "OK"
+    if (Test-Path $stagingDuckdbPath) {
+        Remove-Item -LiteralPath $stagingDuckdbPath -Force -ErrorAction SilentlyContinue
+    }
 
 } catch {
     $err = $_.Exception.Message
-    Write-Log "Refresh failed para $Tenant: $err" "ERROR"
+    Write-Log "Refresh failed para ${Tenant}: $err" "ERROR"
     $totalDur = [math]::Round(((Get-Date) - $globalStart).TotalSeconds, 1)
     Complete-PipelineRun -DurationSeconds $totalDur -Status "failed" -ErrorMessage $err
 
-    # Publicar incluso en falla para que el estado sea visible en API
+    # Publicar solo el estado fallido; nunca subir un Gold parcial.
     $env:TENANT = $Tenant
+    $env:UPLOAD_PIPELINE_ONLY = "1"
     & $python $uploadScript 2>$null
-    Invoke-ApiEndpoint -Method POST -Url "$ApiBaseUrl/api/admin/data/refresh"
+    Remove-Item "env:UPLOAD_PIPELINE_ONLY" -ErrorAction SilentlyContinue
     Invoke-ApiEndpoint -Method POST -Url "$ApiBaseUrl/api/admin/pipeline/refresh"
 
+    if ($stagingDuckdbPath -and (Test-Path $stagingDuckdbPath)) {
+        Remove-Item -LiteralPath $stagingDuckdbPath -Force -ErrorAction SilentlyContinue
+    }
+
     exit 1
+} finally {
+    if ($originalDuckdbPath) {
+        Set-Item -Path "env:DUCKDB_PATH" -Value $originalDuckdbPath
+    } else {
+        Remove-Item "env:DUCKDB_PATH" -ErrorAction SilentlyContinue
+    }
 }

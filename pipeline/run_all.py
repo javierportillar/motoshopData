@@ -403,6 +403,8 @@ def run_all(enable_stats: bool = True) -> str:
     silver.dim_bodega(con)
     silver.fact_ventas(con)
     silver.fact_ventas_detalle(con)
+    # Las notas S16 se vinculan mediante bronze_detcuentas; un cambio de esta
+    # lógica requiere reconstruir el snapshot para corregir también el histórico.
     silver.fact_ventas_devoluciones(con)
     silver.fact_compras(con)
     silver.fact_compras_detalle(con)

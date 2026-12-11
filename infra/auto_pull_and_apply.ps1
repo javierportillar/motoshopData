@@ -10,8 +10,9 @@
 #   4. Si cambió motoshop-app/api/** → restart API
 #   5. Si cambió notebooks/gold/** → sync notebooks a Databricks
 #   6. Si cambió infra/create_full_workflow.py → re-deploy workflow
-#   7. Si hay migrations SQL nuevas (F7-* o F8-*) → log WARNING (humano debe aplicar manual)
-#   8. Log resultado a infra\logs\auto_pull.log
+#   7. Si cambia el ETL local → reconstruir DuckDB, publicar a R2 y refrescar APIs
+#   8. Si hay migrations SQL nuevas (F7-* o F8-*) → log WARNING (humano debe aplicar manual)
+#   9. Log resultado a infra\logs\auto_pull.log
 #
 # Disparado por Scheduled Task cada 5 min con catch-up.
 # Configuración en infra\AUTO_PULL_SETUP.md
@@ -116,10 +117,16 @@ try {
     $fullWorkflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_full_workflow\.py$" }
     $twoStageWorkflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_gold_workflow\.py$" }
     $workflowChanged = @($fullWorkflowChanged) + @($twoStageWorkflowChanged)
+    $dataPipelineChanged = $changedFiles | Where-Object {
+        $_ -match '^pipeline/(?!tests/).+\.(py|sql)$' -or
+        $_ -match '^scripts/(upload_duckdb_to_r2|build_metrics_duckdb|validate_sales_returns)\.py$' -or
+        $_ -eq 'motoshop-app/api/scripts/build_metrics_duckdb.py' -or
+        $_ -eq 'infra/refresh_v15.ps1'
+    }
     $migrationsNew = $changedFiles | Where-Object { $_ -match "^infra/migrations/F[7-9]-\d+.*\.sql$" }
     $scriptsChanged = $changedFiles | Where-Object { $_ -match "^infra/(start_|check_|auto_).*\.ps1$" }
 
-    Log "INFO" "Changed files: $($changedFiles.Count). API=$($apiChanged.Count), notebooks=$($notebooksChanged.Count), workflow=$($workflowChanged.Count), migrations=$($migrationsNew.Count), scripts=$($scriptsChanged.Count)"
+    Log "INFO" "Changed files: $($changedFiles.Count). API=$($apiChanged.Count), notebooks=$($notebooksChanged.Count), workflow=$($workflowChanged.Count), pipeline=$($dataPipelineChanged.Count), migrations=$($migrationsNew.Count), scripts=$($scriptsChanged.Count)"
 
     if ($DryRun) {
         Log "INFO" "DryRun mode. No changes applied."
@@ -340,6 +347,33 @@ try {
             Log "ERROR" "create_gold_workflow.py falló: $deployOutput"
         } else {
             Log "INFO" "Active two-job workflow redeploy OK"
+        }
+    }
+
+    # El API usa un snapshot DuckDB local publicado en R2. Sin este paso, los
+    # cambios de Silver/Gold quedan en el código pero los informes siguen leyendo
+    # el snapshot anterior hasta el refresh nocturno.
+    if ($dataPipelineChanged.Count -gt 0) {
+        $refreshScript = "$RepoRoot\infra\refresh_v15.ps1"
+        if (-not (Test-Path $refreshScript)) {
+            Log "ERROR" "ETL cambió, pero no existe infra\refresh_v15.ps1; no se pudo reconstruir DuckDB."
+        } else {
+            Log "INFO" "ETL cambió ($($dataPipelineChanged.Count) archivos). Ejecutando refresh completo de MotoShop..."
+            $refreshArgs = @(
+                "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-WindowStyle", "Hidden",
+                "-File", $refreshScript,
+                "-Tenant", "motoshop",
+                "-RequireSalesReturns"
+            )
+            $null = & powershell.exe @refreshArgs 2>&1
+            $refreshExitCode = $LASTEXITCODE
+            if ($refreshExitCode -ne 0) {
+                Log "ERROR" "Refresh ETL de MotoShop falló (exit=$refreshExitCode). Revisar infra\logs\refresh_v15.log."
+            } else {
+                Log "INFO" "Refresh ETL de MotoShop completado; DuckDB publicado y API refrescada."
+            }
         }
     }
 
