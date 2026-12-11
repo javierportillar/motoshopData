@@ -144,14 +144,23 @@ claro no queda en disco, ni en el `.env`, ni en `argv`, ni en los logs.
 
 El Mac guarda **ambos** tenants y cambia de tenant relanzando la API con otro `BANK_TENANT`.
 
-### 2.2 Navegador (Playwright)
+### 2.2 Navegador y motor (patchright)
 
-```bash
-uv run --with playwright playwright install chromium
-```
+El scraper abre el **Chrome instalado** de la PC (`channel=chrome`); no hace falta bajar
+Chromium. El motor que lo maneja es **patchright** (extra `bank` del `pyproject.toml`).
 
-> Cuando la slice del scraper agregue `playwright` como dependencia del proyecto, el comando
-> `uv run playwright install chromium` alcanza.
+- **Por qué:** desde el 2026-12-11 Bancolombia rechaza con «Debes esperar» los logins de
+  Playwright estándar (detecta que un programa controla el navegador), aun con ritmo
+  humano, ventana real y perfil limpio. Con patchright el login entra a la primera.
+- **Instalación: automática.** Cada arranque de la API corre `infra/sync_api_deps.py`
+  (desde `api_launcher.py` en MotoShop y `start_api_masvital.ps1` en MasVital): si cambió
+  `pyproject.toml`, instala en el `.venv` el núcleo + el extra `bank` con `uv` o con el pip
+  del `.venv`. Log: `logs/deps_sync.log`. A mano:
+  `motoshop-app\api\.venv\Scripts\python.exe infra\sync_api_deps.py`.
+- **Motor:** sin `BANK_MOTOR` se usa patchright si está instalado y Playwright si no.
+  `BANK_MOTOR=playwright` fuerza el estándar (sólo para comparar).
+- **Verificación sin tocar el banco:** `GET /api/erp/bank/diagnostico` (con `X-Tenant`)
+  devuelve `motor.efectivo` y las versiones instaladas. Debe decir `patchright`.
 
 ### 2.3 Perfil del navegador: fuera del repo y con permisos `700`
 
