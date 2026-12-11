@@ -173,7 +173,7 @@ def test_listar_propaga_el_fallo_de_supabase(_supabase_configurado, monkeypatch)
 # ── Endpoints ─────────────────────────────────────────────────────────────
 
 
-def _cliente_api() -> TestClient:
+def _cliente_api(role: str = "gerente") -> TestClient:
     app = FastAPI()
     app.include_router(bank_router, prefix="/api", dependencies=[Depends(require_route_module)])
     app.dependency_overrides[get_tenant] = lambda: TENANT_ID
@@ -187,11 +187,11 @@ def _cliente_api() -> TestClient:
     tenant.erp = TenantErpConfig(enabled=True, empresa="E01")
     _tenants_cache[TENANT_ID] = tenant
     _users_cache.clear()
-    _users_cache["gerente"] = User(
-        username="gerente",
+    _users_cache[role] = User(
+        username=role,
         hashed_password="x",
-        email="gerente@test.com",
-        role="gerente",
+        email=f"{role}@test.com",
+        role=role,
         tenants_allowed=[TENANT_ID],
         allowed_modules=["erp-cash"],
         source="supabase",
@@ -199,8 +199,8 @@ def _cliente_api() -> TestClient:
     return TestClient(app)
 
 
-def _headers() -> dict:
-    token = create_access_token("gerente", "gerente", [TENANT_ID])
+def _headers(role: str = "gerente") -> dict:
+    token = create_access_token(role, role, [TENANT_ID])
     return {"Authorization": f"Bearer {token}", "X-Tenant": TENANT_ID}
 
 
@@ -272,6 +272,26 @@ def test_post_estampa_la_verificacion(_supabase_configurado, monkeypatch) -> Non
     assert capturado["num_documento"] == "3714"
     assert capturado["verificado_por"] == "gerente"
     assert capturado["fecha_movimiento"] == "2026-10-27"
+
+
+def test_vendedor_con_erp_cash_puede_estampar_verificacion_de_venta(
+    _supabase_configurado, monkeypatch
+) -> None:
+    monkeypatch.setattr(repo, "guardar", lambda **kwargs: True)
+
+    respuesta = _cliente_api(role="vendedor").post(
+        "/api/erp/bank/ventas/S15/4771/verificacion",
+        headers=_headers(role="vendedor"),
+        json={
+            "fecha_venta": "2026-12-08",
+            "valor": "3800.00",
+            "estado": "verificado",
+            "job_id": "job-vendedor",
+        },
+    )
+
+    assert respuesta.status_code == 200, respuesta.text
+    assert respuesta.json() == {"guardado": True}
 
 
 def test_post_estampado_rechaza_campos_desconocidos(_supabase_configurado) -> None:

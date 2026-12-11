@@ -20,7 +20,7 @@ Payment mapping (legacy ``formapago``):
 
     EFECTIVO     -> F01   (caja, tippag=1)
     DATAFONO     -> F03   (tarjeta debito, tippag=2)
-    TRANSFERENCIA-> F07   (transferencia banco, tippag=2)
+    TRANSFERENCIA-> the tenant's `CONSIGNACION BANCO` form (resolved by label)
     CREDITO      -> F10   (cuentas x cobrar, tippag=4)
 """
 
@@ -86,8 +86,6 @@ PAYMENT_FORM_BY_METHOD = {
     "DATAFONO": "F03",
     "TARJETA": "F03",
     "CARD": "F03",
-    "TRANSFERENCIA": "F07",
-    "TRANSFER": "F07",
     "CREDITO": "F10",
     "CREDIT": "F10",
 }
@@ -173,8 +171,33 @@ def _unit_of(item: PosSaleItem) -> str:
     return unit[:3] or "UND"
 
 
-def _form_of(method: str) -> str:
+def _form_of(method: str, repo: Any = None) -> str:
     key = str(method or "EFECTIVO").strip().upper()
+    if key in {"TRANSFERENCIA", "TRANSFER"}:
+        store = getattr(repo, "store", None)
+        resolver = getattr(store, "find_bank_consignment_form", None)
+        try:
+            form = resolver() if callable(resolver) else None
+        except Exception as exc:
+            logger.exception("pos.payment_form_catalog_unavailable")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "message": "No se pudo consultar el catálogo de formas de pago de SgHermes. Intenta de nuevo.",
+                    "code": "payment_form_catalog_unavailable",
+                    "retryable": True,
+                },
+            ) from exc
+        codpag = str((form or {}).get("codpag") or "").strip()
+        if not codpag:
+            raise HTTPException(
+                status_code=HTTP_422,
+                detail={
+                    "message": "El catálogo de SgHermes no tiene una forma única llamada CONSIGNACIÓN BANCO.",
+                    "fields": {"payments": "Revisa la forma de pago CONSIGNACIÓN BANCO en el catálogo del negocio."},
+                },
+            )
+        return codpag
     return PAYMENT_FORM_BY_METHOD.get(key, "F01")
 
 
@@ -218,7 +241,7 @@ def _to_invoice(
     ]
     payments = [
         InvoicePaymentIn(
-            codpag=_form_of(payment.method),
+            codpag=_form_of(payment.method, repo),
             amount=payment.amount,
             referencia=payment.reference,
         )
@@ -329,12 +352,12 @@ def list_pos_sales(
     tenant: Tenant = Depends(require_erp_tenant),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """Ventas creadas **por la web/POS** en ese día, con su detalle.
+    """Ventas web/POS del día y documentos anulados en Hermes, con detalle.
 
-    Se identifican por el journal de escritura (`app_doc_journal`): el motor de
-    facturación anota cada documento que crea, y SgHermes no escribe ahí. Es la
-    única forma de distinguir lo que se vendió por el POS de lo que se facturó a
-    mano en el escritorio.
+    Las ventas vigentes se identifican por el journal de escritura. Las
+    anuladas también se leen desde `facventas.estfven='A'` y su auditoría en
+    `motanudoc`, para incluir las anulaciones hechas directamente en SgHermes.
+    La fecha de consulta acepta tanto la fecha de venta como la de anulación.
 
     Los importes viajan como **texto** (nunca `float`), igual que el resto de la
     API del ERP.
@@ -346,15 +369,36 @@ def list_pos_sales(
     sql_docs = text(
         """
         SELECT f.numfven, f.codclas, f.prefven, f.fecfven, f.nitter, f.clifven,
-               f.nitvend, f.codcaj, f.codpag, f.totfven, f.estfven,
-               j.actor, j.status, j.idempotency_key
-        FROM app_doc_journal j
-        JOIN facventas f
+               f.nitvend, f.codcaj, f.codpag, fp.forpag AS nombre_formapago,
+               f.totfven, f.estfven,
+               j.id AS journal_id, j.actor, j.status, j.idempotency_key,
+               m.fecha_anulacion
+        FROM facventas f
+        LEFT JOIN formapago fp ON fp.codpag = f.codpag
+        LEFT JOIN app_doc_journal j
           ON f.codclas = j.codclas AND f.numfven = CAST(j.docnum AS CHAR)
-        WHERE j.tenant = :tenant
-          AND j.status IN ('COMMITTED', 'ANNULLED')
-          AND DATE(f.fecfven) = :fecha
-        ORDER BY f.fecfven DESC, f.numfven DESC
+         AND j.tenant = :tenant
+         AND j.status IN ('COMMITTED', 'ANNULLED')
+         AND COALESCE(j.doc_type, '') <> 'anulacion_documento'
+        LEFT JOIN (
+            SELECT codclas, numnum, MAX(fecanu) AS fecha_anulacion
+            FROM motanudoc
+            WHERE tipo = 'A'
+            GROUP BY codclas, numnum
+        ) m
+          ON m.codclas = f.codclas
+         AND CAST(m.numnum AS CHAR) = CAST(f.numfven AS CHAR)
+        WHERE (
+                j.id IS NOT NULL AND DATE(f.fecfven) = :fecha
+              )
+           OR (
+                UPPER(COALESCE(f.estfven, '')) = 'A'
+                AND (
+                    DATE(f.fecfven) = :fecha
+                    OR DATE(COALESCE(m.fecha_anulacion, f.fecfven)) = :fecha
+                )
+              )
+        ORDER BY COALESCE(m.fecha_anulacion, f.fecfven) DESC, f.numfven DESC
         LIMIT :limite
         """
     )
@@ -379,9 +423,10 @@ def list_pos_sales(
     ).bindparams(bindparam("clases", expanding=True), bindparam("numeros", expanding=True))
     sql_pagos = text(
         """
-        SELECT numnum, codclas, codpag, valpag, estado
-        FROM detapago
-        WHERE codclas IN :clases AND numnum IN :numeros
+        SELECT d.numnum, d.codclas, d.codpag, fp.forpag AS forpag, d.valpag, d.estado
+        FROM detapago d
+        LEFT JOIN formapago fp ON fp.codpag = d.codpag
+        WHERE d.codclas IN :clases AND d.numnum IN :numeros
         """
     ).bindparams(bindparam("clases", expanding=True), bindparam("numeros", expanding=True))
 
@@ -411,6 +456,7 @@ def list_pos_sales(
     for fila in pagos:
         por_doc_pagos.setdefault(str(fila["numnum"]), []).append({
             "codpag": fila["codpag"],
+            "forpag": fila["forpag"],
             "valpag": str(fila["valpag"]),
             "estado": fila["estado"],
         })
@@ -430,11 +476,20 @@ def list_pos_sales(
             "nitter": doc["nitter"],
             "vendedor": doc["nitvend"],
             "caja": doc["codcaj"],
-            "formapago": doc["codpag"],
+            "formapago": doc["nombre_formapago"] or doc["codpag"],
             "total": str(doc["totfven"]),
             "estado": doc["estfven"],
             "cajero": doc["actor"],
-            "anulada": str(doc["status"]) == "ANNULLED",
+            "anulada": (
+                str(doc["status"] or "").upper() == "ANNULLED"
+                or str(doc["estfven"] or "").upper() == "A"
+            ),
+            "fecha_anulacion": (
+                doc["fecha_anulacion"].isoformat()
+                if hasattr(doc["fecha_anulacion"], "isoformat")
+                else str(doc["fecha_anulacion"] or "") or None
+            ),
+            "origen": "POS web" if doc["journal_id"] is not None else "SgHermes",
             "lineas": por_doc_lineas.get(numero, []),
             "pagos": por_doc_pagos.get(numero, []),
         })

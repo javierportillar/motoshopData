@@ -1,4 +1,4 @@
-"""Listado de ventas hechas por el POS web (con detalle).
+"""Listado de ventas POS y documentos anulados en SgHermes (con detalle).
 
 Se distinguen por el journal de escritura: `app_doc_journal` sólo tiene filas de
 los documentos que crea el motor, no de los que se facturan a mano en SgHermes.
@@ -47,6 +47,14 @@ def engine(tmp_path, monkeypatch):
             CREATE TABLE detapago (
                 numnum TEXT, codclas TEXT, codpag TEXT, valpag REAL, estado TEXT
             )"""))
+        conn.execute(text("""
+            CREATE TABLE motanudoc (
+                numnum TEXT, codclas TEXT, fecanu TEXT, motanu TEXT, tipo TEXT
+            )"""))
+        conn.execute(text("""
+            CREATE TABLE formapago (codpag TEXT PRIMARY KEY, forpag TEXT)
+        """))
+        conn.execute(text("INSERT INTO formapago VALUES ('F01','EFECTIVO')"))
         conn.execute(text(
             "INSERT INTO app_doc_journal VALUES (1,'S15','FVP',3782,'COMMITTED','',"
             ":t,'E01','javier','sale-1',NULL,NULL,'2026-11-05 10:00:00',NULL)"
@@ -114,3 +122,49 @@ def test_no_lista_documentos_sin_journal(engine) -> None:
 
     documentos = [v["documento"] for v in resp.json()["ventas"]]
     assert documentos == ["FVP3782"]
+
+
+def test_lista_anulacion_pos_por_fecha_de_anulacion_sin_duplicar_journal(engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE facventas SET estfven='A' WHERE numfven='3782'"))
+        conn.execute(text("UPDATE app_doc_journal SET status='ANNULLED' WHERE id=1"))
+        # La anulación tiene su propia fila de journal; no debe duplicar la factura.
+        conn.execute(text(
+            "INSERT INTO app_doc_journal VALUES (2,'S15','FVP',3782,'ANNULLED',"
+            "'anulacion_documento',:t,'E01','gerente','annul-1','key-2',NULL,"
+            "'2026-11-06 09:00:00',NULL)"
+        ), {"t": TENANT})
+        conn.execute(text(
+            "INSERT INTO motanudoc VALUES ('3782','S15','2026-11-06','Prueba','A')"
+        ))
+
+    resp = _cliente().get("/api/pos/sales?fecha=2026-11-06")
+
+    assert resp.status_code == 200, resp.text
+    ventas = resp.json()["ventas"]
+    assert len(ventas) == 1
+    assert ventas[0]["documento"] == "FVP3782"
+    assert ventas[0]["anulada"] is True
+    assert ventas[0]["fecha_anulacion"] == "2026-11-06"
+    assert ventas[0]["origen"] == "POS web"
+
+
+def test_lista_anulacion_manual_de_sghermes_por_fecha_de_auditoria(engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO facventas VALUES ('9998','S15','FVP','2026-11-04 11:00:00',"
+            "'222222222','PRUEBA HERMES','1151970853','C1','F01',50,'A')"
+        ))
+        conn.execute(text(
+            "INSERT INTO motanudoc VALUES ('9998','S15','2026-11-06','Prueba Hermes','A')"
+        ))
+
+    resp = _cliente().get("/api/pos/sales?fecha=2026-11-06")
+
+    assert resp.status_code == 200, resp.text
+    ventas = resp.json()["ventas"]
+    assert len(ventas) == 1
+    assert ventas[0]["documento"] == "FVP9998"
+    assert ventas[0]["anulada"] is True
+    assert ventas[0]["fecha_anulacion"] == "2026-11-06"
+    assert ventas[0]["origen"] == "SgHermes"

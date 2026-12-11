@@ -130,6 +130,35 @@ class RealInvoiceStore:
             ).fetchone()
         return dict(row._mapping) if row is not None else None
 
+    def find_bank_consignment_form(self) -> dict | None:
+        """Resolve the tenant's configured `CONSIGNACION BANCO` payment form.
+
+        The legacy code is tenant data: MasVital and MotoShop do not expose the
+        same transfer form code. POS bank transfers must use the actual Hermes
+        consignment form, so resolve the label on the selected ERP database.
+        """
+        import re
+        import unicodedata
+
+        from sqlalchemy import text
+
+        with self._read_engine().connect() as conn:
+            rows = conn.execute(
+                text("SELECT codpag, forpag FROM formapago WHERE UPPER(forpag) LIKE '%BANCO%'")
+            ).fetchall()
+
+        def normalize(value: object) -> str:
+            decomposed = unicodedata.normalize("NFKD", str(value or ""))
+            plain = "".join(char for char in decomposed if not unicodedata.combining(char))
+            return " ".join(re.findall(r"[A-Z0-9]+", plain.upper()))
+
+        candidates = [
+            dict(row._mapping)
+            for row in rows
+            if normalize(row._mapping.get("forpag")) == "CONSIGNACION BANCO"
+        ]
+        return candidates[0] if len(candidates) == 1 else None
+
     def company_nit(self) -> str:
         """The company's own NIT (the seller of the POS sales)."""
         from sqlalchemy import text

@@ -645,7 +645,7 @@ def guardar_verificacion_venta(
     num_documento: str,
     body: VerificacionVentaCreate,
     tenant: Tenant = Depends(require_erp_tenant),
-    user: User = Depends(require_erp_collections_write),
+    user: User = Depends(require_erp_bank_verification),
 ) -> dict:
     """Estampa el resultado de un job sobre una venta (upsert por documento).
 

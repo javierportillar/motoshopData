@@ -9,7 +9,8 @@ Scenarios:
   ``candet``/``valuni``/``dctpes``/``ivapes``/``ipopes``) and the sale is
   written to ``facventas``/``detfventas``/``detapago`` with the numbering
   reserved from ``contadores`` and the journal COMMITTED.
-- The payment methods map to the legacy ``formapago`` codes (F01/F03/F07/F10).
+- The payment methods map to the legacy ``formapago`` catalog; bank transfer
+  resolves to each tenant's actual ``CONSIGNACION BANCO`` code.
 - The client NIT comes from ``customer.nit`` (the "CF-" prefix of the
   consumer final is stripped) and the seller is the company.
 - The idempotency key may arrive as ``Idempotency-Key`` or
@@ -149,7 +150,38 @@ def test_payment_methods_map_to_the_legacy_forms():
     response = client.post("/api/pos/sales", json=body, headers=_headers())
     assert response.status_code == 201, response.text
     forms = sorted(row["codpag"] for row in store.detapago)
-    assert forms == ["F01", "F03", "F07"]
+    assert forms == ["F01", "F03", "F05"]
+
+
+def test_transferencia_uses_the_tenant_catalog_consignment_code():
+    client, store, _journal = _client()
+    # The selected business may assign a different codpag to the same label.
+    store.formapago.pop("F05")
+    store.formapago["M22"] = {
+        "codpag": "M22",
+        "forpag": "CONSIGNACION BANCO",
+    }
+    response = client.post(
+        "/api/pos/sales",
+        json={**_BODY, "payments": [{"method": "TRANSFERENCIA", "amount": 31350.90}]},
+        headers=_headers(),
+    )
+    assert response.status_code == 201, response.text
+    assert store.detapago[0]["codpag"] == "M22"
+
+
+def test_transferencia_no_usa_f07_si_falta_consignacion_banco():
+    client, store, journal = _client()
+    store.formapago.pop("F05")
+    response = client.post(
+        "/api/pos/sales",
+        json={**_BODY, "payments": [{"method": "TRANSFERENCIA", "amount": 31350.90}]},
+        headers=_headers(),
+    )
+    assert response.status_code == 422
+    assert "CONSIGNACIÓN BANCO" in response.json()["detail"]["message"]
+    assert store.facventas == []
+    assert journal.entries == []
 
 
 def test_consumer_final_prefix_is_stripped():

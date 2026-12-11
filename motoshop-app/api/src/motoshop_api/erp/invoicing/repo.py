@@ -174,6 +174,13 @@ class FakeInvoiceStore:
             "VEN01": {"nitvend": "VEN01", "nombre": "MOTOSHOP CALI"},
             "900123456": {"nitvend": "900123456", "nombre": "MOTOSHOP CALI"},
         }
+        self.formapago: dict[str, dict] = {
+            "F01": {"codpag": "F01", "forpag": "EFECTIVO"},
+            "F03": {"codpag": "F03", "forpag": "TARJETA DEBITO"},
+            "F05": {"codpag": "F05", "forpag": "CONSIGNACION BANCO"},
+            "F07": {"codpag": "F07", "forpag": "TRANSFERENCIA BANCO"},
+            "F10": {"codpag": "F10", "forpag": "CUENTAS X COBRAR"},
+        }
         self.numbering: FakeContadoresRepo = FakeContadoresRepo()
         self.numbering.seed(
             _contador_row(conres=501, numini=1, numfin=99999)
@@ -186,6 +193,14 @@ class FakeInvoiceStore:
             if row.get("emppro") == "SI":
                 return nitter
         return ""
+
+    def find_bank_consignment_form(self) -> dict | None:
+        matches = [
+            row
+            for row in self.formapago.values()
+            if str(row.get("forpag") or "").strip().upper() == "CONSIGNACION BANCO"
+        ]
+        return dict(matches[0]) if len(matches) == 1 else None
 
     def stage_insert(self, table: str, row: dict) -> None:
         if self.fail_table and self.fail_table == table:
