@@ -19,7 +19,8 @@ SCHEMA = "bronze"
 TABLES = [
     "bodegas", "sucursales", "formapago", "subproduct",
     "productos", "preciosxpro", "terceros", "auxinventario",
-    "facventas", "detfventas", "detcuentas", "compras", "detcompras",
+    "facventas", "detfventas", "notascxccxp", "detnotcxccxp",
+    "detcuentas", "compras", "detcompras",
 ]
 
 # COMMAND ----------

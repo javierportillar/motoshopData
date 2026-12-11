@@ -158,9 +158,10 @@ def fact_ventas_detalle(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def fact_ventas_devoluciones(con: duckdb.DuckDBPyConnection) -> None:
-    """Líneas S16 vinculadas a la factura original mediante detcuentas."""
+    """Líneas de devolución POS S16 vinculadas desde las notas CXC de Hermes."""
     try:
-        con.execute("SELECT numnum, prenum, codclas, docafe, clasafe FROM bronze_detcuentas LIMIT 0")
+        con.execute("SELECT numnot, codclas, afeclas, numfac FROM bronze_notascxccxp LIMIT 0")
+        con.execute("SELECT numnot, codclas, codprod, candet, totdet FROM bronze_detnotcxccxp LIMIT 0")
     except Exception:
         con.execute("""
             CREATE TABLE IF NOT EXISTS silver_fact_ventas_devoluciones (
@@ -178,56 +179,50 @@ def fact_ventas_devoluciones(con: duckdb.DuckDBPyConnection) -> None:
 
     con.execute("""
         CREATE OR REPLACE TABLE silver_fact_ventas_devoluciones AS
-        WITH referencias AS (
+        WITH notas AS (
             SELECT
-                TRIM(numnum) AS nota_num_documento,
-                TRIM(prenum) AS nota_prefijo,
+                TRIM(numnot) AS nota_num_documento,
                 TRIM(codclas) AS nota_cod_clase,
-                TRIM(docafe) AS num_documento,
-                TRIM(clasafe) AS cod_clase,
-                MAX(TRIM(preafe)) AS prefijo
-            FROM bronze_detcuentas
+                TRIM(prenot) AS nota_prefijo,
+                CAST(fecnot AS TIMESTAMP) AS fecha_nota_ts,
+                TRIM(afeclas) AS cod_clase,
+                TRIM(numfac) AS num_documento,
+                TRIM(docafe) AS prefijo_factura,
+                ABS(CAST(totnot AS DOUBLE)) AS total_nota
+            FROM bronze_notascxccxp
             WHERE TRIM(COALESCE(codclas, '')) = 'S16'
-              AND TRIM(COALESCE(clasafe, '')) <> ''
-              AND TRIM(COALESCE(clasafe, '')) = 'S15'
-              AND TRIM(COALESCE(docafe, '')) <> ''
-              AND TRIM(COALESCE(estcue, 'B')) <> 'A'
-            GROUP BY TRIM(numnum), TRIM(prenum), TRIM(codclas), TRIM(docafe), TRIM(clasafe)
+              AND TRIM(COALESCE(afeclas, '')) = 'S15'
+              AND TRIM(COALESCE(numfac, '')) <> ''
+              AND TRIM(COALESCE(estnot, 'B')) <> 'A'
         )
         SELECT
             venta.num_documento,
             venta.cod_clase,
             venta.business_date,
-            nota.num_documento AS nota_num_documento,
-            nota.cod_clase AS nota_cod_clase,
-            nota.prefijo AS nota_prefijo,
-            nota.fecha_documento_ts AS fecha_nota_ts,
+            nota.nota_num_documento,
+            nota.nota_cod_clase,
+            nota.nota_prefijo,
+            nota.fecha_nota_ts,
             detalle.num_item,
             detalle.cod_producto,
-            detalle.nombre_detalle,
-            ABS(detalle.cantidad) AS cantidad,
-            detalle.valor_unitario,
-            detalle.descuento_valor,
-            detalle.iva_valor,
-            ABS(detalle.total_detalle) AS total_detalle,
-            ABS(nota.total_factura) AS total_nota,
-            detalle.costo_producto,
-            detalle.cod_bodega
-        FROM referencias ref
+            detalle.nomdet AS nombre_detalle,
+            ABS(CAST(detalle.candet AS DOUBLE)) AS cantidad,
+            CAST(detalle.valuni AS DOUBLE) AS valor_unitario,
+            CAST(detalle.dctpes AS DOUBLE) AS descuento_valor,
+            CAST(detalle.ivapes AS DOUBLE) AS iva_valor,
+            ABS(CAST(detalle.totdet AS DOUBLE)) AS total_detalle,
+            nota.total_nota,
+            CAST(detalle.cosprod AS DOUBLE) AS costo_producto,
+            detalle.codbod AS cod_bodega
+        FROM notas nota
         INNER JOIN silver_fact_ventas venta
-          ON venta.num_documento = ref.num_documento
-         AND venta.cod_clase = ref.cod_clase
-         AND (ref.prefijo = '' OR venta.prefijo = ref.prefijo)
+          ON venta.num_documento = nota.num_documento
+         AND venta.cod_clase = nota.cod_clase
+         AND (nota.prefijo_factura = '' OR venta.prefijo = nota.prefijo_factura)
          AND venta.estado_documento <> 'A'
-        INNER JOIN silver_fact_ventas nota
-          ON nota.num_documento = ref.nota_num_documento
-         AND nota.cod_clase = ref.nota_cod_clase
-         AND nota.cod_clase = 'S16'
-         AND (ref.nota_prefijo = '' OR nota.prefijo = ref.nota_prefijo)
-         AND nota.estado_documento <> 'A'
-        INNER JOIN silver_fact_ventas_detalle detalle
-          ON detalle.num_documento = nota.num_documento
-         AND detalle.cod_clase = nota.cod_clase
+        INNER JOIN bronze_detnotcxccxp detalle
+          ON TRIM(detalle.numnot) = nota.nota_num_documento
+         AND TRIM(detalle.codclas) = nota.nota_cod_clase
     """)
 
 

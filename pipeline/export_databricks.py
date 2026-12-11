@@ -37,6 +37,8 @@ TABLES = [
     ("motoshop.silver.dim_bodega", "dim_bodega"),
     ("motoshop.silver.dim_producto", "dim_producto"),
     ("motoshop.bronze.detcuentas", "bronze_detcuentas"),
+    ("motoshop.bronze.notascxccxp", "notascxccxp"),
+    ("motoshop.bronze.detnotcxccxp", "detnotcxccxp"),
 ]
 
 WH_ID = "43bc044eaef4cca4"

@@ -131,35 +131,25 @@ def fetch_mysql_daily_totals(
                 int(row.get("facturas") or 0),
             )
 
-    # Hermes stores the affected invoice on detcuentas.docafe/clasafe. Reduce
-    # the invoice's business day even when the return note was issued later.
+    # Hermes stores POS credit notes in notascxccxp and their product lines in
+    # detnotcxccxp. Reduce the affected invoice's business day, even if the
+    # return note was issued later.
     try:
         returns_sql = text(
             """
             SELECT DATE(venta.fecfven) AS fecha,
-                   ROUND(SUM(ABS(nota.totfven)), 2) AS devoluciones
-            FROM (
-                SELECT numnum, prenum, codclas, docafe, clasafe, MAX(preafe) AS preafe
-                FROM detcuentas
-                WHERE codclas = 'S16'
-                  AND COALESCE(estcue, 'B') <> 'A'
-                  AND TRIM(COALESCE(docafe, '')) <> ''
-                  AND TRIM(COALESCE(clasafe, '')) <> ''
-                  AND clasafe = 'S15'
-                GROUP BY numnum, prenum, codclas, docafe, clasafe
-            ) ref
-            INNER JOIN facventas nota
-              ON nota.numfven = ref.numnum
-             AND nota.codclas = ref.codclas
-             AND nota.codclas = 'S16'
-             AND (TRIM(COALESCE(ref.prenum, '')) = '' OR TRIM(COALESCE(nota.prefven, '')) = TRIM(ref.prenum))
-             AND nota.estfven = 'B'
+                   ROUND(SUM(ABS(nota.totnot)), 2) AS devoluciones
+            FROM notascxccxp nota
             INNER JOIN facventas venta
-              ON venta.numfven = ref.docafe
-             AND venta.codclas = ref.clasafe
-             AND (TRIM(COALESCE(ref.preafe, '')) = '' OR venta.prefven = ref.preafe)
+              ON venta.numfven = nota.numfac
+             AND venta.codclas = nota.afeclas
+             AND (TRIM(COALESCE(nota.docafe, '')) = '' OR venta.prefven = TRIM(nota.docafe))
              AND venta.estfven = 'B'
-            WHERE venta.fecfven >= :desde
+            WHERE nota.codclas = 'S16'
+              AND COALESCE(nota.estnot, 'B') <> 'A'
+              AND TRIM(COALESCE(nota.numfac, '')) <> ''
+              AND nota.afeclas = 'S15'
+              AND venta.fecfven >= :desde
               AND venta.fecfven < :hasta_excl
             GROUP BY DATE(venta.fecfven)
             """
@@ -177,7 +167,7 @@ def fetch_mysql_daily_totals(
                 ventas, facturas = out[fecha_s]
                 out[fecha_s] = (round(ventas - float(row.get("devoluciones") or 0), 2), facturas)
     except Exception as exc:
-        logger.warning("No se pudieron leer las devoluciones POS de detcuentas: %s", type(exc).__name__)
+        logger.warning("No se pudieron leer las devoluciones POS de notascxccxp: %s", type(exc).__name__)
     return out
 
 
@@ -261,15 +251,15 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
         sql_returns = text(
             """
             SELECT DISTINCT
-                ref.docafe AS factura_numero,
-                ref.clasafe AS factura_clase,
-                ref.preafe AS factura_prefijo,
-                ref.prenum AS nota_prefijo,
-                nota.numfven,
+                nota.numfac AS factura_numero,
+                nota.afeclas AS factura_clase,
+                nota.docafe AS factura_prefijo,
+                nota.prenot AS nota_prefijo,
+                nota.numnot AS numfven,
                 nota.codclas,
-                nota.prefven,
-                nota.fecfven,
-                nota.totfven AS total_nota,
+                nota.prenot AS prefven,
+                nota.fecnot AS fecfven,
+                nota.totnot AS total_nota,
                 d.numite,
                 d.codprod,
                 d.nomdet,
@@ -280,27 +270,16 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
                 d.totdet,
                 d.cosprod,
                 d.codbod
-            FROM (
-                SELECT numnum, prenum, codclas, docafe, clasafe, MAX(preafe) AS preafe
-                FROM detcuentas
-                WHERE codclas = 'S16'
-                  AND COALESCE(estcue, 'B') <> 'A'
-                  AND TRIM(COALESCE(docafe, '')) <> ''
-                  AND TRIM(COALESCE(clasafe, '')) <> ''
-                  AND clasafe = 'S15'
-                  AND docafe IN :numeros
-                  AND clasafe IN :clases
-                GROUP BY numnum, prenum, codclas, docafe, clasafe
-            ) ref
-            INNER JOIN facventas nota
-              ON nota.numfven = ref.numnum
-             AND nota.codclas = ref.codclas
-             AND nota.codclas = 'S16'
-             AND (TRIM(COALESCE(ref.prenum, '')) = '' OR TRIM(COALESCE(nota.prefven, '')) = TRIM(ref.prenum))
-             AND nota.estfven = 'B'
-            INNER JOIN detfventas d
-              ON d.numfven = nota.numfven
+            FROM notascxccxp nota
+            INNER JOIN detnotcxccxp d
+              ON d.numnot = nota.numnot
              AND d.codclas = nota.codclas
+            WHERE nota.codclas = 'S16'
+              AND COALESCE(nota.estnot, 'B') <> 'A'
+              AND TRIM(COALESCE(nota.numfac, '')) <> ''
+              AND nota.afeclas = 'S15'
+              AND nota.numfac IN :numeros
+              AND nota.afeclas IN :clases
             """
         ).bindparams(
             bindparam("clases", expanding=True),
@@ -322,7 +301,7 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
                     continue
                 returns.append(row)
         except Exception as exc:
-            # Older reader grants may not include detcuentas. Keep live sales
+            # Older reader grants may not include credit-note tables. Keep live sales
             # readable, but surface the missing return source in the logs.
             logger.warning("No se pudieron leer las devoluciones POS del día: %s", type(exc).__name__)
 
