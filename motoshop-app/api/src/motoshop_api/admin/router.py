@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 limiter = Limiter(key_func=get_remote_address)
+_manual_refresh_process: subprocess.Popen | None = None
 
 
 class RefreshResponse(BaseModel):
@@ -54,6 +55,9 @@ class LocalRefreshStatusResponse(BaseModel):
     refresh_marker_commit: str | None = None
     auto_pull_lock_exists: bool = False
     auto_pull_lock_age_seconds: float | None = None
+    manual_process_id: int | None = None
+    manual_process_running: bool | None = None
+    manual_process_exit_code: int | None = None
     auto_pull_log_tail: list[str]
     manual_auto_pull_log_tail: list[str]
     refresh_log_tail: list[str]
@@ -100,6 +104,8 @@ async def trigger_local_etl_refresh(
     _: User = Depends(require_role("admin")),
 ) -> LocalRefreshTriggerResponse:
     """Inicia el auto-pull local, que valida y ejecuta el refresh pendiente."""
+    global _manual_refresh_process
+
     if os.name != "nt":
         raise HTTPException(status_code=503, detail="La ejecución local del ETL solo está disponible en el nodo Windows.")
 
@@ -127,9 +133,13 @@ async def trigger_local_etl_refresh(
                 creationflags=creation_flags,
                 close_fds=True,
             )
+            output.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S %z')}] Started PID {process.pid}.\n")
+            output.flush()
     except OSError as exc:
         logger.exception("Unable to start local ETL refresh")
         raise HTTPException(status_code=503, detail="No se pudo iniciar el auto-pull local.") from exc
+
+    _manual_refresh_process = process
 
     return LocalRefreshTriggerResponse(
         status="started",
@@ -163,10 +173,21 @@ async def local_etl_refresh_status(
         lock_age = None
         lock_exists = False
 
+    process_id = None
+    process_running = None
+    process_exit_code = None
+    if _manual_refresh_process is not None:
+        process_id = _manual_refresh_process.pid
+        process_exit_code = _manual_refresh_process.poll()
+        process_running = process_exit_code is None
+
     return LocalRefreshStatusResponse(
         refresh_marker_commit=marker,
         auto_pull_lock_exists=lock_exists,
         auto_pull_lock_age_seconds=lock_age,
+        manual_process_id=process_id,
+        manual_process_running=process_running,
+        manual_process_exit_code=process_exit_code,
         auto_pull_log_tail=_safe_log_tail(log_dir / "auto_pull.log"),
         manual_auto_pull_log_tail=_safe_log_tail(log_dir / "manual_auto_pull.log"),
         refresh_log_tail=_safe_log_tail(log_dir / "refresh_v15.log"),
