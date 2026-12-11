@@ -60,6 +60,39 @@ function Estado-Api {
   } catch { return $false }
 }
 
+function Test-SintaxisPython {
+  # No desplegar un API que no compila: un `else` sin cuerpo tumbo el nodo
+  # el 2026-12-11. Se valida con el mismo interprete del servicio.
+  $python = Join-Path $Repo "motoshop-app\api\.venv\Scripts\python.exe"
+  $src = Join-Path $Repo "motoshop-app\api\src"
+  if (-not (Test-Path -LiteralPath $python)) {
+    Log "deploy: no encuentro el Python del API en $python"
+    return $false
+  }
+  if (-not (Test-Path -LiteralPath $src)) {
+    Log "deploy: no encuentro el codigo del API en $src"
+    return $false
+  }
+  $cachePrevio = $env:PYTHONPYCACHEPREFIX
+  $cacheTemp = Join-Path $env:TEMP "guardian-pycache-masvital"
+  Remove-Item -LiteralPath $cacheTemp -Recurse -Force -ErrorAction SilentlyContinue
+  $env:PYTHONPYCACHEPREFIX = $cacheTemp
+  $LASTEXITCODE = 1
+  $salida = & $python -m compileall -q -f $src 2>&1
+  $codigo = $LASTEXITCODE
+  if ($null -eq $cachePrevio) {
+    Remove-Item Env:\PYTHONPYCACHEPREFIX -ErrorAction SilentlyContinue
+  } else {
+    $env:PYTHONPYCACHEPREFIX = $cachePrevio
+  }
+  if ($codigo -ne 0) {
+    $detalle = ($salida | Select-Object -Last 8) -join " | "
+    Log "deploy: compileall fallo (code=$codigo): $detalle"
+    return $false
+  }
+  return $true
+}
+
 function Asegurar-Bus {
   if (-not (Test-Path $BusWt)) {
     & git -C $Repo worktree add $BusWt -B bus-wt "$Remoto/$BramaBus" | Out-Null
@@ -163,10 +196,14 @@ while ($true) {
         & schtasks /End /TN $TareaApi | Out-Null
       }
     }
-    Log "API caida: arrancando la tarea $TareaApi"
-    & schtasks /Run /TN $TareaApi | Out-Null
-    Start-Sleep -Seconds 25
-    $api = Estado-Api
+    if (-not (Test-SintaxisPython)) {
+      Log "API caida y validacion Python fallo: no se arranca la tarea $TareaApi"
+    } else {
+      Log "API caida: arrancando la tarea $TareaApi"
+      & schtasks /Run /TN $TareaApi | Out-Null
+      Start-Sleep -Seconds 25
+      $api = Estado-Api
+    }
   }
 
 
@@ -187,7 +224,10 @@ while ($true) {
         if ($null -eq $shaDesplegado) { $shaDesplegado = "" } else { $shaDesplegado = $shaDesplegado.Trim() }
       }
       if ($shaAhora -and $shaAhora -ne $shaDesplegado) {
-        if ([string]::IsNullOrWhiteSpace($shaDesplegado)) {
+        $sintaxisOk = Test-SintaxisPython
+        if (-not $sintaxisOk) {
+          Log "deploy: validacion Python fallo en $shaAhora; NO se reinicia (se reintenta)"
+        } elseif ([string]::IsNullOrWhiteSpace($shaDesplegado)) {
           # Primera corrida con este control: linea base, sin reiniciar.
           Set-Content -Path $archivoSha -Value $shaAhora -NoNewline
           Log "deploy: linea base $shaAhora (sin reinicio)"
