@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
@@ -51,6 +52,8 @@ class LocalRefreshTriggerResponse(BaseModel):
 
 class LocalRefreshStatusResponse(BaseModel):
     refresh_marker_commit: str | None = None
+    auto_pull_lock_exists: bool = False
+    auto_pull_lock_age_seconds: float | None = None
     auto_pull_log_tail: list[str]
     refresh_log_tail: list[str]
 
@@ -142,13 +145,22 @@ async def local_etl_refresh_status(
     repo_root = Path(__file__).resolve().parents[5]
     log_dir = repo_root / "infra" / "logs"
     marker_path = log_dir / "last_data_pipeline_refresh_commit.txt"
+    lock_path = repo_root / "infra" / "auto_pull.lock"
     try:
         marker = marker_path.read_text(encoding="ascii").strip() or None
     except OSError:
         marker = None
+    try:
+        lock_age = max(0.0, time.time() - lock_path.stat().st_mtime)
+        lock_exists = True
+    except OSError:
+        lock_age = None
+        lock_exists = False
 
     return LocalRefreshStatusResponse(
         refresh_marker_commit=marker,
+        auto_pull_lock_exists=lock_exists,
+        auto_pull_lock_age_seconds=lock_age,
         auto_pull_log_tail=_safe_log_tail(log_dir / "auto_pull.log"),
         refresh_log_tail=_safe_log_tail(log_dir / "refresh_v15.log"),
     )
