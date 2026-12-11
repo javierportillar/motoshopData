@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -48,6 +49,12 @@ class LocalRefreshTriggerResponse(BaseModel):
     process_id: int
 
 
+class LocalRefreshStatusResponse(BaseModel):
+    refresh_marker_commit: str | None = None
+    auto_pull_log_tail: list[str]
+    refresh_log_tail: list[str]
+
+
 def _get_duckdb_path(tenant: str = "motoshop") -> Path:
     from motoshop_api.metrics.repo_duckdb import _make_db_path
 
@@ -62,6 +69,24 @@ def _get_pipeline_runs_db_path(tenant: str = "motoshop") -> Path:
         return Path(env_override)
     suffix = f"{tenant}_pipeline_runs.duckdb"
     return Path(f"/tmp/{suffix}" if os.environ.get("ENV") == "prod" else f"out/{suffix}")
+
+
+def _safe_log_tail(path: Path, limit: int = 40) -> list[str]:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+    except OSError:
+        return []
+
+    safe_lines = []
+    for line in lines:
+        line = re.sub(
+            r"(?i)(password|token|secret|access[_-]?key|api[_-]?key)(\s*[:=]\s*)[^\s,;]+",
+            r"\1\2[REDACTED]",
+            line,
+        )
+        line = re.sub(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", line)
+        safe_lines.append(line[:1600])
+    return safe_lines
 
 
 @router.post("/etl/refresh", response_model=LocalRefreshTriggerResponse)
@@ -101,6 +126,31 @@ async def trigger_local_etl_refresh(
         status="started",
         detail="Auto-pull iniciado; procesará el ETL pendiente y registrará el resultado en infra/logs.",
         process_id=process.pid,
+    )
+
+
+@router.get("/etl/refresh/status", response_model=LocalRefreshStatusResponse)
+@limiter.limit("10/minute")
+async def local_etl_refresh_status(
+    request: Request,
+    _: User = Depends(require_role("admin")),
+) -> LocalRefreshStatusResponse:
+    """Consulta el progreso y errores recientes del refresh local."""
+    if os.name != "nt":
+        raise HTTPException(status_code=503, detail="El estado del ETL local solo está disponible en el nodo Windows.")
+
+    repo_root = Path(__file__).resolve().parents[5]
+    log_dir = repo_root / "infra" / "logs"
+    marker_path = log_dir / "last_data_pipeline_refresh_commit.txt"
+    try:
+        marker = marker_path.read_text(encoding="ascii").strip() or None
+    except OSError:
+        marker = None
+
+    return LocalRefreshStatusResponse(
+        refresh_marker_commit=marker,
+        auto_pull_log_tail=_safe_log_tail(log_dir / "auto_pull.log"),
+        refresh_log_tail=_safe_log_tail(log_dir / "refresh_v15.log"),
     )
 
 
