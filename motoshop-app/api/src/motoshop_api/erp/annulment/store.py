@@ -377,16 +377,16 @@ class RealAnnulmentStore:
         return [dict(r._mapping) for r in rows]
 
     def document_entries(self, codclas: str, numfven: int) -> list[dict]:
-        return self._document_rows(DETCUENTAS_TABLE, numfven, kardex=True)
+        return self._document_rows(DETCUENTAS_TABLE, codclas, numfven)
 
     def document_payments(self, codclas: str, numfven: int) -> list[dict]:
-        return self._document_rows(DETAPAGO_TABLE, numfven)
+        return self._document_rows(DETAPAGO_TABLE, codclas, numfven)
 
     def document_lines(self, codclas: str, numfven: int) -> list[dict]:
-        return self._document_rows(DETFVENTAS_TABLE, numfven)
+        return self._document_rows(DETFVENTAS_TABLE, codclas, numfven)
 
     def document_financing(self, codclas: str, numfven: int) -> list[dict]:
-        return self._document_rows(FINANCIACION_TABLE, numfven)
+        return self._document_rows(FINANCIACION_TABLE, codclas, numfven)
 
     def kardex_movements(self, codprod: str) -> list[dict]:
         from sqlalchemy import text
@@ -495,33 +495,34 @@ class RealAnnulmentStore:
         self._pending.append(op)
         return op
 
-    def _document_rows(
-        self, table: str, numfven: int, kardex: bool = False
-    ) -> list[dict]:
-        """Rows of one legacy table belonging to the document number.
+    def _document_rows(self, table: str, codclas: str, numfven: int) -> list[dict]:
+        """Read a document's legacy rows using that table's real key column.
 
-        The legacy tables disagree on the key column (``detapago.numnum`` vs the
-        ``numfven`` shape written by the invoice path), so the lookup accepts
-        either one and falls back to the legacy column when the extra one does
-        not exist in the deployed schema.
+        The shared schema has different number fields per table: accounting and
+        payment rows use ``numnum``, invoice lines use ``numfven``, and credit
+        financing uses ``numfin``.  Selecting ``*`` avoids assuming that all
+        four tables share a column layout (notably, ``detcuentas`` has no
+        ``numfven`` or ``prefven`` columns).
         """
         from sqlalchemy import text
 
-        columns = "numfven, prefven, numnum, codclas, estado, estcue, estfin, " \
-            "codcue, valdeb, valhab, candet, codprod, fecdoc"
+        number_column = {
+            DETCUENTAS_TABLE: "numnum",
+            DETAPAGO_TABLE: "numnum",
+            DETFVENTAS_TABLE: "numfven",
+            FINANCIACION_TABLE: "numfin",
+        }.get(table)
+        if number_column is None:
+            raise ValueError(f"unsupported annulment detail table: {table}")
+
         sql = (
-            f"SELECT {columns} FROM {table} "  # noqa: S608 - table from the whitelist
-            "WHERE numnum = :n OR numfven = :n"
+            f"SELECT * FROM {table} "  # noqa: S608 - table/column from allowlists
+            f"WHERE {number_column} = :n AND codclas = :codclas"
         )
-        try:
-            with self._read_engine().connect() as conn:
-                rows = conn.execute(text(sql), {"n": str(numfven)}).fetchall()
-        except Exception:
-            fallback = (
-                f"SELECT {columns} FROM {table} WHERE numnum = :n"  # noqa: S608
-            )
-            with self._read_engine().connect() as conn:
-                rows = conn.execute(text(fallback), {"n": str(numfven)}).fetchall()
+        with self._read_engine().connect() as conn:
+            rows = conn.execute(
+                text(sql), {"n": str(numfven), "codclas": str(codclas)}
+            ).fetchall()
         return [dict(r._mapping) for r in rows]
 
 
