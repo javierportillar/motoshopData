@@ -477,6 +477,7 @@ def test_chrome_real_no_recibe_el_script_de_disfraz(tmp_path: Path) -> None:
         def launch_persistent_context(self, **kwargs: object) -> _Contexto:
             if kwargs.get("channel") == "chrome" and self.falla_chrome:
                 raise RuntimeError("chrome no instalado")
+            self.kwargs = kwargs
             return self.contexto
 
     class _Gestor:
@@ -491,6 +492,121 @@ def test_chrome_real_no_recibe_el_script_de_disfraz(tmp_path: Path) -> None:
     respaldo = _Gestor(falla_chrome=True)
     scraper_module._abrir_contexto(respaldo, config)
     assert respaldo.chromium.contexto.scripts == [scraper_module._SCRIPT_SIN_AUTOMATIZACION]
+
+
+def test_chrome_abre_con_ventana_real_sin_viewport_emulado(tmp_path: Path) -> None:
+    """Sin 1440x960 emulado dentro de 1920x1080 ni ventana en -32000."""
+
+    class _Contexto:
+        pages: list[object] = []
+
+        def add_init_script(self, _script: str) -> None:
+            return None
+
+        def route(self, *_args: object) -> None:
+            return None
+
+        def on(self, *_args: object) -> None:
+            return None
+
+    class _Chromium:
+        def launch_persistent_context(self, **kwargs: object) -> _Contexto:
+            self.kwargs = kwargs
+            return _Contexto()
+
+    class _Gestor:
+        chromium = _Chromium()
+
+    gestor = _Gestor()
+    scraper_module._abrir_contexto(gestor, _config(tmp_path))
+
+    kwargs = gestor.chromium.kwargs
+    assert kwargs["no_viewport"] is True
+    assert "viewport" not in kwargs
+    args = kwargs["args"]
+    assert "--start-maximized" in args
+    assert not any(str(a).startswith(("--window-position", "--window-size")) for a in args)
+
+
+class _CdpFalso:
+    def __init__(self, estado: str) -> None:
+        self.estado = estado
+        self.enviados: list[dict[str, object]] = []
+        self.desconectado = False
+
+    def send(self, metodo: str, params: dict[str, object] | None = None) -> dict[str, object]:
+        if metodo == "Browser.getWindowForTarget":
+            return {"windowId": 7, "bounds": {"windowState": self.estado}}
+        assert metodo == "Browser.setWindowBounds"
+        assert params is not None and params["windowId"] == 7
+        self.enviados.append(params["bounds"])  # type: ignore[arg-type]
+        return {}
+
+    def detach(self) -> None:
+        self.desconectado = True
+
+
+class _ContextoCdp:
+    def __init__(self, cdp: _CdpFalso) -> None:
+        self.cdp = cdp
+
+    def new_cdp_session(self, _pagina: object) -> _CdpFalso:
+        return self.cdp
+
+
+def _sesion_con_ventana(estado: str):
+    from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
+
+    cdp = _CdpFalso(estado)
+    sesion = PlaywrightPortalSession(
+        gestor=None,
+        contexto=_ContextoCdp(cdp),
+        pagina=object(),
+        contrato=CONTRATO_PORTAAL,
+        base_url="https://svpersonas.apps.bancolombia.com",
+    )
+    return sesion, cdp
+
+
+def test_mostrar_ventana_la_trae_a_pantalla_y_la_maximiza() -> None:
+    sesion, cdp = _sesion_con_ventana("normal")
+
+    sesion.mostrar_ventana()
+
+    assert cdp.enviados == [{"left": 0, "top": 0}, {"windowState": "maximized"}]
+    assert cdp.desconectado
+
+
+def test_mostrar_ventana_no_toca_una_ventana_ya_maximizada() -> None:
+    sesion, cdp = _sesion_con_ventana("maximized")
+
+    sesion.mostrar_ventana()
+
+    assert cdp.enviados == []
+
+
+def test_ocultar_ventana_la_saca_del_escritorio_con_ancho_de_escritorio() -> None:
+    sesion, cdp = _sesion_con_ventana("maximized")
+
+    sesion.ocultar_ventana()
+
+    assert cdp.enviados == [{"windowState": "normal"}, scraper_module.VENTANA_OCULTA]
+    assert scraper_module.VENTANA_OCULTA["width"] >= 1920
+
+
+def test_la_ventana_es_best_effort_sin_cdp() -> None:
+    """Un contexto sin CDP (dobles, Chromium raro) no rompe el login."""
+    from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
+
+    sesion = PlaywrightPortalSession(
+        gestor=None,
+        contexto=object(),
+        pagina=object(),
+        contrato=CONTRATO_PORTAAL,
+        base_url="https://svpersonas.apps.bancolombia.com",
+    )
+    sesion.mostrar_ventana()
+    sesion.ocultar_ventana()
 
 
 def test_esperar_cuentas_no_termina_con_una_copia_oculta(

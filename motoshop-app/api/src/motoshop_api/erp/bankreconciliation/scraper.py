@@ -192,7 +192,17 @@ _SCRIPT_HUELLA_LOGIN = """() => ({
     webdriver: navigator.webdriver,
     chrome_loadtimes: typeof (window.chrome && window.chrome.loadTimes),
     ms_en_pagina: Math.round(performance.now()),
+    pantalla: screen.width + 'x' + screen.height,
+    ventana: outerWidth + 'x' + outerHeight,
+    pagina: innerWidth + 'x' + innerHeight,
+    ventana_x: screenX,
 })"""
+
+#: Ventana de lectura (tras el login): fuera del escritorio para no tapar la
+#: caja, y 1920 de ancho porque el ancho de la VENTANA decide el breakpoint
+#: del portal (a 1280 renderiza además la variante mobile y la tabla de
+#: movimientos sale duplicada => verificación "ambiguo").
+VENTANA_OCULTA = {"left": -32000, "top": -32000, "width": 1920, "height": 1080}
 
 
 def _pausa_humana(rango_s: tuple[float, float]) -> None:
@@ -1158,6 +1168,15 @@ class BankScraper:
                     return sanitizar_url_path(session.url_actual())
             return ""
 
+        def ingreso_confirmado() -> None:
+            # El banco ya respondió: la ventana deja de tapar la pantalla.
+            if hasattr(session, "ocultar_ventana"):
+                session.ocultar_ventana()
+            if al_confirmar_ingreso is not None:
+                al_confirmar_ingreso()
+
+        if hasattr(session, "mostrar_ventana"):
+            session.mostrar_ventana()
         if traza is not None:
             traza.iniciar_paso("ir_a_autenticacion")
         session.ir_a_autenticacion()
@@ -1217,8 +1236,7 @@ class BankScraper:
                 # El banco SÍ aceptó el acceso (quedó en /home) y lo que falló
                 # es la carga de productos. Se confirma el login para que el
                 # reintento reutilice esta sesión en vez de enviar otro login.
-                if al_confirmar_ingreso is not None:
-                    al_confirmar_ingreso()
+                ingreso_confirmado()
                 detalle = "el portal abrió /home, pero no mostró tarjetas de cuenta visibles"
             else:
                 detalle = f"el portal no confirmó el ingreso (ruta final: {ruta or 'desconocida'})"
@@ -1241,8 +1259,7 @@ class BankScraper:
                     CODIGO_CREDENCIAL_INVALIDA,
                     "el portal no aceptó el código de verificación",
                 )
-        if al_confirmar_ingreso is not None:
-            al_confirmar_ingreso()
+        ingreso_confirmado()
 
     def _esperar_ingreso_o_otp(
         self, session: PortalSession, timeout: float = 45.0
@@ -1768,22 +1785,19 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
         headless=_headless(),
         locale=os.environ.get(ENV_LOCALE, "es-CO"),
         timezone_id=os.environ.get(ENV_TIMEZONE, "America/Bogota"),
-        # 1440x960: el tamano con el que el nodo venia operando en produccion.
-        # A 1280 el portal devolvio 6 filas en vez de 3, con nombres truncados
-        # (la tabla responsive duplica/muta columnas) y la verificacion paso a
-        # "ambiguo" con 2 candidatos para el mismo valor.
-        viewport={"width": 1440, "height": 960},
+        # Sin viewport emulado: la página mide lo que mide la ventana real.
+        # Con 1440x960 emulado dentro de una ventana de 1920x1080 escondida en
+        # -32000, la página veía una ventana más ancha que la pantalla y un
+        # `screenX` imposible; desde el 2026-12-11 Bancolombia responde «Debes
+        # esperar» a ese login aunque el mismo perfil entre a mano. El login se
+        # hace con la ventana maximizada en pantalla (`mostrar_ventana`) y, ya
+        # dentro, se esconde para leer (`ocultar_ventana`, ver VENTANA_OCULTA).
+        no_viewport=True,
         ignore_default_args=["--enable-automation"],
-        # Cero ventanas visibles: el portal rebota headless (portal_no_disponible),
-        # asi que el navegador corre *headed* pero con la ventana fuera del
-        # escritorio. El ancho de la VENTANA (no el viewport emulado) es el que
-        # decide el breakpoint del portal: a 1280 el portal renderiza ademas la
-        # variante mobile, con nombres truncados, y la tabla devuelve 6 filas en
-        # vez de 3 => la verificacion pasa a "ambiguo". Por eso 1920 de ancho.
+        # El portal rebota headless (portal_no_disponible): corre *headed*.
         args=[
             "--disable-blink-features=AutomationControlled",
-            "--window-position=-32000,-32000",
-            "--window-size=1920,1080",
+            "--start-maximized",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-session-crashed-bubble",
@@ -1848,6 +1862,65 @@ class PlaywrightPortalSession:
         el contrato vigente. Si tampoco está, el fallo es explícito.
         """
         return _spec_del_contrato(self._contrato, nombre)
+
+    # --- ventana ---
+
+    def _ventana(self) -> tuple[Any, int, dict[str, Any]] | None:
+        """Sesión CDP, id y límites de la ventana de esta página (best-effort)."""
+        crear = getattr(self._contexto, "new_cdp_session", None)
+        if not callable(crear):
+            return None
+        try:
+            cdp = crear(self._pagina)
+            ventana = cdp.send("Browser.getWindowForTarget")
+            return cdp, int(ventana["windowId"]), dict(ventana.get("bounds") or {})
+        except Exception:
+            return None
+
+    @staticmethod
+    def _ajustar_ventana(cdp: Any, ventana_id: int, *limites: dict[str, Any]) -> None:
+        for limite in limites:
+            cdp.send("Browser.setWindowBounds", {"windowId": ventana_id, "bounds": limite})
+
+    def mostrar_ventana(self) -> None:
+        """Ventana real y maximizada en pantalla para el login.
+
+        El banco rechaza el login hecho desde una ventana fuera del escritorio
+        (`screenX` = -32000). Se ve unos segundos en la PC del nodo, sólo
+        cuando hay que iniciar sesión; una sesión tibia no la vuelve a mostrar.
+        """
+        ventana = self._ventana()
+        if ventana is None:
+            return
+        cdp, ventana_id, limites = ventana
+        try:
+            estado = limites.get("windowState")
+            if estado == "maximized":
+                return
+            pasos: list[dict[str, Any]] = []
+            if estado in {"minimized", "fullscreen"}:
+                pasos.append({"windowState": "normal"})
+            pasos += [{"left": 0, "top": 0}, {"windowState": "maximized"}]
+            self._ajustar_ventana(cdp, ventana_id, *pasos)
+        except Exception:
+            return
+        finally:
+            with contextlib.suppress(Exception):
+                cdp.detach()
+
+    def ocultar_ventana(self) -> None:
+        """Con el ingreso confirmado, saca la ventana del escritorio para leer."""
+        ventana = self._ventana()
+        if ventana is None:
+            return
+        cdp, ventana_id, _limites = ventana
+        try:
+            self._ajustar_ventana(cdp, ventana_id, {"windowState": "normal"}, VENTANA_OCULTA)
+        except Exception:
+            return
+        finally:
+            with contextlib.suppress(Exception):
+                cdp.detach()
 
     # --- navegación ---
 
@@ -1984,7 +2057,17 @@ class PlaywrightPortalSession:
             return {}
         if not isinstance(datos, dict):
             return {}
-        claves = ("visible", "foco", "webdriver", "chrome_loadtimes", "ms_en_pagina")
+        claves = (
+            "visible",
+            "foco",
+            "webdriver",
+            "chrome_loadtimes",
+            "ms_en_pagina",
+            "pantalla",
+            "ventana",
+            "pagina",
+            "ventana_x",
+        )
         return {clave: datos.get(clave) for clave in claves}
 
     def _esperar_campo_login(
