@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -341,16 +342,33 @@ configurar_modo_despacho_banco(app)
 start_bank_sweeper()
 
 
+def _deployed_commit() -> str | None:
+    """SHA que el Guardian confirmó después de dejar sana la API local."""
+    repo_root = Path(__file__).resolve().parents[4]
+    marker = repo_root / "infra" / "logs" / "deployed_sha.txt"
+    try:
+        value = marker.read_text(encoding="ascii").strip().lower()
+    except (OSError, UnicodeError):
+        return None
+    return value if re.fullmatch(r"[0-9a-f]{7,40}", value) else None
+
+
 class HealthResponse(BaseModel):
     status: str
     version: str
     env: str
+    deployed_commit: str | None = None
 
 
 @app.get("/health", response_model=HealthResponse, tags=["meta"])
 def health() -> HealthResponse:
     """Endpoint de salud usado por el tÃºnel y el monitoreo."""
-    return HealthResponse(status="ok", version=__version__, env=settings.env)
+    return HealthResponse(
+        status="ok",
+        version=__version__,
+        env=settings.env,
+        deployed_commit=_deployed_commit(),
+    )
 
 
 @app.head("/health", tags=["meta"])
