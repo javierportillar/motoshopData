@@ -339,6 +339,20 @@ def test_f8_files_present_and_parseable():
         assert stmts and all(s.strip() for s in stmts)
 
 
+def test_f8_006_grants_select_on_financiacion_with_table_privileges_verification():
+    """F8-006 adds the SELECT the annulment preflight WHERE needs."""
+    text = (
+        _REAL_MIGRATIONS_DIR / "F8-006-grant_app_writer_financiacion_select.sql"
+    ).read_text(encoding="utf-8")
+    assert "GRANT SELECT, UPDATE ON `financiacion`" in text
+    assert "information_schema.TABLE_PRIVILEGES" in text
+    assert "TABLE_SCHEMA = DATABASE()" in text
+    assert "TABLE_NAME = 'financiacion'" in text
+    assert "SCHEMA_PRIVILEGES" not in text
+    stmts = runner.split_statements(text)
+    assert stmts and all(s.strip() for s in stmts)
+
+
 def test_f9_grant_verifications_query_table_privileges():
     """`SCHEMA_PRIVILEGES` has no TABLE_NAME column: F9-002/F9-004 aborted there."""
     for name, table in (
