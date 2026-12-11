@@ -153,6 +153,15 @@ ENV_HEADLESS = "BANK_BROWSER_HEADLESS"
 ENV_CANAL = "BANK_BROWSER_CHANNEL"
 
 #: Variable de entorno para el locale del navegador (el portal es es-CO).
+#: Motor de automatización: `playwright` (por defecto) o `patchright`, un
+#: Playwright parcheado sin las fugas de CDP (`Runtime.enable`,
+#: `Console.enable`) con las que una página nota que un programa controla el
+#: navegador. El 2026-12-11 Bancolombia rechazó con «Debes esperar» todos los
+#: logins de Playwright, aun con ritmo humano, ventana real y perfil limpio.
+ENV_MOTOR = "BANK_MOTOR"
+MOTOR_PLAYWRIGHT = "playwright"
+MOTOR_PATCHRIGHT = "patchright"
+
 ENV_LOCALE = "BANK_BROWSER_LOCALE"
 
 #: Variable de entorno para la zona horaria del navegador (América/Bogotá).
@@ -1611,6 +1620,12 @@ def _headless() -> bool:
     return os.environ.get(ENV_HEADLESS, "").strip().lower() in {"1", "true", "yes", "si"}
 
 
+def _motor_navegador() -> str:
+    """Motor elegido en `BANK_MOTOR` (cualquier otro valor usa Playwright)."""
+    elegido = os.environ.get(ENV_MOTOR, "").strip().lower()
+    return MOTOR_PATCHRIGHT if elegido == MOTOR_PATCHRIGHT else MOTOR_PLAYWRIGHT
+
+
 def default_session_factory(config: NodeConfig) -> PortalSession:
     """Abre el navegador real con el perfil persistente del nodo.
 
@@ -1627,14 +1642,20 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         BankScrapeError: si Playwright no está instalado o el navegador no
             arranca.
     """
+    motor = _motor_navegador()
     try:
-        from playwright.sync_api import sync_playwright
+        if motor == MOTOR_PATCHRIGHT:
+            from patchright.sync_api import sync_playwright
+        else:
+            from playwright.sync_api import sync_playwright
     except ImportError as exc:
+        # Sin el motor pedido NO se cae al otro: el error es explícito y no
+        # se envía ningún login.
         raise BankScrapeError(
             CODIGO_PORTAL_NO_DISPONIBLE,
             (
-                "Playwright no está instalado: corré `uv sync --extra bank` y "
-                "`playwright install chromium` en el nodo"
+                f"{motor} no está instalado en el nodo: instalalo en el .venv de la "
+                "API (`pip install patchright==1.64.4` o `uv sync --extra bank`)"
             ),
         ) from exc
 
@@ -1644,7 +1665,7 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         # Sin `trace`, sin `video` y sin capturas: el login es un secreto.
         # Nunca corras el nodo con `DEBUG=pw:api`: Playwright imprime en
         # pantalla los valores que se escriben en los formularios.
-        contexto = _abrir_contexto(gestor, config)
+        contexto = _abrir_contexto(gestor, config, motor=motor)
     except Exception as exc:
         with contextlib.suppress(Exception):
             gestor.stop()
@@ -1660,6 +1681,7 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         pagina=pagina,
         contrato=CONTRATO_PORTAAL,
         base_url=base,
+        motor=motor,
     )
 
 
@@ -1723,15 +1745,33 @@ def _bloquear_redirecciones(contexto: Any) -> None:
 
     with contextlib.suppress(Exception):
         contexto.route("**/*", _al_navegar)
+    _cerrar_popups(contexto)
+
+
+def _cerrar_popups(contexto: Any) -> None:
+    """Cierra los pop-up: se abren como páginas nuevas del contexto."""
 
     def _al_abrir_pagina(pagina_nueva: Any) -> None:
-        # Los pop-up se abren como páginas nuevas: se cierran.
         with contextlib.suppress(Exception):
             if pagina_nueva != contexto.pages[0]:
                 pagina_nueva.close()
 
     with contextlib.suppress(Exception):
         contexto.on("page", _al_abrir_pagina)
+
+
+def _proteger_contexto(contexto: Any, motor: str) -> None:
+    """Filtro de navegación según el motor.
+
+    Con patchright NO se instala `route('**/*')`: con rutas activas Playwright
+    desactiva la caché HTTP y salta los service workers de la página, otra
+    diferencia frente a un Chrome manejado por una persona. Los pop-up se
+    siguen cerrando.
+    """
+    if motor == MOTOR_PATCHRIGHT:
+        _cerrar_popups(contexto)
+    else:
+        _bloquear_redirecciones(contexto)
 
 
 def _sanear_perfil_chrome(profile_dir: Path) -> None:
@@ -1767,7 +1807,9 @@ def _sanear_perfil_chrome(profile_dir: Path) -> None:
         pass
 
 
-def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
+def _abrir_contexto(
+    gestor: Any, config: NodeConfig, *, motor: str = MOTOR_PLAYWRIGHT
+) -> Any:
     """Abre el navegador persistente con la huella menos automatizable posible.
 
     El portal está detrás de Imperva/Incapsula, que **rebota** al Chromium
@@ -1806,6 +1848,15 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
             "--lang=es-CO",
         ],
     )
+    if motor == MOTOR_PATCHRIGHT:
+        # Patchright ya quita `--enable-automation` y fija sus propios flags
+        # contra la detección: no se le suman los parches de Playwright.
+        argumentos.pop("ignore_default_args", None)
+        argumentos["args"] = [
+            arg
+            for arg in argumentos["args"]  # type: ignore[union-attr]
+            if not str(arg).startswith("--disable-blink-features")
+        ]
     canal = os.environ.get(ENV_CANAL, "").strip() or "chrome"
     try:
         contexto = gestor.chromium.launch_persistent_context(channel=canal, **argumentos)
@@ -1814,9 +1865,10 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
             # Chrome real no está instalado en esta máquina: se intenta el
             # Chromium de Playwright (el portal puede rechazarlo).
             contexto = gestor.chromium.launch_persistent_context(**argumentos)
-            with contextlib.suppress(Exception):
-                contexto.add_init_script(_SCRIPT_SIN_AUTOMATIZACION)
-            _bloquear_redirecciones(contexto)
+            if motor != MOTOR_PATCHRIGHT:
+                with contextlib.suppress(Exception):
+                    contexto.add_init_script(_SCRIPT_SIN_AUTOMATIZACION)
+            _proteger_contexto(contexto, motor)
             return contexto
         raise exc
     # Chrome real con `--disable-blink-features=AutomationControlled` ya expone
@@ -1824,7 +1876,7 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
     # de disfraz (sólo para el Chromium de Playwright) lo empeoraba: cambia
     # `window.chrome` por un objeto sin `loadTimes`/`csi` y deja `webdriver`
     # como propiedad propia de `navigator`, dos huellas clásicas de robot.
-    _bloquear_redirecciones(contexto)
+    _proteger_contexto(contexto, motor)
     return contexto
 
 
@@ -1844,14 +1896,16 @@ class PlaywrightPortalSession:
         pagina: Any,
         contrato: PortalContract,
         base_url: str,
+        motor: str = MOTOR_PLAYWRIGHT,
     ) -> None:
         self._gestor = gestor
+        self.motor = motor
         self._contexto = contexto
         self._pagina = pagina
         self._contrato = contrato
         self._base_url = base_url.rstrip("/")
         self.ultima_estrategia: str | None = None
-        self.ultimo_tiempos_auth: dict[str, int] | None = None
+        self.ultimo_tiempos_auth: dict[str, Any] | None = None
         self.ultimo_click_info: dict[str, Any] | None = None
 
     def _spec(self, nombre: str) -> Any:
@@ -2011,6 +2065,7 @@ class PlaywrightPortalSession:
             "click_p_ms": int((t_p_click - t_u_type) * 1000),
             "type_p_ms": int((t_fin - t_p_click) * 1000),
             **self._huella_login(),
+            "motor": self.motor,
         }
 
     def _teclear(self, campo: Any, texto: str, rango_ms: tuple[int, int]) -> None:
