@@ -17,7 +17,7 @@ Legacy parity (docs/hermes/code_analysis §7.8 — ``Boteliminar.cs``):
    back: when the document posted its own kardex rows the whole movement
    history is recomputed with the annulled document excluded; when it did not
    (the web write path), the document's own movement is restored.
-4. **The audit row lands in ``motanudoc``** (reason truncated to 800 chars,
+4. **The audit row lands in ``motanudoc``** (reason truncated to the column width,
    ``tipo='A'``) and the document's ``app_doc_journal`` row is mirrored to
    ``ANNULLED``. The annulment itself is idempotent: a retry under the same
    ``Idempotency-Key`` replays the stored response without a second audit row.
@@ -35,13 +35,13 @@ from typing import Any, Protocol
 
 from motoshop_api.erp.annulment.schemas import MOTANU_MAX_LEN, AnnulmentRequest
 from motoshop_api.erp.annulment.store import (
-    AnnulmentCommitError,
     DETAPAGO_TABLE,
     DETCUENTAS_TABLE,
     DOCUMENT_FAMILIES,
     FINANCIACION_TABLE,
     MOTANUDOC_TABLE,
     PRODUCTOS_TABLE,
+    AnnulmentCommitError,
     document_family,
 )
 from motoshop_api.erp.engine import ErpSaveFailed
@@ -528,7 +528,7 @@ class _BaseAnnulmentRepo:
         # Stock recomputed from the kardex truth (AN-3s1/AN-3s2).
         stock = self._recompute_stock(codclas, numfven, family, written)
 
-        # The audit row (AN-4s1): motivo truncated to 800 chars, tipo='A'.
+        # The audit row (AN-4s1): motivo truncated to MOTANU_MAX_LEN, tipo='A'.
         audit_row = {
             "numnum": str(numfven),
             "fecanu": date.today(),

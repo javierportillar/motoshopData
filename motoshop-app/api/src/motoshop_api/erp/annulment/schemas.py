@@ -19,9 +19,10 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
-#: Legacy ``motanudoc.motanu`` truncation (code_analysis §7.8 — the reason is
-#: stored truncated to 800 chars).
-MOTANU_MAX_LEN = 800
+#: Legacy ``motanudoc.motanu`` truncation. The verified deployed column is
+#: ``varchar(300)``; the reason is truncated to that width so the MyISAM apply
+#: phase can never hit ERROR 1406 (data too long) and leave a partial annulment.
+MOTANU_MAX_LEN = 300
 
 
 class AnnulmentRequest(BaseModel):

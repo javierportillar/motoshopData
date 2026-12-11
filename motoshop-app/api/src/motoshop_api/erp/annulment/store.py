@@ -558,7 +558,12 @@ class RealAnnulmentStore:
             params = {k: _sql_value(v) for k, v in row.items()}
             if dry_run:
                 selected = ", ".join(f":{c}" for c in row)
-                sql = f"INSERT INTO {op['table']} ({cols}) SELECT {selected} WHERE 1 = 0"
+                # MySQL 5.0 rejects a SELECT without FROM when a WHERE is
+                # present (ERROR 1064); DUAL keeps the zero-row shape valid.
+                sql = (
+                    f"INSERT INTO {op['table']} ({cols}) "
+                    f"SELECT {selected} FROM DUAL WHERE 1 = 0"
+                )
             else:
                 marks = ", ".join(f":{c}" for c in row)
                 sql = f"INSERT INTO {op['table']} ({cols}) VALUES ({marks})"
