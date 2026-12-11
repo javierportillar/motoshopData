@@ -105,7 +105,7 @@ function Invoke-Step {
     )
     $stepId = Start-PipelineStep -StepOrder $StepOrder -StepName $StepName
     $stepStart = Get-Date
-    $stepLog = Join-Path $logDir "step_${StepName}.tmp"
+    $stepLog = Join-Path $logDir "step_${Tenant}_${StepName}.tmp"
     $savedEA = $ErrorActionPreference
 
     try {
@@ -144,6 +144,40 @@ $logDir = Split-Path $logFile -Parent
 if (-not (Test-Path $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
+$refreshLockPath = Join-Path $logDir "refresh_${Tenant}.lock"
+$refreshLockStream = $null
+try {
+    $refreshLockStream = [System.IO.File]::Open(
+        $refreshLockPath,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+    )
+} catch {
+    Write-Log "Ya existe otra reconstrucción de datos en curso para '$Tenant'; no se inicia una segunda." "ERROR"
+    exit 1
+}
+
+# Protege también frente a ejecuciones anteriores a este lock exclusivo.
+$legacyStepLog = Join-Path $logDir "step_run_all.tmp"
+if (Test-Path $legacyStepLog) {
+    $legacyStepStream = $null
+    try {
+        $legacyStepStream = [System.IO.File]::Open(
+            $legacyStepLog,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+        )
+    } catch {
+        $refreshLockStream.Dispose()
+        Write-Log "La tarea anterior aún mantiene step_run_all.tmp abierto; se evita una reconstrucción duplicada." "ERROR"
+        exit 1
+    } finally {
+        if ($legacyStepStream) { $legacyStepStream.Dispose() }
+    }
+}
+
 $python = $pythonCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $python) {
     Write-Log "No se encontró Python de infraestructura ni Python del API para ejecutar el ETL." "ERROR"
@@ -295,4 +329,5 @@ try {
     } else {
         Remove-Item "env:DUCKDB_PATH" -ErrorAction SilentlyContinue
     }
+    if ($refreshLockStream) { $refreshLockStream.Dispose() }
 }
