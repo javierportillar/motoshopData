@@ -123,12 +123,12 @@ class PortalContract:
     # máscara `svppasswordmask`), y el botón es `button[data-test='login-button']`
     # — NO es `type=submit` y arranca `disabled` hasta que Angular valida el form.
     login_usuario: LocatorSpec = LocatorSpec(
-        etiqueta="Ingresar usuario",
-        css="input#username, input[formcontrolname='username']",
+        # El formulario puede conservar inputs no visibles; sólo sirve el input
+        # con el que el operador podría interactuar en ese momento.
+        css="input#username:visible, input[formcontrolname='username']:visible",
     )
     login_clave: LocatorSpec = LocatorSpec(
-        etiqueta="Ingresa clave del cajero",
-        css="input#password, input[formcontrolname='password']",
+        css="input#password:visible, input[formcontrolname='password']:visible",
     )
     login_enviar: LocatorSpec = LocatorSpec(
         texto="Iniciar sesión",

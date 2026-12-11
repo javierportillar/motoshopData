@@ -268,6 +268,66 @@ def test_selector_de_cuenta_apunta_al_boton_y_al_nombre_hijo() -> None:
     )
 
 
+def test_campos_de_login_solo_seleccionan_inputs_visibles() -> None:
+    """Evita hacer click en un input que no está visible en el formulario."""
+    usuario_css = CONTRATO_PORTAAL.login_usuario.css or ""
+    clave_css = CONTRATO_PORTAAL.login_clave.css or ""
+    assert "input#username:visible" in usuario_css
+    assert "input[formcontrolname='username']:visible" in usuario_css
+    assert "input#password:visible" in clave_css
+    assert "input[formcontrolname='password']:visible" in clave_css
+
+
+def test_escribir_credenciales_acota_click_de_campos_a_cinco_segundos() -> None:
+    """Un input oculto falla rápido en vez de bloquear 30 segundos."""
+    from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
+
+    class _Campo:
+        def __init__(self) -> None:
+            self.timeouts: list[int | None] = []
+
+        @property
+        def first(self):
+            return self
+
+        def count(self) -> int:
+            return 1
+
+        def click(self, timeout: int | None = None) -> None:
+            self.timeouts.append(timeout)
+
+        def input_value(self) -> str:
+            return ""
+
+        def press_sequentially(self, _valor: str, *, delay: int) -> None:
+            assert delay > 0
+
+        def press(self, _tecla: str) -> None:
+            return None
+
+    class _Pagina:
+        def __init__(self) -> None:
+            self.campos: list[_Campo] = []
+
+        def locator(self, _selector: str) -> _Campo:
+            campo = _Campo()
+            self.campos.append(campo)
+            return campo
+
+    pagina = _Pagina()
+    sesion = PlaywrightPortalSession(
+        gestor=None,
+        contexto=None,
+        pagina=pagina,
+        contrato=CONTRATO_PORTAAL,
+        base_url="https://svpersonas.apps.bancolombia.com",
+    )
+
+    sesion.escribir_credenciales("usuario-de-prueba", "clave-de-prueba")
+
+    assert [campo.timeouts for campo in pagina.campos] == [[5_000], [5_000]]
+
+
 def test_esperar_cuentas_no_termina_con_una_copia_oculta(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
