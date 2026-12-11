@@ -55,6 +55,10 @@ class LocalRefreshStatusResponse(BaseModel):
     refresh_marker_commit: str | None = None
     auto_pull_lock_exists: bool = False
     auto_pull_lock_age_seconds: float | None = None
+    infra_python_exists: bool = False
+    api_python_exists: bool = False
+    pipeline_run_helper_exists: bool = False
+    run_all_script_exists: bool = False
     manual_process_id: int | None = None
     manual_process_running: bool | None = None
     manual_process_exit_code: int | None = None
@@ -163,6 +167,10 @@ async def local_etl_refresh_status(
     log_dir = repo_root / "infra" / "logs"
     marker_path = log_dir / "last_data_pipeline_refresh_commit.txt"
     lock_path = repo_root / "infra" / "auto_pull.lock"
+    infra_python_exists = (repo_root / ".venv-infra" / "Scripts" / "python.exe").is_file()
+    api_python_exists = (repo_root / "motoshop-app" / "api" / ".venv" / "Scripts" / "python.exe").is_file()
+    pipeline_run_helper_exists = (repo_root / "scripts" / "pipeline_runs_db.py").is_file()
+    run_all_script_exists = (repo_root / "pipeline" / "run_all.py").is_file()
     try:
         marker = marker_path.read_text(encoding="ascii").strip() or None
     except OSError:
@@ -186,6 +194,10 @@ async def local_etl_refresh_status(
         refresh_marker_commit=marker,
         auto_pull_lock_exists=lock_exists,
         auto_pull_lock_age_seconds=lock_age,
+        infra_python_exists=infra_python_exists,
+        api_python_exists=api_python_exists,
+        pipeline_run_helper_exists=pipeline_run_helper_exists,
+        run_all_script_exists=run_all_script_exists,
         manual_process_id=process_id,
         manual_process_running=process_running,
         manual_process_exit_code=process_exit_code,

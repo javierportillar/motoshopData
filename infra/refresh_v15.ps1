@@ -23,7 +23,11 @@ $ErrorActionPreference = "Stop"
 $logFile = Join-Path $PSScriptRoot "logs\refresh_v15.log"
 $rootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location -LiteralPath $rootDir
-$python = Join-Path $rootDir ".venv-infra\Scripts\python.exe"
+$pythonCandidates = @(
+    (Join-Path $rootDir ".venv-infra\Scripts\python.exe"),
+    (Join-Path $rootDir "motoshop-app\api\.venv\Scripts\python.exe")
+)
+$python = $null
 $dbHelper = Join-Path $rootDir "scripts\pipeline_runs_db.py"
 $uploadScript = Join-Path $rootDir "scripts\upload_duckdb_to_r2.py"
 $stagingDuckdbPath = $null
@@ -140,6 +144,14 @@ $logDir = Split-Path $logFile -Parent
 if (-not (Test-Path $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
+$python = $pythonCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $python) {
+    Write-Log "No se encontró Python de infraestructura ni Python del API para ejecutar el ETL." "ERROR"
+    exit 1
+}
+if ($python -like "*motoshop-app\api\.venv\Scripts\python.exe") {
+    Write-Log "Python de infraestructura ausente; usando el entorno virtual del API como fallback." "WARN"
+}
 
 # Cargar vars del .env del repo y de la API (donde se documentan R2 y el token).
 foreach ($envFile in @(
@@ -208,12 +220,12 @@ function Invoke-ApiEndpoint {
     }
 }
 
-# Inicializar run en DuckDB
-$PipelineName = "refresh_$Tenant"  # ej: refresh_motoshop, refresh_masvital
-Start-PipelineRun -PipelineName $PipelineName -TriggeredBy "scheduled"
-Write-Log "Pipeline run iniciado para tenant '$Tenant' como '$PipelineName'"
-
 try {
+    # Inicializar run dentro del try para que errores del helper queden registrados.
+    $PipelineName = "refresh_$Tenant"  # ej: refresh_motoshop, refresh_masvital
+    Start-PipelineRun -PipelineName $PipelineName -TriggeredBy "scheduled"
+    Write-Log "Pipeline run iniciado para tenant '$Tenant' como '$PipelineName'"
+
     $stepOrder = 0
 
     # ── Step 1: Pipeline (run_all.py) ─────────────────────────────────────
