@@ -564,12 +564,23 @@ class BankVerificationWorker:
                 intento_portal += 1
                 traza_intento = getattr(self._scraper, "ultima_traza", None)
                 espera = _calcular_espera_reintento(traza_intento)
+                # `reintento_seguro=False`: el banco ya recibió un login en este
+                # job y no quedó sesión autenticada que reutilizar. Repetir
+                # sería OTRO login, que es lo que dispara su enfriamiento.
+                reintento_seguro = bool(getattr(exc, "reintento_seguro", True))
                 reintentable = (
                     exc.codigo == CODIGO_PORTAL_NO_DISPONIBLE
+                    and reintento_seguro
                     and intento_portal <= REINTENTOS_PORTAL
                     and self._hay_tiempo_para_reintentar(job, espera)
                 )
                 if not reintentable:
+                    if exc.codigo == CODIGO_PORTAL_NO_DISPONIBLE and not reintento_seguro:
+                        self._log.info(
+                            "Job %s: no se reintenta; ya se enviaron credenciales y no hay "
+                            "sesión autenticada que reutilizar",
+                            job.job_id,
+                        )
                     raise
                 if isinstance(traza_intento, dict):
                     registro_reintento = {

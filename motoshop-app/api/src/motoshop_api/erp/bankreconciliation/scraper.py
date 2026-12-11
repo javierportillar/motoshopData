@@ -67,6 +67,10 @@ from motoshop_api.erp.bankreconciliation.parser import (
     MovementDirection,
     parse_movement_row,
 )
+from motoshop_api.erp.bankreconciliation.pausa_acceso import (
+    CODIGO_ACCESO_EN_PAUSA,
+    PausaDeAcceso,
+)
 from motoshop_api.erp.bankreconciliation.portal_pages import (
     CONTRATO_PORTAAL,
     ENV_URL_BASE,
@@ -225,12 +229,17 @@ class BankScrapeError(Exception):
             `credencial_invalida`, `sesion_expirada`, `antibot`,
             `portal_no_disponible`, `cuenta_no_encontrada`).
         mensaje: explicación en español, sin secretos.
+        reintento_seguro: `False` cuando repetir el scrape obligaría a enviar
+            otra vez las credenciales (el banco ya vio un login en este job y
+            no hay sesión autenticada que reutilizar). El worker no reintenta
+            esos fallos: cada login extra acerca el enfriamiento del banco.
     """
 
-    def __init__(self, codigo: str, mensaje: str) -> None:
+    def __init__(self, codigo: str, mensaje: str, *, reintento_seguro: bool = True) -> None:
         super().__init__(f"{codigo}: {mensaje}")
         self.codigo = codigo
         self.mensaje = mensaje
+        self.reintento_seguro = reintento_seguro
 
 
 class SessionSlotError(Exception):
@@ -647,6 +656,7 @@ class BankScraper:
         reloj: Callable[[], datetime.datetime] | None = None,
         logger: logging.Logger | None = None,
         warm_session: bool | None = None,
+        reloj_pausa: Callable[[], datetime.datetime] | None = None,
     ) -> None:
         self._session_factory = session_factory or default_session_factory
         self._vault = vault
@@ -654,12 +664,21 @@ class BankScraper:
         self._pedir_codigo = pedir_codigo or _pedir_codigo_en_consola
         self._reloj = reloj or (lambda: datetime.datetime.now())
         self._log = logger or obtener_logger_scraper(__name__)
+        #: La pausa se mide en tiempo real (es tiempo frente al banco), no con
+        #: el reloj de la ventana de consulta que fijan algunas pruebas.
+        self._reloj_pausa = reloj_pausa or (lambda: datetime.datetime.now())
         self._warm_enabled = (
             warm_session
             if warm_session is not None
             else (session_factory is None and warm_session_enabled())
         )
         self.ultima_traza: dict[str, Any] | None = None
+        #: El worker crea un scraper por job: tras una corrida que envió las
+        #: credenciales y FALLÓ, esta instancia no vuelve a enviarlas (el
+        #: reintento del worker sólo puede reutilizar la sesión autenticada).
+        #: Un segundo login automático es justo lo que dispara el enfriamiento
+        #: de Bancolombia. Una corrida exitosa lo libera.
+        self._credenciales_enviadas = False
 
     # --- API pública ---
 
@@ -770,6 +789,21 @@ class BankScraper:
 
         session: PortalSession | None = None
         conservar_sesion = False
+        pausa = PausaDeAcceso(slot.perfil, config.tenant, reloj=self._reloj_pausa)
+        #: Lo que el banco vio en ESTA corrida (va a la traza, sin secretos).
+        acceso = {"login_enviado": False, "login_confirmado": False, "sesion_conservada": False}
+
+        def marcar_login_enviado() -> None:
+            # Se marca ANTES del clic: si el clic expira, el banco pudo haber
+            # recibido el formulario igual. Ante la duda, cuenta como enviado.
+            acceso["login_enviado"] = True
+            self._credenciales_enviadas = True
+            pausa.registrar("login_enviado")
+
+        def marcar_login_confirmado() -> None:
+            acceso["login_confirmado"] = True
+            pausa.login_confirmado()
+
         try:
             traza.iniciar_paso("credencial")
             entrada = self._credencial(config)
@@ -784,6 +818,7 @@ class BankScraper:
                     if self._sesion_tibia_lista(sesion_previa):
                         session = sesion_previa
                         avisar("sesion_tibia_reutilizada", 45)
+                        pausa.registrar("sesion_reutilizada")
                         cuenta, movimientos, paginas = self._leer_en_sesion(
                             session, config, avisar, traza
                         )
@@ -812,10 +847,18 @@ class BankScraper:
                     session = None
 
             if not leido_en_tibia:
+                self._exigir_login_permitido(config, pausa, traza)
                 traza.iniciar_paso("abrir_navegador")
                 session = self._session_factory(config)
                 avisar("navegador_abierto", 20)
-                self._autenticar(session, entrada, on_progress=avisar, traza=traza)
+                self._autenticar(
+                    session,
+                    entrada,
+                    on_progress=avisar,
+                    traza=traza,
+                    al_enviar_login=marcar_login_enviado,
+                    al_confirmar_ingreso=marcar_login_confirmado,
+                )
                 avisar("sesion_iniciada", 45)
                 cuenta, movimientos, paginas = self._leer_en_sesion(
                     session, config, avisar, traza
@@ -826,47 +869,34 @@ class BankScraper:
                     warm_slot.cuenta_abierta = cuenta
                     conservar_sesion = True
         except BankScrapeError as exc:
-            page = getattr(session, "_pagina", None)
-            traza.registrar_fallo(codigo=exc.codigo, exc=exc, page=page)
-            click_info = getattr(session, "ultimo_click_info", None)
-            tiempos_auth = getattr(session, "ultimo_tiempos_auth", None)
-            extras: list[str] = []
-            if isinstance(click_info, dict):
-                traza.dom_snapshot["click_info"] = click_info
-                extras.append("click: " + " ".join(f"{k}={v}" for k, v in click_info.items()))
-            if isinstance(tiempos_auth, dict):
-                extras.append("teclado: " + " ".join(f"{k}={v}" for k, v in tiempos_auth.items()))
-            alertas = traza.dom_snapshot.get("alertas")
-            if isinstance(alertas, list) and alertas:
-                extras.append("alertas: " + " / ".join(str(a) for a in alertas[:2]))
-            if extras:
-                sufijo = " || ".join(extras)
-                traza.error_detalle = (
-                    f"{traza.error_detalle} || {sufijo}"
-                    if traza.error_detalle
-                    else sufijo
-                )[:700]
-            reporte = traza.finalizar(estado="fallido")
-            self.ultima_traza = reporte
-            self._log.warning(
-                "Scrape [%s] FALLO en paso=%s codigo=%s tipo=%s total=%d ms detalle=%s dom=%s",
-                config.tenant,
-                reporte.get("paso_final"),
-                exc.codigo,
-                reporte.get("error_tipo"),
-                reporte.get("duracion_total_ms", 0),
-                reporte.get("error_detalle"),
-                reporte.get("dom_snapshot"),
+            self._contabilizar_fallo(exc.codigo, acceso, pausa)
+            previa = warm_slot.session if warm_slot is not None else None
+            # El login sí entró y falló la navegación (tarjetas, pestaña de
+            # movimientos): el reintento lee con ESTA sesión, sin volver a
+            # enviar usuario y clave.
+            acceso["sesion_conservada"] = warm_slot is not None and (
+                self._conservar_sesion_autenticada(exc, session, previa, acceso)
             )
+            if acceso["login_enviado"] and not acceso["sesion_conservada"]:
+                exc.reintento_seguro = False
+            # La traza (con la foto del DOM) se arma ANTES de cerrar la sesión.
+            self._reportar_fallo_portal(exc, session, traza, config, acceso)
             if warm_slot is not None:
-                previa = warm_slot.session
                 warm_slot.descartar(self._log)
-                conservar_sesion = session is previa
+                if acceso["sesion_conservada"]:
+                    warm_slot.session = session
+                    warm_slot.autenticada = True
+                    warm_slot.cuenta_abierta = None
+                    conservar_sesion = True
+                else:
+                    conservar_sesion = session is previa
             raise
         except Exception as exc:
+            self._contabilizar_fallo(CODIGO_PORTAL_NO_DISPONIBLE, acceso, pausa)
             page = getattr(session, "_pagina", None)
             traza.registrar_fallo(codigo=CODIGO_PORTAL_NO_DISPONIBLE, exc=exc, page=page)
             reporte = traza.finalizar(estado="fallido")
+            reporte["acceso"] = dict(acceso)
             self.ultima_traza = reporte
             self._log.warning(
                 "Scrape [%s] EXCEPCION en paso=%s tipo=%s total=%d ms detalle=%s",
@@ -891,7 +921,11 @@ class BankScraper:
             movimientos_leidos=len(movimientos),
             paginas_leidas=paginas,
         )
+        reporte["acceso"] = dict(acceso)
         self.ultima_traza = reporte
+        # Corrida completa: el próximo scrape de esta instancia (otra consulta,
+        # no un reintento) puede autenticarse si su sesión tibia expiró.
+        self._credenciales_enviadas = False
         self._log.info(
             "Scrape del nodo '%s' terminado en %d ms: cuenta '%s', %d páginas, %d movimientos.",
             config.tenant,
@@ -907,6 +941,130 @@ class BankScraper:
             paginas=paginas,
             movimientos=movimientos,
             leido_en=slot.iniciado_en,
+        )
+
+    def _exigir_login_permitido(
+        self, config: NodeConfig, pausa: PausaDeAcceso, traza: CorridaDiagnostico
+    ) -> None:
+        """Única puerta antes de un login nuevo: pausa del nodo y un login por job."""
+        traza.iniciar_paso("permiso_de_login")
+        if self._credenciales_enviadas:
+            # El job ya envió credenciales y la sesión no quedó utilizable: un
+            # segundo login automático es lo que activa el enfriamiento.
+            pausa.registrar("login_omitido", motivo="ya_enviado_en_este_job")
+            raise BankScrapeError(
+                CODIGO_PORTAL_NO_DISPONIBLE,
+                "este job ya envió las credenciales una vez; no se repite el login automáticamente",
+                reintento_seguro=False,
+            )
+        estado = pausa.estado()
+        if estado.activa and estado.hasta is not None:
+            pausa.registrar("login_bloqueado_por_pausa", motivo=estado.motivo)
+            self._log.warning(
+                "Acceso [%s] en pausa hasta %s (motivo=%s, nivel=%d): no se abre el portal",
+                config.tenant,
+                estado.hasta.isoformat(timespec="minutes"),
+                estado.motivo,
+                estado.nivel,
+            )
+            raise BankScrapeError(
+                CODIGO_ACCESO_EN_PAUSA,
+                (
+                    f"accesos a Bancolombia en pausa hasta las {estado.hasta:%H:%M} "
+                    f"(motivo: {estado.motivo}); no se envió ningún login"
+                ),
+                reintento_seguro=False,
+            )
+
+    def _contabilizar_fallo(
+        self, codigo: str, acceso: dict[str, bool], pausa: PausaDeAcceso
+    ) -> None:
+        """Un login enviado sin confirmar suma a la pausa (best-effort)."""
+        if not acceso["login_enviado"] or acceso["login_confirmado"]:
+            return
+        try:
+            estado = pausa.login_fallido(codigo)
+        except Exception:  # noqa: BLE001 - la contabilidad no debe tapar el fallo real
+            return
+        if estado.activa and estado.hasta is not None:
+            self._log.warning(
+                "Accesos a Bancolombia en pausa hasta %s (motivo=%s, nivel=%d)",
+                estado.hasta.isoformat(timespec="minutes"),
+                estado.motivo,
+                estado.nivel,
+            )
+
+    def _conservar_sesion_autenticada(
+        self,
+        exc: BankScrapeError,
+        session: PortalSession | None,
+        previa: PortalSession | None,
+        acceso: dict[str, bool],
+    ) -> bool:
+        """¿Vale la pena guardar la sesión recién autenticada para el reintento?"""
+        if session is None or session is previa:
+            return False
+        if not acceso["login_confirmado"] or exc.codigo != CODIGO_PORTAL_NO_DISPONIBLE:
+            return False
+        return self._sigue_autenticada(session)
+
+    def _sigue_autenticada(self, session: PortalSession) -> bool:
+        """Comprueba, sin navegar, que la sesión sigue fuera de la autenticación."""
+        try:
+            esta_viva = getattr(session, "esta_viva", None)
+            if callable(esta_viva) and not esta_viva():
+                return False
+            aparente = getattr(session, "sesion_autenticada_aparente", None)
+            if callable(aparente):
+                return bool(aparente(self._spec("path_auth")))
+            ruta = session.url_actual().split("?", 1)[0].rstrip("/")
+            return not ruta.endswith(self._spec("path_auth").rstrip("/"))
+        except Exception:  # noqa: BLE001 - ante la duda, no se conserva
+            return False
+
+    def _reportar_fallo_portal(
+        self,
+        exc: BankScrapeError,
+        session: PortalSession | None,
+        traza: CorridaDiagnostico,
+        config: NodeConfig,
+        acceso: dict[str, bool],
+    ) -> None:
+        """Arma la traza del fallo (sin secretos) y la deja en `ultima_traza`."""
+        page = getattr(session, "_pagina", None)
+        traza.registrar_fallo(codigo=exc.codigo, exc=exc, page=page)
+        click_info = getattr(session, "ultimo_click_info", None)
+        tiempos_auth = getattr(session, "ultimo_tiempos_auth", None)
+        extras: list[str] = []
+        if isinstance(click_info, dict):
+            traza.dom_snapshot["click_info"] = click_info
+            extras.append("click: " + " ".join(f"{k}={v}" for k, v in click_info.items()))
+        if isinstance(tiempos_auth, dict):
+            extras.append("teclado: " + " ".join(f"{k}={v}" for k, v in tiempos_auth.items()))
+        alertas = traza.dom_snapshot.get("alertas")
+        if isinstance(alertas, list) and alertas:
+            extras.append("alertas: " + " / ".join(str(a) for a in alertas[:2]))
+        if extras:
+            sufijo = " || ".join(extras)
+            traza.error_detalle = (
+                f"{traza.error_detalle} || {sufijo}"
+                if traza.error_detalle
+                else sufijo
+            )[:700]
+        reporte = traza.finalizar(estado="fallido")
+        reporte["acceso"] = {**acceso, "reintento_seguro": exc.reintento_seguro}
+        self.ultima_traza = reporte
+        self._log.warning(
+            "Scrape [%s] FALLO en paso=%s codigo=%s tipo=%s total=%d ms acceso=%s "
+            "detalle=%s dom=%s",
+            config.tenant,
+            reporte.get("paso_final"),
+            exc.codigo,
+            reporte.get("error_tipo"),
+            reporte.get("duracion_total_ms", 0),
+            reporte["acceso"],
+            reporte.get("error_detalle"),
+            reporte.get("dom_snapshot"),
         )
 
     def _spec(self, nombre: str) -> Any:
@@ -940,8 +1098,15 @@ class BankScraper:
         entrada: Entry,
         on_progress: Callable[[str, int], None] | None = None,
         traza: CorridaDiagnostico | None = None,
+        al_enviar_login: Callable[[], None] | None = None,
+        al_confirmar_ingreso: Callable[[], None] | None = None,
     ) -> None:
-        """Entra al portal y resuelve el código de un solo uso si lo pide."""
+        """Entra al portal y resuelve el código de un solo uso si lo pide.
+
+        `al_enviar_login` se invoca justo antes de pulsar "Ingresar" (desde ahí
+        el banco puede contar el intento) y `al_confirmar_ingreso` cuando el
+        portal ya está autenticado, aunque todavía no haya pintado las cuentas.
+        """
         def avisar(paso: str, pct: int) -> None:
             if on_progress is not None:
                 with contextlib.suppress(Exception):
@@ -992,6 +1157,8 @@ class BankScraper:
             hito("tiempos_teclado", tiempos_teclado)
         if traza is not None:
             traza.iniciar_paso("enviar_login")
+        if al_enviar_login is not None:
+            al_enviar_login()
         if hasattr(session, "enviar_login"):
             session.enviar_login()
         else:
@@ -1017,6 +1184,11 @@ class BankScraper:
             if ruta.rstrip("/").endswith(self._spec("path_auth").rstrip("/")):
                 detalle = "el portal volvió a /autenticacion; no confirmó el ingreso"
             elif ruta.rstrip("/").endswith(self._spec("path_home").rstrip("/")):
+                # El banco SÍ aceptó el acceso (quedó en /home) y lo que falló
+                # es la carga de productos. Se confirma el login para que el
+                # reintento reutilice esta sesión en vez de enviar otro login.
+                if al_confirmar_ingreso is not None:
+                    al_confirmar_ingreso()
                 detalle = "el portal abrió /home, pero no mostró tarjetas de cuenta visibles"
             else:
                 detalle = f"el portal no confirmó el ingreso (ruta final: {ruta or 'desconocida'})"
@@ -1039,6 +1211,8 @@ class BankScraper:
                     CODIGO_CREDENCIAL_INVALIDA,
                     "el portal no aceptó el código de verificación",
                 )
+        if al_confirmar_ingreso is not None:
+            al_confirmar_ingreso()
 
     def _esperar_ingreso_o_otp(
         self, session: PortalSession, timeout: float = 45.0

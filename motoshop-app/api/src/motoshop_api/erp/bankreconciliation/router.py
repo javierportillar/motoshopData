@@ -55,6 +55,7 @@ from motoshop_api.erp.bankreconciliation.node_config import (
     NodeConfigError,
     load_node_config,
 )
+from motoshop_api.erp.bankreconciliation.pausa_acceso import PausaDeAcceso
 from motoshop_api.erp.bankreconciliation.schemas import BankMoney, BankMovementOut, EstadoMovimiento
 from motoshop_api.erp.bankreconciliation.store import BankStore, get_bank_store
 from motoshop_api.erp.bankreconciliation.value_match import (
@@ -546,12 +547,50 @@ def sync_status(
 def bank_diagnostico(
     limit: Annotated[int, Query(ge=1, le=30)] = 15,
     tenant: Tenant = Depends(require_erp_tenant),
+    config: NodeConfig | None = Depends(get_node_config),
 ) -> dict:
     """Traza estructural de las últimas corridas del scraper y tiempos por etapa.
 
+    Incluye `acceso`: la pausa persistente de logins y el conteo de logins de
+    hoy (sobreviven a reinicios, a diferencia de `ultimas_corridas`).
     Nunca incluye credenciales, OTP, tokens ni datos personales del cliente.
     """
-    return obtener_diagnostico(tenant.id, limite=limit)
+    respuesta = obtener_diagnostico(tenant.id, limite=limit)
+    pausa = _pausa_del_nodo(config, tenant)
+    if pausa is not None:
+        respuesta["acceso"] = pausa.resumen()
+    return respuesta
+
+
+def _pausa_del_nodo(config: NodeConfig | None, tenant: Tenant) -> PausaDeAcceso | None:
+    """La pausa de accesos de este nodo, sólo si sirve al tenant pedido."""
+    if config is None or config.tenant != tenant.id:
+        return None
+    return PausaDeAcceso(config.profile_dir, config.tenant)
+
+
+@router.post("/bank/pausa/liberar")
+def liberar_pausa_de_acceso(
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(require_erp_collections_write),
+    config: NodeConfig | None = Depends(get_node_config),
+) -> dict:
+    """Quita a mano la pausa de logins al banco (admin/gerente).
+
+    Úsalo sólo cuando el banco ya permite entrar (tablero de canales en verde o
+    un ingreso manual exitoso): el siguiente login vuelve a contar desde cero.
+    """
+    pausa = _pausa_del_nodo(config, tenant)
+    if pausa is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_codigo": CODIGO_TENANT_NO_SERVIDO,
+                "message": "Este nodo no atiende este negocio.",
+            },
+        )
+    pausa.liberar(por=user.username or "admin")
+    return pausa.resumen(ultimos=5)
 
 
 @router.post("/bank/reconciliation/{movimiento_id}/apply")
