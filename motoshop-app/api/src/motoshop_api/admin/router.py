@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
@@ -40,6 +42,12 @@ class RefreshResponse(BaseModel):
     freshness_utc: str | None = None
 
 
+class LocalRefreshTriggerResponse(BaseModel):
+    status: str
+    detail: str
+    process_id: int
+
+
 def _get_duckdb_path(tenant: str = "motoshop") -> Path:
     from motoshop_api.metrics.repo_duckdb import _make_db_path
 
@@ -54,6 +62,46 @@ def _get_pipeline_runs_db_path(tenant: str = "motoshop") -> Path:
         return Path(env_override)
     suffix = f"{tenant}_pipeline_runs.duckdb"
     return Path(f"/tmp/{suffix}" if os.environ.get("ENV") == "prod" else f"out/{suffix}")
+
+
+@router.post("/etl/refresh", response_model=LocalRefreshTriggerResponse)
+@limiter.limit("1/minute")
+async def trigger_local_etl_refresh(
+    request: Request,
+    _: User = Depends(require_role("admin")),
+) -> LocalRefreshTriggerResponse:
+    """Inicia el auto-pull local, que valida y ejecuta el refresh pendiente."""
+    if os.name != "nt":
+        raise HTTPException(status_code=503, detail="La ejecución local del ETL solo está disponible en el nodo Windows.")
+
+    repo_root = Path(__file__).resolve().parents[5]
+    script = repo_root / "infra" / "auto_pull_and_apply.ps1"
+    powershell = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not script.is_file() or not powershell:
+        raise HTTPException(status_code=503, detail="No se encontró el auto-pull local de MotoShop.")
+
+    creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+    )
+    try:
+        process = subprocess.Popen(
+            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+    except OSError as exc:
+        logger.exception("Unable to start local ETL refresh")
+        raise HTTPException(status_code=503, detail="No se pudo iniciar el auto-pull local.") from exc
+
+    return LocalRefreshTriggerResponse(
+        status="started",
+        detail="Auto-pull iniciado; procesará el ETL pendiente y registrará el resultado en infra/logs.",
+        process_id=process.pid,
+    )
 
 
 def _run_purchase_assessment_refresh(tenant: str, db_path: str) -> None:
