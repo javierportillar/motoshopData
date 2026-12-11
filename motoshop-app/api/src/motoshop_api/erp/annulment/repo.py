@@ -7,11 +7,12 @@ Legacy parity (docs/hermes/code_analysis §7.8 — ``Boteliminar.cs``):
    closed period → 409) → ``Valid_EdiDocele`` (electronic document already
    accepted by DIAN → 409) → the role gate (N049 → 403) → the mandatory
    reason (→ 422). Nothing is written before the chain passes.
-2. **The reversal is ONE unit of work**: the header flag
+2. **The reversal is preflighted before any ERP write**: the header flag
    (``estfven``/``estado``/``estegr``/``estarq``), EVERY accounting entry
    (``detcuentas.estcue``), EVERY payment row (``detapago.estado``) and EVERY
    financing row (``financiacion.estfin``) of that exact document number are
-   flipped to ``'A'`` together.
+   flipped to ``'A'`` in order. The legacy tables are MyISAM, so a runtime
+   database failure after writes begin is treated as possibly partial.
 3. **Stock is recomputed from the kardex truth** (``detcuentas`` inventory
    postings — ``AcInv_Eli_Anul``/``Recal_Cat`` parity), never blind-added
    back: when the document posted its own kardex rows the whole movement
@@ -35,6 +36,7 @@ from typing import Any, Protocol
 
 from motoshop_api.erp.annulment.schemas import MOTANU_MAX_LEN, AnnulmentRequest
 from motoshop_api.erp.annulment.store import (
+    AnnulmentCommitError,
     DETAPAGO_TABLE,
     DETCUENTAS_TABLE,
     DOCUMENT_FAMILIES,
@@ -370,12 +372,52 @@ class _BaseAnnulmentRepo:
                 retryable=True,
             ) from exc
 
-        self.store.commit()
+        try:
+            self.store.commit()
+        except Exception as exc:
+            try:
+                self.journal.mark_failed(entry_id, str(exc))
+            except Exception:
+                logger.exception(
+                    "annulment_journal_failure_mark_failed",
+                    extra={"docnum": int(numfven), "entry_id": entry_id},
+                )
+            if isinstance(exc, AnnulmentCommitError) and not exc.writes_started:
+                message = (
+                    "La anulación se detuvo antes de cambiar la factura: "
+                    f"no se pudo validar {exc.operation} sobre {exc.table}. "
+                    "Revisa permisos o estructura y luego vuelve a intentar."
+                )
+                retryable = True
+            else:
+                table = exc.table if isinstance(exc, AnnulmentCommitError) else "la base del ERP"
+                message = (
+                    "La anulación pudo quedar parcial al escribir en "
+                    f"{table}. Actualiza el estado de la factura y no la reintentes "
+                    "hasta revisar el inventario y los registros de pago."
+                )
+                retryable = False
+            raise ErpSaveFailed(
+                message,
+                docnum=int(numfven),
+                retryable=retryable,
+            ) from exc
 
         # φ4: the annulment's journal entry is ANNULLED and the DOCUMENT's
         # journal row is mirrored to ANNULLED.
-        self.journal.mark_annulled(entry_id, int(numfven))
-        self._mirror_journal(codclas, numfven, entry_id)
+        seguimiento_pendiente = False
+        try:
+            self.journal.mark_annulled(entry_id, int(numfven))
+        except Exception:
+            seguimiento_pendiente = True
+            logger.exception(
+                "annulment_journal_finalize_failed",
+                extra={"docnum": int(numfven), "entry_id": entry_id},
+            )
+        seguimiento_pendiente = (
+            not self._mirror_journal(codclas, numfven, entry_id)
+            or seguimiento_pendiente
+        )
 
         result = {
             "codclas": codclas,
@@ -388,17 +430,25 @@ class _BaseAnnulmentRepo:
             "financiacion": computed["financiacion"],
             "stock": computed["stock"],
             "motanudoc": computed["motanudoc"],
-            "journal": "ANNULLED",
+            "journal": "PENDING" if seguimiento_pendiente else "ANNULLED",
+            "seguimiento_pendiente": seguimiento_pendiente,
         }
         if idempotency_key:
-            self.idempotency.store(
-                idempotency_key,
-                doc_type=ANNULMENT_DOC_TYPE,
-                tenant=tenant,
-                actor=actor,
-                request_id=request_id,
-                response=result,
-            )
+            try:
+                self.idempotency.store(
+                    idempotency_key,
+                    doc_type=ANNULMENT_DOC_TYPE,
+                    tenant=tenant,
+                    actor=actor,
+                    request_id=request_id,
+                    response=result,
+                )
+            except Exception:
+                result["seguimiento_pendiente"] = True
+                logger.exception(
+                    "annulment_idempotency_store_failed",
+                    extra={"docnum": int(numfven), "entry_id": entry_id},
+                )
         return result
 
     # ─── internals ────────────────────────────────────────────────
@@ -560,7 +610,7 @@ class _BaseAnnulmentRepo:
             movements[codprod] = movements.get(codprod, ZERO) + quantity
         return movements
 
-    def _mirror_journal(self, codclas: str, numfven: int, entry_id: int) -> None:
+    def _mirror_journal(self, codclas: str, numfven: int, entry_id: int) -> bool:
         """Mirror the DOCUMENT's journal row to ``ANNULLED``.
 
         The annulment has its own journal entry (the write-ahead intent); the
@@ -571,7 +621,7 @@ class _BaseAnnulmentRepo:
             candidates = self.journal.list_document_entries(codclas, int(numfven))
         except Exception:
             logger.warning("journal mirror lookup failed", exc_info=True)
-            return
+            return False
         for entry in candidates:
             if entry.id == entry_id:
                 continue
@@ -583,7 +633,9 @@ class _BaseAnnulmentRepo:
                 self.journal.mark_annulled(entry.id, int(numfven))
             except Exception:
                 logger.warning("journal mirror update failed", exc_info=True)
-            return
+                return False
+            return True
+        return True
 
 
 class FakeAnnulmentRepo(_BaseAnnulmentRepo):

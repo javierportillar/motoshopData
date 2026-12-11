@@ -12,13 +12,16 @@ Tables touched (real legacy names, docs/hermes/evidence/schema_2024.sql):
 quotas), ``productos`` (``exiprod``), ``motanudoc`` (annulment audit) and
 ``cierresper`` (closed accounting periods).
 
-Every write is STAGED and applied by ``commit()`` inside one ERP unit of work
-(ADR-0008-03): a mid-reversal failure drops the staged operations and leaves
-the legacy rows untouched — the annulment is all-or-nothing.
+Every write is STAGED. Before applying writes, ``commit()`` runs zero-row
+statements for every operation so missing table/column privileges fail before
+any legacy row changes. The ERP tables are MyISAM, so an unexpected failure
+after application starts can still leave a partial reversal and must not be
+blindly retried.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Protocol
@@ -55,6 +58,28 @@ WRITABLE_TABLES = (
 NUMBER_COLUMNS = ("numnum", "numfven", "numegr", "numarq", "numfin")
 
 ZERO = Decimal("0")
+logger = logging.getLogger(__name__)
+
+
+class AnnulmentCommitError(RuntimeError):
+    """A failed annulment write with phase information safe for diagnostics."""
+
+    def __init__(
+        self,
+        *,
+        table: str,
+        operation: str,
+        phase: str,
+        writes_started: bool,
+    ) -> None:
+        self.table = table
+        self.operation = operation
+        self.phase = phase
+        self.writes_started = writes_started
+        super().__init__(
+            f"{phase}: {operation} en {table}"
+            + ("; pueden existir cambios parciales" if writes_started else "")
+        )
 
 
 @dataclass(frozen=True)
@@ -311,10 +336,10 @@ class FakeAnnulmentStore:
 class RealAnnulmentStore:
     """Real MySQL store: reads through the read engine, writes buffered.
 
-    The buffered operations are applied in ONE connection/transaction inside
-    the ERP write unit of work (ADR-0008-03). The legacy tables are MyISAM,
-    so a mid-reversal failure is compensated by dropping the staged operations
-    (the journal is the crash detector).
+    All write privileges and columns are preflighted with zero-row statements
+    before the ordered MyISAM writes begin. MyISAM cannot roll back a runtime
+    failure after application starts, so such failures are reported as possibly
+    partial and are never marked safe for retry.
     """
 
     def __init__(self, engine_factory: Any = None) -> None:
@@ -462,29 +487,100 @@ class RealAnnulmentStore:
 
         if not self._pending:
             return
-        with self._write_engine().connect() as conn:
-            for op in self._pending:
-                if op["kind"] == "insert":
-                    row = op["row"]
-                    cols = ", ".join(row)
-                    marks = ", ".join(f":{c}" for c in row)
-                    conn.execute(
-                        text(f"INSERT INTO {op['table']} ({cols}) VALUES ({marks})"),  # noqa: S608
-                        {k: _sql_value(v) for k, v in row.items()},
-                    )
-                    continue
-                key = op["key"]
-                values = op["values"]
-                sets = ", ".join(f"{c} = :{c}" for c in values)
-                where = " AND ".join(f"{c} = :w_{c}" for c in key)
-                params = {k: _sql_value(v) for k, v in values.items()}
-                params.update({f"w_{k}": _sql_value(v) for k, v in key.items()})
-                conn.execute(
-                    text(f"UPDATE {op['table']} SET {sets} WHERE {where}"),  # noqa: S608
-                    params,
-                )
-            conn.commit()
-        self._pending = []
+        pending = list(self._pending)
+        current = pending[0]
+        phase = "preflight"
+        writes_started = False
+        try:
+            with self._write_engine().connect() as conn:
+                # Legacy ERP tables are MyISAM, so the SQL transaction cannot
+                # undo earlier statements. Check every table/column privilege
+                # and statement shape with zero-row writes before changing data.
+                for op in pending:
+                    current = op
+                    try:
+                        self._execute_operation(conn, op, text, dry_run=True)
+                    except Exception as exc:
+                        self._log_commit_error(op, phase, writes_started, exc)
+                        raise AnnulmentCommitError(
+                            table=op["table"],
+                            operation=op["kind"],
+                            phase=phase,
+                            writes_started=False,
+                        ) from exc
+
+                phase = "apply"
+                for op in pending:
+                    current = op
+                    writes_started = True
+                    try:
+                        self._execute_operation(conn, op, text, dry_run=False)
+                    except Exception as exc:
+                        self._log_commit_error(op, phase, writes_started, exc)
+                        raise AnnulmentCommitError(
+                            table=op["table"],
+                            operation=op["kind"],
+                            phase=phase,
+                            writes_started=True,
+                        ) from exc
+                conn.commit()
+        except AnnulmentCommitError:
+            raise
+        except Exception as exc:
+            self._log_commit_error(current, phase, writes_started, exc)
+            raise AnnulmentCommitError(
+                table=current["table"],
+                operation=current["kind"],
+                phase=phase,
+                writes_started=writes_started,
+            ) from exc
+        finally:
+            # Never allow a failed request's buffered operations to be reused.
+            self._pending = []
+
+    @staticmethod
+    def _execute_operation(conn: Any, op: dict, text: Any, *, dry_run: bool) -> None:
+        if op["kind"] == "insert":
+            row = op["row"]
+            cols = ", ".join(row)
+            params = {k: _sql_value(v) for k, v in row.items()}
+            if dry_run:
+                selected = ", ".join(f":{c}" for c in row)
+                sql = f"INSERT INTO {op['table']} ({cols}) SELECT {selected} WHERE 1 = 0"
+            else:
+                marks = ", ".join(f":{c}" for c in row)
+                sql = f"INSERT INTO {op['table']} ({cols}) VALUES ({marks})"
+            conn.execute(text(sql), params)  # noqa: S608
+            return
+
+        key = op["key"]
+        values = op["values"]
+        sets = ", ".join(f"{c} = :{c}" for c in values)
+        where = " AND ".join(f"{c} = :w_{c}" for c in key)
+        params = {k: _sql_value(v) for k, v in values.items()}
+        params.update({f"w_{k}": _sql_value(v) for k, v in key.items()})
+        if dry_run:
+            where = f"({where}) AND 1 = 0"
+        conn.execute(
+            text(f"UPDATE {op['table']} SET {sets} WHERE {where}"),  # noqa: S608
+            params,
+        )
+
+    @staticmethod
+    def _log_commit_error(op: dict, phase: str, writes_started: bool, exc: Exception) -> None:
+        original = getattr(exc, "orig", exc)
+        args = getattr(original, "args", ())
+        mysql_code = args[0] if args and isinstance(args[0], int) else None
+        logger.error(
+            "annulment_legacy_write_failed table=%s operation=%s phase=%s "
+            "writes_started=%s mysql_code=%s error_type=%s",
+            op.get("table"),
+            op.get("kind"),
+            phase,
+            writes_started,
+            mysql_code,
+            type(original).__name__,
+        )
 
     # ── internals ──
 
