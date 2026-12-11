@@ -112,8 +112,10 @@ try {
     }
 
     $apiChanged = $changedFiles | Where-Object { $_ -match "^motoshop-app/api/" }
-    $notebooksChanged = $changedFiles | Where-Object { $_ -match "^notebooks/gold/" }
-    $workflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_full_workflow\.py$" }
+    $notebooksChanged = $changedFiles | Where-Object { $_ -match "^notebooks/(bronze|silver|gold)/" }
+    $fullWorkflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_full_workflow\.py$" }
+    $twoStageWorkflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_gold_workflow\.py$" }
+    $workflowChanged = @($fullWorkflowChanged) + @($twoStageWorkflowChanged)
     $migrationsNew = $changedFiles | Where-Object { $_ -match "^infra/migrations/F[7-9]-\d+.*\.sql$" }
     $scriptsChanged = $changedFiles | Where-Object { $_ -match "^infra/(start_|check_|auto_).*\.ps1$" }
 
@@ -307,7 +309,7 @@ try {
         }
     }
 
-    # ─── Sync notebooks si cambió gold/ ─────────────────────
+    # ─── Sync notebooks si cambió bronze/, silver/ o gold/ ───
 
     if ($notebooksChanged.Count -gt 0) {
         Log "INFO" "Notebook changes detected ($($notebooksChanged.Count) files). Syncing to Databricks..."
@@ -319,15 +321,25 @@ try {
         }
     }
 
-    # ─── Redeploy workflow si cambió ────────────────────────
+    # ─── Redeploy workflows si cambió su definición ─────────
 
-    if ($workflowChanged.Count -gt 0) {
-        Log "INFO" "Workflow definition changed. Redeploying..."
+    if ($fullWorkflowChanged.Count -gt 0) {
+        Log "INFO" "Unified workflow definition changed. Redeploying..."
         $deployOutput = python "$RepoRoot\infra\create_full_workflow.py" 2>&1
         if ($LASTEXITCODE -ne 0) {
             Log "ERROR" "create_full_workflow.py falló: $deployOutput"
         } else {
-            Log "INFO" "Workflow redeploy OK"
+            Log "INFO" "Unified workflow redeploy OK"
+        }
+    }
+
+    if ($twoStageWorkflowChanged.Count -gt 0) {
+        Log "INFO" "Bronze/Silver and Gold workflows changed. Redeploying active two-job workflow..."
+        $deployOutput = python "$RepoRoot\infra\create_gold_workflow.py" 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Log "ERROR" "create_gold_workflow.py falló: $deployOutput"
+        } else {
+            Log "INFO" "Active two-job workflow redeploy OK"
         }
     }
 

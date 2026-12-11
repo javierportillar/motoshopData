@@ -15,8 +15,9 @@ Cada 5 min, un Scheduled Task en Windows ejecuta `infra\auto_pull_and_apply.ps1`
    - `git pull --ff-only origin main`
    - Detecta qué cambió (paths)
    - Si cambió `motoshop-app/api/**` → **reinicia API automáticamente**
-   - Si cambió `notebooks/gold/**` → **sync notebooks a Databricks**
-   - Si cambió `infra/create_full_workflow.py` → **re-deploya workflow**
+   - Si cambió `notebooks/bronze/**`, `notebooks/silver/**` o `notebooks/gold/**` → **sync notebooks a Databricks**
+   - Si cambió `infra/create_full_workflow.py` → **re-deploya el workflow unificado**
+   - Si cambió `infra/create_gold_workflow.py` → **re-deploya los dos workflows activos**
    - Si hay migrations SQL nuevas (`F7-*` o `F8-*`) → **WARN al log** (humano debe aplicar manual con backup)
 4. Logea resultado en `infra\logs\auto_pull.log`
 
