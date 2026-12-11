@@ -90,18 +90,37 @@ for ruta in raiz.rglob('*.py'):
         print(f'{ruta}: {type(exc).__name__}: {exc}')
 raise SystemExit(malos)
 '@
+  $checker = Join-Path $env:TEMP "guardian-syntax-check-$PID.py"
+  try {
+    $utf8SinBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($checker, $verificador, $utf8SinBom)
+  } catch {
+    Log "deploy: no pude escribir el validador temporal: $($_.Exception.Message)"
+    return $false
+  }
+  $outFile = Join-Path $env:TEMP "guardian-syntax-check-$PID.out"
+  $errFile = Join-Path $env:TEMP "guardian-syntax-check-$PID.err"
   $codigo = 1
   $intentos = 0
   while ($intentos -lt 2) {
     $intentos++
-    $LASTEXITCODE = 1
-    $salida = & $python -c $verificador $src 2>&1
-    $codigo = $LASTEXITCODE
+    Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    $salida = @()
+    try {
+      $proc = Start-Process -FilePath $python -ArgumentList @($checker, $src) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+      $codigo = $proc.ExitCode
+    } catch {
+      $codigo = 1
+      $salida += "Start-Process: $($_.Exception.Message)"
+    }
+    if (Test-Path -LiteralPath $outFile) { $salida += Get-Content -LiteralPath $outFile }
+    if (Test-Path -LiteralPath $errFile) { $salida += Get-Content -LiteralPath $errFile }
     if ($codigo -eq 0) { break }
     if ($intentos -lt 2) { Start-Sleep -Seconds 3 }
   }
+  Remove-Item -LiteralPath $checker, $outFile, $errFile -Force -ErrorAction SilentlyContinue
   if ($codigo -ne 0) {
-    $detalle = "sin salida"
+    $detalle = "sin salida (python=$python, checker=$checker, src=$src)"
     if ($salida) {
       $detalle = ($salida | Select-Object -Last 8) -join " | "
     }
