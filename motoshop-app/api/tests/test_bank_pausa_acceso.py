@@ -518,6 +518,7 @@ def test_el_diagnostico_muestra_la_pausa_y_los_logins_de_hoy(
     assert acceso["pausa"]["motivo"] == CODIGO_BANCO_PIDE_ESPERAR
     assert acceso["eventos_hoy"]["login_enviado"] == 1
     assert acceso["eventos_hoy"]["pausa_activada"] == 1
+    assert resp.json()["motor"]["efectivo"] in {"playwright", "patchright"}
 
 
 def test_un_gerente_libera_la_pausa_y_un_vendedor_no(

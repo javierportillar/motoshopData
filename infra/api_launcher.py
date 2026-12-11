@@ -203,6 +203,16 @@ def _liberar_puerto(log: logging.Logger) -> None:
     log.error("el puerto %s sigue ocupado tras 20 s", PUERTO)
 
 
+def _sincronizar_dependencias(log: logging.Logger) -> None:
+    """Deja el .venv con las dependencias de pyproject.toml (nunca frena el arranque)."""
+    try:
+        import sync_api_deps
+
+        sync_api_deps.sincronizar(log=log)
+    except Exception:
+        log.exception("deps: no se pudo sincronizar; la API arranca igual")
+
+
 def main() -> int:
     log = _configurar_logs()
     try:
@@ -217,6 +227,7 @@ def main() -> int:
             "arrancando API puerto=%s cwd=%s python=%s", PUERTO, API_DIR, sys.executable
         )
         _liberar_puerto(log)
+        _sincronizar_dependencias(log)
         import uvicorn
 
         # log_config=None: sin dictConfig, los loggers de uvicorn propagan al

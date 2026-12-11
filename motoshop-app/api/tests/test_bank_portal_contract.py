@@ -1318,19 +1318,39 @@ class _GestorMotor:
 
 
 @pytest.mark.parametrize(
-    ("valor", "esperado"),
+    ("valor", "instalado", "esperado"),
     [
-        ("", "playwright"),
-        ("patchright", "patchright"),
-        (" PatchRight ", "patchright"),
-        ("otro", "playwright"),
+        ("", True, "patchright"),
+        ("", False, "playwright"),
+        ("otro", True, "patchright"),
+        ("patchright", False, "patchright"),
+        (" PatchRight ", True, "patchright"),
+        ("playwright", True, "playwright"),
     ],
 )
-def test_motor_se_elige_con_bank_motor(
-    monkeypatch: pytest.MonkeyPatch, valor: str, esperado: str
+def test_motor_por_defecto_es_patchright_si_esta_instalado(
+    monkeypatch: pytest.MonkeyPatch, valor: str, instalado: bool, esperado: str
 ) -> None:
     monkeypatch.setenv(scraper_module.ENV_MOTOR, valor)
+    monkeypatch.setattr(scraper_module, "_patchright_disponible", lambda: instalado)
     assert scraper_module._motor_navegador() == esperado
+
+
+def test_estado_motor_dice_configurado_efectivo_y_versiones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(scraper_module.ENV_MOTOR, raising=False)
+    monkeypatch.setattr(scraper_module, "_patchright_disponible", lambda: True)
+    monkeypatch.setattr(
+        scraper_module, "_version_instalada", lambda p: "1.64.4" if p == "patchright" else None
+    )
+
+    assert scraper_module.estado_motor() == {
+        "configurado": "auto",
+        "efectivo": "patchright",
+        "patchright": "1.64.4",
+        "playwright": None,
+    }
 
 
 def test_patchright_abre_chrome_sin_parches_de_playwright_ni_rutas(tmp_path: Path) -> None:

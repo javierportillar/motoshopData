@@ -34,6 +34,8 @@ from __future__ import annotations
 import contextlib
 import datetime
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import logging
 import os
@@ -153,11 +155,13 @@ ENV_HEADLESS = "BANK_BROWSER_HEADLESS"
 ENV_CANAL = "BANK_BROWSER_CHANNEL"
 
 #: Variable de entorno para el locale del navegador (el portal es es-CO).
-#: Motor de automatización: `playwright` (por defecto) o `patchright`, un
+#: Motor de automatización: `playwright` o `patchright`, un
 #: Playwright parcheado sin las fugas de CDP (`Runtime.enable`,
 #: `Console.enable`) con las que una página nota que un programa controla el
 #: navegador. El 2026-12-11 Bancolombia rechazó con «Debes esperar» todos los
-#: logins de Playwright, aun con ritmo humano, ventana real y perfil limpio.
+#: logins de Playwright, aun con ritmo humano, ventana real y perfil limpio;
+#: con patchright entró a la primera. Sin valor se usa patchright si está
+#: instalado (extra `bank`), así ningún nodo depende de editar su `.env`.
 ENV_MOTOR = "BANK_MOTOR"
 MOTOR_PLAYWRIGHT = "playwright"
 MOTOR_PATCHRIGHT = "patchright"
@@ -1620,10 +1624,41 @@ def _headless() -> bool:
     return os.environ.get(ENV_HEADLESS, "").strip().lower() in {"1", "true", "yes", "si"}
 
 
+def _version_instalada(paquete: str) -> str | None:
+    """Versión instalada de `paquete`, o `None` si no está (no lo importa)."""
+    try:
+        return importlib.metadata.version(paquete)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _patchright_disponible() -> bool:
+    try:
+        return importlib.util.find_spec(MOTOR_PATCHRIGHT) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _motor_navegador() -> str:
-    """Motor elegido en `BANK_MOTOR` (cualquier otro valor usa Playwright)."""
+    """Motor del navegador.
+
+    `BANK_MOTOR=playwright` o `BANK_MOTOR=patchright` lo fijan. Sin valor (o con
+    otro) se usa patchright si está instalado y Playwright si no.
+    """
     elegido = os.environ.get(ENV_MOTOR, "").strip().lower()
-    return MOTOR_PATCHRIGHT if elegido == MOTOR_PATCHRIGHT else MOTOR_PLAYWRIGHT
+    if elegido in (MOTOR_PLAYWRIGHT, MOTOR_PATCHRIGHT):
+        return elegido
+    return MOTOR_PATCHRIGHT if _patchright_disponible() else MOTOR_PLAYWRIGHT
+
+
+def estado_motor() -> dict[str, Any]:
+    """Motor configurado y efectivo, para el diagnóstico (no abre el navegador)."""
+    return {
+        "configurado": os.environ.get(ENV_MOTOR, "").strip().lower() or "auto",
+        "efectivo": _motor_navegador(),
+        "patchright": _version_instalada("patchright"),
+        "playwright": _version_instalada("playwright"),
+    }
 
 
 def default_session_factory(config: NodeConfig) -> PortalSession:

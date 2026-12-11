@@ -57,6 +57,7 @@ from motoshop_api.erp.bankreconciliation.node_config import (
 )
 from motoshop_api.erp.bankreconciliation.pausa_acceso import PausaDeAcceso
 from motoshop_api.erp.bankreconciliation.schemas import BankMoney, BankMovementOut, EstadoMovimiento
+from motoshop_api.erp.bankreconciliation.scraper import estado_motor
 from motoshop_api.erp.bankreconciliation.store import BankStore, get_bank_store
 from motoshop_api.erp.bankreconciliation.value_match import (
     Candidato,
@@ -552,13 +553,15 @@ def bank_diagnostico(
     """Traza estructural de las últimas corridas del scraper y tiempos por etapa.
 
     Incluye `acceso`: la pausa persistente de logins y el conteo de logins de
-    hoy (sobreviven a reinicios, a diferencia de `ultimas_corridas`).
+    hoy (sobreviven a reinicios, a diferencia de `ultimas_corridas`), y
+    `motor`: el motor del navegador que usará el próximo login.
     Nunca incluye credenciales, OTP, tokens ni datos personales del cliente.
     """
     respuesta = obtener_diagnostico(tenant.id, limite=limit)
     pausa = _pausa_del_nodo(config, tenant)
     if pausa is not None:
         respuesta["acceso"] = pausa.resumen()
+        respuesta["motor"] = estado_motor()
     return respuesta
 
 

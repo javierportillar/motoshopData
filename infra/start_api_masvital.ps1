@@ -75,6 +75,18 @@ function Matar-Instancia {
     ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
 }
 
+# --- dependencias: las del repo en cada arranque -------------------------------
+# Instala en el .venv lo que declara pyproject.toml (p. ej. patchright para el
+# scraper del banco) cuando cambia. Nunca frena el arranque. Detalle en
+# logs\deps_sync.log.
+# pythonw + -Wait: sin consola, y la API no arranca hasta que termine.
+$sync = Join-Path $PSScriptRoot "sync_api_deps.py"
+if (Test-Path $sync) {
+  Matar-Instancia -Id 0
+  Log "sincronizando dependencias del .venv"
+  Start-Process -FilePath $pythonw -ArgumentList "`"$sync`"" -Wait -WindowStyle Hidden -WorkingDirectory $Api
+}
+
 # --- arranque con vigilante ---------------------------------------------------
 for ($intento = 1; $intento -le $Intentos; $intento++) {
   Matar-Instancia -Id 0
