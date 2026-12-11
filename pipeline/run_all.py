@@ -75,6 +75,18 @@ _MYSQL_BRONZE_MAP = [
         ("totdet", "totdet"), ("cosprod", "cosprod"), ("numite", "numite"),
         ("codbod", "codbod"), ("codcos", "codcos"),
     ]),
+    ("notascxccxp", "bronze_notascxccxp", [
+        ("numnot", "numnot"), ("codclas", "codclas"), ("nomdoc", "nomdoc"),
+        ("prenot", "prenot"), ("fecnot", "fecnot"), ("afeclas", "afeclas"),
+        ("numfac", "numfac"), ("docafe", "docafe"), ("totnot", "totnot"),
+        ("estnot", "estnot"),
+    ]),
+    ("detnotcxccxp", "bronze_detnotcxccxp", [
+        ("numnot", "numnot"), ("codclas", "codclas"), ("codprod", "codprod"),
+        ("nomdet", "nomdet"), ("candet", "candet"), ("valuni", "valuni"),
+        ("dctpes", "dctpes"), ("ivapes", "ivapes"), ("totdet", "totdet"),
+        ("cosprod", "cosprod"), ("numite", "numite"), ("codbod", "codbod"),
+    ]),
     ("detcuentas", "bronze_detcuentas", [
         ("numnum", "numnum"), ("prenum", "prenum"), ("codclas", "codclas"),
         ("docafe", "docafe"), ("clasafe", "clasafe"),
@@ -136,6 +148,12 @@ def _build_bronze_from_mysql(con: duckdb.DuckDBPyConnection) -> bool:
             rows = cur.fetchall()
             col_names = [bronze_col for _, bronze_col in columns]
 
+            if not rows and mysql_table in {"notascxccxp", "detnotcxccxp"}:
+                con.execute(f"DROP TABLE IF EXISTS {bronze_table}")
+                col_defs = ", ".join([f'"{c}" VARCHAR' for c in col_names])
+                con.execute(f"CREATE TABLE {bronze_table} ({col_defs})")
+                logger.info("  MySQL %s → %s: 0 rows", mysql_table, bronze_table)
+                continue
             if not rows:
                 logger.info("  MySQL %s: 0 rows, skipping", mysql_table)
                 continue
@@ -403,8 +421,8 @@ def run_all(enable_stats: bool = True) -> str:
     silver.dim_bodega(con)
     silver.fact_ventas(con)
     silver.fact_ventas_detalle(con)
-    # Las notas S16 se vinculan mediante bronze_detcuentas; un cambio de esta
-    # lógica requiere reconstruir el snapshot para corregir también el histórico.
+    # Las devoluciones POS S16 viven en notascxccxp/detnotcxccxp. Un cambio de
+    # esta lógica requiere reconstruir el snapshot para corregir el histórico.
     silver.fact_ventas_devoluciones(con)
     silver.fact_compras(con)
     silver.fact_compras_detalle(con)

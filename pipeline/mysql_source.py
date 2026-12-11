@@ -62,6 +62,8 @@ def seed_from_exports(con: duckdb.DuckDBPyConnection) -> None:
         ("bronze_bodegas", "bodegas"),
         ("bronze_facventas", "facventas"),
         ("bronze_detfventas", "detfventas"),
+        ("bronze_notascxccxp", "notascxccxp"),
+        ("bronze_detnotcxccxp", "detnotcxccxp"),
         ("bronze_detcuentas", "detcuentas"),
     ]
     for target, source in seeds:

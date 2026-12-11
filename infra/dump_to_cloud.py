@@ -52,6 +52,8 @@ from dotenv import load_dotenv
 TABLES_CORE = [
     "facventas",
     "detfventas",
+    "notascxccxp",
+    "detnotcxccxp",
     "detcuentas",
     "productos",
     "auxinventario",

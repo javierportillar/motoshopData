@@ -22,7 +22,11 @@ def main() -> int:
     con = duckdb.connect(str(args.db_path), read_only=True)
     try:
         tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
-        required = {"bronze_detcuentas", "silver_fact_ventas_devoluciones"}
+        required = {
+            "bronze_notascxccxp",
+            "bronze_detnotcxccxp",
+            "silver_fact_ventas_devoluciones",
+        }
         missing = sorted(required - tables)
         if missing:
             print(f"Missing return tables: {', '.join(missing)}")
@@ -31,21 +35,34 @@ def main() -> int:
         linked_source_rows = con.execute(
             """
             SELECT COUNT(*)
-            FROM bronze_detcuentas
+            FROM bronze_notascxccxp
             WHERE TRIM(COALESCE(codclas, '')) = 'S16'
-              AND TRIM(COALESCE(clasafe, '')) = 'S15'
-              AND TRIM(COALESCE(docafe, '')) <> ''
-              AND TRIM(COALESCE(estcue, 'B')) <> 'A'
+              AND TRIM(COALESCE(afeclas, '')) = 'S15'
+              AND TRIM(COALESCE(numfac, '')) <> ''
+              AND TRIM(COALESCE(estnot, 'B')) <> 'A'
+            """
+        ).fetchone()[0]
+        source_lines = con.execute(
+            """
+            SELECT COUNT(*)
+            FROM bronze_notascxccxp h
+            INNER JOIN bronze_detnotcxccxp d
+              ON TRIM(d.numnot) = TRIM(h.numnot)
+             AND TRIM(d.codclas) = TRIM(h.codclas)
+            WHERE TRIM(COALESCE(h.codclas, '')) = 'S16'
+              AND TRIM(COALESCE(h.afeclas, '')) = 'S15'
+              AND TRIM(COALESCE(h.numfac, '')) <> ''
+              AND TRIM(COALESCE(h.estnot, 'B')) <> 'A'
             """
         ).fetchone()[0]
         return_rows = con.execute(
             "SELECT COUNT(*) FROM silver_fact_ventas_devoluciones"
         ).fetchone()[0]
         print(
-            f"S16 source references: {linked_source_rows}; "
-            f"linked return lines: {return_rows}"
+            f"S16 invoice references: {linked_source_rows}; "
+            f"source detail lines: {source_lines}; linked return lines: {return_rows}"
         )
-        if linked_source_rows == 0 or return_rows == 0:
+        if linked_source_rows == 0 or source_lines == 0 or return_rows == 0:
             print("Credit-note return data is incomplete; snapshot not publishable.")
             return 1
         return 0
