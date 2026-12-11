@@ -278,48 +278,82 @@ def test_campos_de_login_solo_seleccionan_inputs_visibles() -> None:
     assert "input[formcontrolname='password']:visible" in clave_css
 
 
-def test_escribir_credenciales_espera_angular_y_acota_clicks() -> None:
-    """Espera los campos visibles y deja que terminen de estabilizarse."""
+class _CampoLogin:
+    """Campo de login falso: registra esperas, clics y la caja para el mouse."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[int | None] = []
+        self.waits: list[tuple[str, int]] = []
+
+    @property
+    def first(self):
+        return self
+
+    def count(self) -> int:
+        return 1
+
+    def wait_for(self, *, state: str, timeout: int) -> None:
+        self.waits.append((state, timeout))
+
+    def click(self, timeout: int | None = None) -> None:
+        self.timeouts.append(timeout)
+
+    def input_value(self) -> str:
+        return ""
+
+    def press_sequentially(self, _valor: str, *, delay: int) -> None:
+        raise AssertionError("con teclado de página se teclea tecla por tecla")
+
+    def press(self, _tecla: str) -> None:
+        return None
+
+    def bounding_box(self, timeout: int | None = None) -> dict[str, float]:
+        return {"x": 100.0, "y": 200.0, "width": 300.0, "height": 40.0}
+
+
+class _TecladoFalso:
+    def __init__(self) -> None:
+        self.teclas: list[tuple[str, int]] = []
+
+    def type(self, texto: str, *, delay: int) -> None:
+        self.teclas.append((texto, delay))
+
+
+class _MouseFalso:
+    def __init__(self) -> None:
+        self.movimientos: list[tuple[float, float, int]] = []
+
+    def move(self, x: float, y: float, *, steps: int) -> None:
+        self.movimientos.append((x, y, steps))
+
+
+class _PaginaLogin:
+    def __init__(self, huella: dict[str, object] | None = None) -> None:
+        self.campos: list[_CampoLogin] = []
+        self.keyboard = _TecladoFalso()
+        self.mouse = _MouseFalso()
+        self._huella = huella
+
+    def locator(self, _selector: str) -> _CampoLogin:
+        campo = _CampoLogin()
+        self.campos.append(campo)
+        return campo
+
+    def _otro_localizador(self, *_args: object, **_kwargs: object) -> _CampoLogin:
+        return self.locator("")
+
+    get_by_role = get_by_text = get_by_label = get_by_test_id = _otro_localizador
+
+    def evaluate(self, _script: str) -> dict[str, object]:
+        if self._huella is None:
+            raise RuntimeError("sin página")
+        return self._huella
+
+
+def _sesion_login(pagina: _PaginaLogin):
     from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
 
-    class _Campo:
-        def __init__(self) -> None:
-            self.timeouts: list[int | None] = []
-            self.waits: list[tuple[str, int]] = []
-
-        @property
-        def first(self):
-            return self
-
-        def count(self) -> int:
-            return 1
-
-        def wait_for(self, *, state: str, timeout: int) -> None:
-            self.waits.append((state, timeout))
-
-        def click(self, timeout: int | None = None) -> None:
-            self.timeouts.append(timeout)
-
-        def input_value(self) -> str:
-            return ""
-
-        def press_sequentially(self, _valor: str, *, delay: int) -> None:
-            assert delay > 0
-
-        def press(self, _tecla: str) -> None:
-            return None
-
-    class _Pagina:
-        def __init__(self) -> None:
-            self.campos: list[_Campo] = []
-
-        def locator(self, _selector: str) -> _Campo:
-            campo = _Campo()
-            self.campos.append(campo)
-            return campo
-
-    pagina = _Pagina()
-    sesion = PlaywrightPortalSession(
+    return PlaywrightPortalSession(
         gestor=None,
         contexto=None,
         pagina=pagina,
@@ -327,13 +361,136 @@ def test_escribir_credenciales_espera_angular_y_acota_clicks() -> None:
         base_url="https://svpersonas.apps.bancolombia.com",
     )
 
-    sesion.escribir_credenciales("usuario-de-prueba", "clave-de-prueba")
+
+def test_escribir_credenciales_espera_angular_y_acota_clicks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Espera los campos visibles y deja que terminen de estabilizarse."""
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _s: None)
+    pagina = _PaginaLogin()
+
+    _sesion_login(pagina).escribir_credenciales("usuario-de-prueba", "clave-de-prueba")
 
     assert [campo.waits for campo in pagina.campos] == [
         [("visible", 20_000)],
         [("visible", 20_000)],
     ]
     assert [campo.timeouts for campo in pagina.campos] == [[15_000], [15_000]]
+
+
+def test_login_teclea_y_mueve_el_mouse_a_ritmo_humano(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bancolombia rechaza el tecleo de robot: pausas, mouse y teclas variables."""
+    pausas: list[float] = []
+    monkeypatch.setattr(scraper_module.time, "sleep", pausas.append)
+    pagina = _PaginaLogin()
+
+    _sesion_login(pagina).escribir_credenciales("usuario1", "4321")
+
+    tecleado = "".join(tecla for tecla, _ in pagina.keyboard.teclas)
+    assert tecleado == "usuario14321"
+    presion_min, presion_max = scraper_module.TECLA_PRESIONADA_MS
+    assert all(presion_min <= presion <= presion_max for _, presion in pagina.keyboard.teclas)
+
+    lectura_min, _ = scraper_module.PAUSA_LECTURA_LOGIN_S
+    entre_min, _ = scraper_module.PAUSA_ENTRE_CAMPOS_S
+    assert pausas[0] >= lectura_min, "primero lee la pantalla"
+    intervalos_usuario = pausas[1 : 1 + len("usuario1")]
+    u_min, u_max = scraper_module.TECLA_USUARIO_MS
+    assert all(u_min / 1000 <= p <= u_max / 1000 for p in intervalos_usuario)
+    assert pausas[1 + len("usuario1")] >= entre_min, "pausa entre usuario y clave"
+    intervalos_clave = pausas[2 + len("usuario1") :]
+    c_min, c_max = scraper_module.TECLA_CLAVE_MS
+    assert len(intervalos_clave) == len("4321")
+    assert all(c_min / 1000 <= p <= c_max / 1000 for p in intervalos_clave)
+
+    assert len(pagina.mouse.movimientos) == 2
+    for x, y, pasos in pagina.mouse.movimientos:
+        assert 100 <= x <= 400 and 200 <= y <= 240
+        assert pasos >= 12
+
+
+def test_enviar_login_hace_pausa_y_lleva_el_mouse_al_boton(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pausas: list[float] = []
+    monkeypatch.setattr(scraper_module.time, "sleep", pausas.append)
+    pagina = _PaginaLogin()
+
+    _sesion_login(pagina).enviar_login()
+
+    envio_min, envio_max = scraper_module.PAUSA_ANTES_DE_ENVIAR_S
+    assert envio_min <= pausas[0] <= envio_max
+    assert len(pagina.mouse.movimientos) == 1
+    assert any(campo.timeouts for campo in pagina.campos), "el botón se pulsa"
+
+
+def test_huella_de_login_queda_en_los_tiempos_sin_datos_personales(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _s: None)
+    pagina = _PaginaLogin(
+        huella={
+            "visible": "visible",
+            "foco": True,
+            "webdriver": False,
+            "chrome_loadtimes": "function",
+            "ms_en_pagina": 9123,
+            "extra": "no se copia",
+        }
+    )
+    sesion = _sesion_login(pagina)
+
+    sesion.escribir_credenciales("usuario-secreto", "9876")
+
+    tiempos = sesion.ultimo_tiempos_auth
+    assert tiempos["visible"] == "visible"
+    assert tiempos["webdriver"] is False
+    assert tiempos["chrome_loadtimes"] == "function"
+    assert "extra" not in tiempos
+    assert "usuario-secreto" not in repr(tiempos) and "9876" not in repr(tiempos)
+
+
+def test_chrome_real_no_recibe_el_script_de_disfraz(tmp_path: Path) -> None:
+    """Con Chrome real el disfraz borraba `chrome.loadTimes`: huella de robot."""
+
+    class _Contexto:
+        def __init__(self) -> None:
+            self.scripts: list[str] = []
+            self.pages: list[object] = []
+
+        def add_init_script(self, script: str) -> None:
+            self.scripts.append(script)
+
+        def route(self, *_args: object) -> None:
+            return None
+
+        def on(self, *_args: object) -> None:
+            return None
+
+    class _Chromium:
+        def __init__(self, falla_chrome: bool) -> None:
+            self.falla_chrome = falla_chrome
+            self.contexto = _Contexto()
+
+        def launch_persistent_context(self, **kwargs: object) -> _Contexto:
+            if kwargs.get("channel") == "chrome" and self.falla_chrome:
+                raise RuntimeError("chrome no instalado")
+            return self.contexto
+
+    class _Gestor:
+        def __init__(self, falla_chrome: bool) -> None:
+            self.chromium = _Chromium(falla_chrome)
+
+    config = _config(tmp_path)
+    real = _Gestor(falla_chrome=False)
+    scraper_module._abrir_contexto(real, config)
+    assert real.chromium.contexto.scripts == []
+
+    respaldo = _Gestor(falla_chrome=True)
+    scraper_module._abrir_contexto(respaldo, config)
+    assert respaldo.chromium.contexto.scripts == [scraper_module._SCRIPT_SIN_AUTOMATIZACION]
 
 
 def test_esperar_cuentas_no_termina_con_una_copia_oculta(

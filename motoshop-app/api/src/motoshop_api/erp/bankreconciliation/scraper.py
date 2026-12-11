@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -168,6 +169,35 @@ _SCRIPT_SIN_AUTOMATIZACION = (
 #: cancela el proceso ("¿Sigues ahí?"). Se detecta por TEXTO porque su
 #: contenedor se reporta invisible aunque el texto se renderice.
 MARCAS_INACTIVIDAD = ("sigues ahí", "sigues ahi", "cancelaremos tu proceso")
+
+#: Ritmo humano del formulario de login. Bancolombia evalúa CÓMO se llena el
+#: formulario: con tecleo de 10-15 ms por tecla, sin mouse y enviado ~5 s
+#: después de cargar la página respondía «Debes esperar para volver a
+#: intentarlo», mientras el mismo usuario, en el mismo perfil de Chrome y la
+#: misma PC, entraba a mano sin problema (comprobado el 2026-12-11).
+#: Pausas en segundos; intervalos de tecla en milisegundos.
+PAUSA_LECTURA_LOGIN_S = (1.8, 3.2)
+PAUSA_ENTRE_CAMPOS_S = (0.5, 1.1)
+PAUSA_ANTES_DE_ENVIAR_S = (0.7, 1.4)
+TECLA_USUARIO_MS = (70, 170)
+TECLA_CLAVE_MS = (110, 240)
+#: Tiempo que la tecla queda presionada (ms).
+TECLA_PRESIONADA_MS = (35, 90)
+
+#: Lo que la página del banco ve del navegador al terminar de escribir (sin
+#: datos personales): permite comparar una corrida contra un ingreso manual.
+_SCRIPT_HUELLA_LOGIN = """() => ({
+    visible: document.visibilityState,
+    foco: document.hasFocus(),
+    webdriver: navigator.webdriver,
+    chrome_loadtimes: typeof (window.chrome && window.chrome.loadTimes),
+    ms_en_pagina: Math.round(performance.now()),
+})"""
+
+
+def _pausa_humana(rango_s: tuple[float, float]) -> None:
+    """Pausa aleatoria dentro de `rango_s` (segundos)."""
+    time.sleep(random.uniform(*rango_s))
 
 #: Marcas de texto con las que el portal se queja (todo en minúsculas).
 MARCAS_CREDENCIAL_INVALIDA = (
@@ -1775,8 +1805,11 @@ def _abrir_contexto(gestor: Any, config: NodeConfig) -> Any:
             _bloquear_redirecciones(contexto)
             return contexto
         raise exc
-    with contextlib.suppress(Exception):
-        contexto.add_init_script(_SCRIPT_SIN_AUTOMATIZACION)
+    # Chrome real con `--disable-blink-features=AutomationControlled` ya expone
+    # `navigator.webdriver === false` y su `window.chrome` completo. El script
+    # de disfraz (sólo para el Chromium de Playwright) lo empeoraba: cambia
+    # `window.chrome` por un objeto sin `loadTimes`/`csi` y deja `webdriver`
+    # como propiedad propia de `navigator`, dos huellas clásicas de robot.
     _bloquear_redirecciones(contexto)
     return contexto
 
@@ -1873,21 +1906,29 @@ class PlaywrightPortalSession:
 
         El campo de clave **nunca** se vuelve a leer: su valor visible es la
         máscara (`●●●●`), no el secreto.
+
+        Ritmo humano: pausa de lectura, mouse hasta cada campo y tecleo con
+        intervalos variables (ver `PAUSA_LECTURA_LOGIN_S`). Un formulario
+        llenado a velocidad de robot es lo que el banco rechaza.
         """
         t0 = time.monotonic()
         campo_usuario = self._localizar(self._spec("login_usuario"))
         self._esperar_campo_login(campo_usuario, "usuario")
+        _pausa_humana(PAUSA_LECTURA_LOGIN_S)
+        self._acercar_mouse(campo_usuario)
         self._click_acotado(campo_usuario, 15_000)
         t_u_click = time.monotonic()
         self._limpiar_campo(campo_usuario)
-        self._llamar(campo_usuario.press_sequentially, usuario, delay=10)
+        self._teclear(campo_usuario, usuario, TECLA_USUARIO_MS)
         t_u_type = time.monotonic()
         campo_clave = self._localizar(self._spec("login_clave"))
         self._esperar_campo_login(campo_clave, "clave")
+        _pausa_humana(PAUSA_ENTRE_CAMPOS_S)
+        self._acercar_mouse(campo_clave)
         self._click_acotado(campo_clave, 15_000)
         t_p_click = time.monotonic()
         self._limpiar_campo(campo_clave)
-        self._llamar(campo_clave.press_sequentially, clave, delay=15)
+        self._teclear(campo_clave, clave, TECLA_CLAVE_MS)
         with contextlib.suppress(Exception):
             campo_clave.press("Tab")
         t_fin = time.monotonic()
@@ -1896,7 +1937,55 @@ class PlaywrightPortalSession:
             "type_u_ms": int((t_u_type - t_u_click) * 1000),
             "click_p_ms": int((t_p_click - t_u_type) * 1000),
             "type_p_ms": int((t_fin - t_p_click) * 1000),
+            **self._huella_login(),
         }
+
+    def _teclear(self, campo: Any, texto: str, rango_ms: tuple[int, int]) -> None:
+        """Escribe `texto` tecla por tecla con tiempos humanos y variables.
+
+        Usa el teclado de la página: el clic previo ya dejó el foco en `campo`.
+        (`Locator.press_sequentially` por tecla re-enfocaría el campo en cada
+        llamada y, sin foco de ventana, Playwright lleva el cursor al inicio.)
+        """
+        teclado = getattr(self._pagina, "keyboard", None)
+        if teclado is None or not hasattr(teclado, "type"):
+            # Dobles de prueba sin teclado de página: una sola llamada.
+            self._llamar(campo.press_sequentially, texto, delay=sum(rango_ms) // 2)
+            return
+        for caracter in texto:
+            self._llamar(
+                teclado.type, caracter, delay=random.randint(*TECLA_PRESIONADA_MS)
+            )
+            time.sleep(random.randint(*rango_ms) / 1000)
+
+    def _acercar_mouse(self, objetivo: Any) -> None:
+        """Lleva el mouse al elemento en varios pasos, como una mano (best-effort)."""
+        mouse = getattr(self._pagina, "mouse", None)
+        if mouse is None or not hasattr(mouse, "move"):
+            return
+        try:
+            caja = getattr(objetivo, "first", objetivo).bounding_box(timeout=2_000)
+            if not caja:
+                return
+            x = caja["x"] + caja["width"] * random.uniform(0.3, 0.7)
+            y = caja["y"] + caja["height"] * random.uniform(0.35, 0.65)
+            mouse.move(x, y, steps=random.randint(12, 28))
+        except Exception:
+            return
+
+    def _huella_login(self) -> dict[str, Any]:
+        """Visibilidad, foco y marcas de automatización que ve la página (sin PII)."""
+        evaluar = getattr(self._pagina, "evaluate", None)
+        if not callable(evaluar):
+            return {}
+        try:
+            datos = evaluar(_SCRIPT_HUELLA_LOGIN)
+        except Exception:
+            return {}
+        if not isinstance(datos, dict):
+            return {}
+        claves = ("visible", "foco", "webdriver", "chrome_loadtimes", "ms_en_pagina")
+        return {clave: datos.get(clave) for clave in claves}
 
     def _esperar_campo_login(
         self, campo: Any, nombre: str, timeout_ms: int = 20_000
@@ -2017,7 +2106,12 @@ class PlaywrightPortalSession:
                 raise
 
     def enviar_login(self) -> None:
-        """Envía el formulario de usuario/clave sin confundirlo con el paso OTP."""
+        """Envía el formulario de usuario/clave sin confundirlo con el paso OTP.
+
+        Antes de pulsar, una pausa corta y el mouse hasta el botón (ritmo humano).
+        """
+        _pausa_humana(PAUSA_ANTES_DE_ENVIAR_S)
+        self._acercar_mouse(self._localizar(self._spec("login_enviar")))
         self._enviar_boton("login_enviar", es_otp=False)
 
     def enviar_otp(self) -> None:
