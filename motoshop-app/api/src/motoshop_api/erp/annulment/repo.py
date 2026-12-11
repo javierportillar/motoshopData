@@ -7,11 +7,10 @@ Legacy parity (docs/hermes/code_analysis §7.8 — ``Boteliminar.cs``):
    closed period → 409) → ``Valid_EdiDocele`` (electronic document already
    accepted by DIAN → 409) → the role gate (N049 → 403) → the mandatory
    reason (→ 422). Nothing is written before the chain passes.
-2. **The reversal is preflighted before any ERP write**: the header flag
-   (``estfven``/``estado``/``estegr``/``estarq``), EVERY accounting entry
-   (``detcuentas.estcue``), EVERY payment row (``detapago.estado``) and EVERY
-   financing row (``financiacion.estfin``) of that exact document number are
-   flipped to ``'A'`` in order. The legacy tables are MyISAM, so a runtime
+2. **The reversal is preflighted before any ERP write**: the header flag and
+   matching accounting, payment and financing rows are flipped to ``'A'``.
+   Financing is keyed by both document number and class; its update is staged
+   only when matching rows exist. The legacy tables are MyISAM, so a runtime
    database failure after writes begin is treated as possibly partial.
 3. **Stock is recomputed from the kardex truth** (``detcuentas`` inventory
    postings — ``AcInv_Eli_Anul``/``Recal_Cat`` parity), never blind-added
@@ -383,11 +382,19 @@ class _BaseAnnulmentRepo:
                     extra={"docnum": int(numfven), "entry_id": entry_id},
                 )
             if isinstance(exc, AnnulmentCommitError) and not exc.writes_started:
-                message = (
-                    "La anulación se detuvo antes de cambiar la factura: "
-                    f"no se pudo validar {exc.operation} sobre {exc.table}. "
-                    "Revisa permisos o estructura y luego vuelve a intentar."
-                )
+                if exc.table == FINANCIACION_TABLE and exc.operation == "update":
+                    message = (
+                        "La anulación se detuvo antes de cambiar la factura: "
+                        "hay financiación asociada, pero no se pudo validar su actualización. "
+                        "Revisa que exista la columna estfin y que app_writer@localhost tenga "
+                        "UPDATE sobre financiacion (grant F8-005). La factura no fue modificada."
+                    )
+                else:
+                    message = (
+                        "La anulación se detuvo antes de cambiar la factura: "
+                        f"no se pudo validar {exc.operation} sobre {exc.table}. "
+                        "Revisa permisos o estructura y luego vuelve a intentar."
+                    )
                 retryable = True
             else:
                 table = exc.table if isinstance(exc, AnnulmentCommitError) else "la base del ERP"
@@ -503,17 +510,20 @@ class _BaseAnnulmentRepo:
         op = self.store.stage_document_state(codclas, numfven, "A")
         written.append((family.header_table, op))
 
-        # Every accounting entry of that number.
-        op = self.store.stage_entries_state(codclas, numfven, "A")
-        written.append((DETCUENTAS_TABLE, op))
+        # Child-table updates are needed only when rows belonging to this
+        # document exist. Financing also scopes by class, since invoice numbers
+        # can be reused across document families.
+        if entries:
+            op = self.store.stage_entries_state(codclas, numfven, "A")
+            written.append((DETCUENTAS_TABLE, op))
 
-        # Every payment row of that number.
-        op = self.store.stage_payments_state(codclas, numfven, "A")
-        written.append((DETAPAGO_TABLE, op))
+        if payments:
+            op = self.store.stage_payments_state(codclas, numfven, "A")
+            written.append((DETAPAGO_TABLE, op))
 
-        # Every financing row of that number.
-        op = self.store.stage_financing_state(codclas, numfven, "A")
-        written.append((FINANCIACION_TABLE, op))
+        if financing:
+            op = self.store.stage_financing_state(codclas, numfven, "A")
+            written.append((FINANCIACION_TABLE, op))
 
         # Stock recomputed from the kardex truth (AN-3s1/AN-3s2).
         stock = self._recompute_stock(codclas, numfven, family, written)

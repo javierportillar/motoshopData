@@ -234,7 +234,13 @@ class FakeAnnulmentStore:
         return [dict(row) for row in self.detfventas if matches_number(row, numfven)]
 
     def document_financing(self, codclas: str, numfven: int) -> list[dict]:
-        return [dict(row) for row in self.financiacion if matches_number(row, numfven)]
+        clase = str(codclas or "").strip().upper()
+        return [
+            dict(row)
+            for row in self.financiacion
+            if matches_number(row, numfven)
+            and str(row.get("codclas") or "").strip().upper() == clase
+        ]
 
     def kardex_movements(self, codprod: str) -> list[dict]:
         return [
@@ -272,7 +278,10 @@ class FakeAnnulmentStore:
 
     def stage_financing_state(self, codclas: str, numfven: int, state: str) -> dict:
         return self._stage(
-            "update", FINANCIACION_TABLE, {"numfin": str(numfven)}, {"estfin": state}
+            "update",
+            FINANCIACION_TABLE,
+            {"numfin": str(numfven), "codclas": str(codclas)},
+            {"estfin": state},
         )
 
     def stage_product_stock(self, codprod: str, value: Decimal) -> dict:
@@ -465,7 +474,10 @@ class RealAnnulmentStore:
 
     def stage_financing_state(self, codclas: str, numfven: int, state: str) -> dict:
         return self._stage(
-            "update", FINANCIACION_TABLE, {"numfin": str(numfven)}, {"estfin": state}
+            "update",
+            FINANCIACION_TABLE,
+            {"numfin": str(numfven), "codclas": str(codclas)},
+            {"estfin": state},
         )
 
     def stage_product_stock(self, codprod: str, value: Decimal) -> dict:
