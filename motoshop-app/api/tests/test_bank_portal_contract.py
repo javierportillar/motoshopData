@@ -1282,3 +1282,110 @@ def test_el_mismo_texto_repetido_no_se_toca(tmp_path: Path) -> None:
     conservados = scraper._colapsar_duplicados([fila, fila])
 
     assert conservados == (fila, fila)
+
+
+# --- Motor de automatización (BANK_MOTOR) ---
+
+
+class _ContextoMotor:
+    def __init__(self) -> None:
+        self.scripts: list[str] = []
+        self.rutas: list[str] = []
+        self.eventos: list[str] = []
+        self.pages: list[object] = []
+
+    def add_init_script(self, script: str) -> None:
+        self.scripts.append(script)
+
+    def route(self, patron: str, _manejador: object) -> None:
+        self.rutas.append(patron)
+
+    def on(self, evento: str, _manejador: object) -> None:
+        self.eventos.append(evento)
+
+
+class _GestorMotor:
+    def __init__(self) -> None:
+        self.contexto = _ContextoMotor()
+        gestor = self
+
+        class _Chromium:
+            def launch_persistent_context(self, **kwargs: object) -> _ContextoMotor:
+                gestor.kwargs = kwargs
+                return gestor.contexto
+
+        self.chromium = _Chromium()
+
+
+@pytest.mark.parametrize(
+    ("valor", "esperado"),
+    [
+        ("", "playwright"),
+        ("patchright", "patchright"),
+        (" PatchRight ", "patchright"),
+        ("otro", "playwright"),
+    ],
+)
+def test_motor_se_elige_con_bank_motor(
+    monkeypatch: pytest.MonkeyPatch, valor: str, esperado: str
+) -> None:
+    monkeypatch.setenv(scraper_module.ENV_MOTOR, valor)
+    assert scraper_module._motor_navegador() == esperado
+
+
+def test_patchright_abre_chrome_sin_parches_de_playwright_ni_rutas(tmp_path: Path) -> None:
+    gestor = _GestorMotor()
+
+    scraper_module._abrir_contexto(gestor, _config(tmp_path), motor="patchright")
+
+    assert gestor.kwargs["channel"] == "chrome"
+    assert gestor.kwargs["no_viewport"] is True
+    assert "ignore_default_args" not in gestor.kwargs
+    assert not any(str(a).startswith("--disable-blink-features") for a in gestor.kwargs["args"])
+    assert gestor.contexto.rutas == [], "sin route('**/*'): no se saltan service workers"
+    assert gestor.contexto.scripts == []
+    assert gestor.contexto.eventos == ["page"], "los pop-up se siguen cerrando"
+
+
+def test_playwright_conserva_filtro_de_navegacion_y_flags(tmp_path: Path) -> None:
+    gestor = _GestorMotor()
+
+    scraper_module._abrir_contexto(gestor, _config(tmp_path))
+
+    assert gestor.kwargs["ignore_default_args"] == ["--enable-automation"]
+    assert "--disable-blink-features=AutomationControlled" in gestor.kwargs["args"]
+    assert gestor.contexto.rutas == ["**/*"]
+    assert gestor.contexto.eventos == ["page"]
+
+
+def test_patchright_ausente_falla_explicito_sin_caer_a_playwright(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(scraper_module.ENV_MOTOR, "patchright")
+    monkeypatch.setitem(sys.modules, "patchright", None)
+    monkeypatch.setitem(sys.modules, "patchright.sync_api", None)
+
+    with pytest.raises(BankScrapeError) as error:
+        scraper_module.default_session_factory(_config(tmp_path))
+
+    assert error.value.codigo == "portal_no_disponible"
+    assert "patchright" in error.value.mensaje
+
+
+def test_la_huella_de_login_dice_que_motor_se_uso(monkeypatch: pytest.MonkeyPatch) -> None:
+    from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
+
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _s: None)
+    sesion = PlaywrightPortalSession(
+        gestor=None,
+        contexto=None,
+        pagina=_PaginaLogin(),
+        contrato=CONTRATO_PORTAAL,
+        base_url="https://svpersonas.apps.bancolombia.com",
+        motor="patchright",
+    )
+
+    sesion.escribir_credenciales("usuario1", "1234")
+
+    assert sesion.ultimo_tiempos_auth["motor"] == "patchright"
+
