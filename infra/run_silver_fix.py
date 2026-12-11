@@ -55,6 +55,7 @@ WAREHOUSE_ID = "43bc044eaef4cca4"
 EXECUTION_ORDER = [
     "10_fact_ventas.py",
     "11_fact_ventas_detalle.py",
+    "16_fact_ventas_devoluciones.py",
     "12_fact_compras.py",
     "13_fact_compras_detalle.py",
     "14_fact_inventario.py",

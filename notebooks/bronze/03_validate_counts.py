@@ -20,7 +20,7 @@ VOLUME = f"/Volumes/{CATALOG}/{SCHEMA}/_landing"
 TABLES = [
     "bodegas", "sucursales", "formapago", "subproduct",
     "productos", "preciosxpro", "terceros", "auxinventario",
-    "facventas", "detfventas", "compras", "detcompras",
+    "facventas", "detfventas", "detcuentas", "compras", "detcompras",
 ]
 
 # COMMAND ----------

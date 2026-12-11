@@ -31,10 +31,12 @@ TABLES = [
     ("motoshop.gold.mart_abc_xyz", "gold_mart_abc_xyz"),
     ("motoshop.silver.fact_ventas", "silver_fact_ventas"),
     ("motoshop.silver.fact_ventas_detalle", "silver_fact_ventas_detalle"),
+    ("motoshop.silver.fact_ventas_devoluciones", "silver_fact_ventas_devoluciones"),
     ("motoshop.silver.fact_compras", "silver_fact_compras"),
     ("motoshop.silver.fact_compras_detalle", "silver_fact_compras_detalle"),
     ("motoshop.silver.dim_bodega", "silver_dim_bodega"),
     ("motoshop.silver.dim_producto", "silver_dim_producto"),
+    ("motoshop.bronze.detcuentas", "bronze_detcuentas"),
 ]
 
 _TYPE_MAP = {

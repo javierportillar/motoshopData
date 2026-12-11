@@ -18,7 +18,7 @@ Uso (manual):
     # Smoke test completo (sube a UC Volume)
     python infra/dump_to_cloud.py --tables sucursales
 
-    # Producción (las 12 tablas core de Fase 1)
+    # Producción (las tablas core de Fase 1)
     python infra/dump_to_cloud.py --tables-core
 
     # Producción con catch-up (sube Parquets pendientes antes del dump normal)
@@ -52,6 +52,7 @@ from dotenv import load_dotenv
 TABLES_CORE = [
     "facventas",
     "detfventas",
+    "detcuentas",
     "productos",
     "auxinventario",
     "bodegas",
@@ -318,7 +319,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--tables", nargs="+", help="Lista explícita de tablas")
-    group.add_argument("--tables-core", action="store_true", help="Las 12 tablas core de F1")
+    group.add_argument("--tables-core", action="store_true", help="Tablas core de F1")
     group.add_argument("--tables-all", action="store_true",
                        help="Todas las tablas de MySQL EXCEPTO las internas app_* (política ERP)")
     p.add_argument("--ingest-date", default=date.today().isoformat(), help="Fecha de ingesta (YYYY-MM-DD)")

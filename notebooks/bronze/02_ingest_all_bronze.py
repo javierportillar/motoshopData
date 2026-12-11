@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 02 · Ingesta Bronze — las 12 tablas core
+# MAGIC # 02 · Ingesta Bronze — tablas core
 # MAGIC
 # MAGIC Patrón canónico idempotente (DT-6): `INSERT ... REPLACE WHERE`.
 # MAGIC Lee Parquet del UC Volume y escribe a Bronze particionado por `ingest_date`.
@@ -74,7 +74,7 @@ except Exception as e:
 TABLES = [
     "bodegas", "sucursales", "formapago", "subproduct",
     "productos", "preciosxpro", "terceros", "auxinventario",
-    "facventas", "detfventas", "compras", "detcompras",
+    "facventas", "detfventas", "detcuentas", "compras", "detcompras",
 ]
 
 results = []

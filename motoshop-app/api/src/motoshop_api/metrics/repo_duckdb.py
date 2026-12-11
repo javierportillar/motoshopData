@@ -1228,6 +1228,64 @@ class DuckDBMetricsRepo:
             logger.warning("Lectura en vivo MySQL (%s) no disponible: %s", date_str, type(exc).__name__)
             return None
 
+    def _sales_returns_available(self) -> bool:
+        try:
+            rows = self._query(
+                "SELECT 1 AS ok FROM information_schema.tables "
+                "WHERE table_name = 'silver_fact_ventas_devoluciones' LIMIT 1"
+            )
+            return bool(rows)
+        except Exception:
+            return False
+
+    def _sales_returns_for_day(self, date_str: str) -> list[dict[str, Any]]:
+        if not self._sales_returns_available():
+            return []
+        try:
+            return self._query(
+                """
+                SELECT num_documento, cod_clase, nota_num_documento, nota_cod_clase,
+                       nota_prefijo, fecha_nota_ts, num_item, cod_producto,
+                       nombre_detalle, cantidad, valor_unitario, descuento_valor,
+                       iva_valor, total_detalle, total_nota, costo_producto, cod_bodega
+                FROM silver_fact_ventas_devoluciones
+                WHERE business_date = ?
+                ORDER BY num_documento, nota_num_documento, num_item
+                """,
+                [date_str],
+            )
+        except Exception as exc:
+            logger.warning("Lectura de devoluciones históricas (%s) falló: %s", date_str, type(exc).__name__)
+            return []
+
+    def _net_sales_headers_cte(self) -> str:
+        """SELECT de ventas válidas con el total de notas S16 deducido."""
+        valid_headers = f"({_VALID_SALES_HEADERS_CTE})"
+        if not self._sales_returns_available():
+            return f"""
+                SELECT h.*, CAST(h.total_factura AS DOUBLE) AS total_factura_neta
+                FROM {valid_headers} h
+                WHERE h.cod_clase <> 'S16'
+            """
+        return f"""
+            SELECT h.*,
+                   ROUND(h.total_factura - COALESCE(r.total_devoluciones, 0), 2) AS total_factura_neta
+            FROM {valid_headers} h
+            LEFT JOIN (
+                SELECT num_documento, cod_clase,
+                       SUM(total_nota) AS total_devoluciones
+                FROM (
+                    SELECT DISTINCT num_documento, cod_clase,
+                       nota_num_documento, nota_cod_clase, nota_prefijo, total_nota
+                    FROM silver_fact_ventas_devoluciones
+                ) notas
+                GROUP BY num_documento, cod_clase
+            ) r
+              ON r.num_documento = h.num_documento
+             AND r.cod_clase = h.cod_clase
+            WHERE h.cod_clase <> 'S16'
+        """
+
     def _live_daily_totals(self, desde: date, hasta: date) -> dict[str, tuple[float, int]] | None:
         if not self._mysql_vivo_para_tenant():
             return None
@@ -1264,12 +1322,11 @@ class DuckDBMetricsRepo:
         for label, days_back in [("semana pasada", 7), ("mes pasado", 30), ("año pasado", 365)]:
             comp_rows = self._query(
                 f"""
-                SELECT
-                    CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY AS fecha_comp,
-                    ROUND(COALESCE(SUM(total_factura), 0), 2) AS tv
-                FROM silver_fact_ventas
+                WITH net_sales_headers AS ({self._net_sales_headers_cte()})
+                SELECT CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY AS fecha_comp,
+                       ROUND(COALESCE(SUM(total_factura_neta), 0), 2) AS tv
+                FROM net_sales_headers
                 WHERE business_date = CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY
-                  AND estado_documento != 'A'
                 """,
                 [date_str, date_str],
             )
@@ -1450,38 +1507,32 @@ class DuckDBMetricsRepo:
     # ── Sales Daily ──────────────────────────────────────────────────────
 
     def get_sales_daily(self, date: str) -> SalesDailyResponse:
-        productos = self._query("""
-            SELECT
-                d.cod_producto AS sku,
-                COALESCE(p.nombre_producto, 'SIN NOMBRE') AS nombre,
-                ROUND(SUM(d.cantidad), 2) AS cantidad,
-                ROUND(SUM(d.total_detalle), 2) AS valor
-            FROM silver_fact_ventas_detalle d
-            INNER JOIN silver_fact_ventas v
-                ON d.num_documento = v.num_documento
-                AND d.cod_clase = v.cod_clase
-                AND d.business_date = v.business_date
-            LEFT JOIN silver_dim_producto p ON p.cod_producto = d.cod_producto
-            WHERE v.business_date = ?
-              AND v.estado_documento != 'A'
-            GROUP BY d.cod_producto, p.nombre_producto
-            ORDER BY valor DESC
-        """, [date])
-        totals = self._query("""
-            SELECT
-                ROUND(COALESCE(SUM(total_factura), 0), 2) AS total_ventas,
-                COUNT(*) AS total_facturas
-            FROM silver_fact_ventas
-            WHERE business_date = ?
-              AND estado_documento != 'A'
-        """, [date])
-        if not totals:
-            return SalesDailyResponse(date=date, total_ventas=0.0, total_facturas=0, productos_vendidos=[])
-        t = totals[0]
+        invoices = self.get_sales_day_invoices(date)
+        productos_map: dict[tuple[str, str], dict[str, Any]] = {}
+        for invoice in invoices["invoices"]:
+            for item in invoice["items"]:
+                key = (str(item["cod_producto"]), str(item["nombre"]))
+                entry = productos_map.setdefault(
+                    key,
+                    {"sku": key[0], "nombre": key[1], "cantidad": 0.0, "valor": 0.0},
+                )
+                cantidad = abs(float(item["cantidad"] or 0))
+                if item.get("tipo_movimiento") == "devolucion":
+                    cantidad = -cantidad
+                entry["cantidad"] += cantidad
+                entry["valor"] += float(item["total_detalle"] or 0)
+        productos = [
+            {
+                **row,
+                "cantidad": round(row["cantidad"], 2),
+                "valor": round(row["valor"], 2),
+            }
+            for row in sorted(productos_map.values(), key=lambda item: item["valor"], reverse=True)
+        ]
         return SalesDailyResponse(
             date=date,
-            total_ventas=float(t["total_ventas"] or 0.0),
-            total_facturas=int(t["total_facturas"] or 0),
+            total_ventas=float(invoices["total_dia"] or 0.0),
+            total_facturas=int(invoices["total_facturas"] or 0),
             productos_vendidos=[SalesDailyItem(**r) for r in productos],
         )
 
@@ -1492,54 +1543,74 @@ class DuckDBMetricsRepo:
         # default 10 (preview). Pasar >10 (ej 5000) trae TODOS los productos
         # del mes ordenados por valor — el front decide cuantos mostrar.
         products_limit = max(1, min(int(products_limit), 5000))
-        totals = self._query("""
+        net_headers_cte = self._net_sales_headers_cte()
+        totals = self._query(f"""
+            WITH net_sales_headers AS ({net_headers_cte})
             SELECT
-                ROUND(COALESCE(SUM(total_factura), 0.0), 2) AS total_ventas,
+                ROUND(COALESCE(SUM(total_factura_neta), 0.0), 2) AS total_ventas,
                 COUNT(*) AS total_facturas
-            FROM silver_fact_ventas
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
         """, [month])
-        prev = self._query("""
-            SELECT ROUND(COALESCE(SUM(total_factura), 0.0), 2) AS total_ventas
-            FROM silver_fact_ventas
+        prev = self._query(f"""
+            WITH net_sales_headers AS ({net_headers_cte})
+            SELECT ROUND(COALESCE(SUM(total_factura_neta), 0.0), 2) AS total_ventas
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
         """, [_prev_month_str(month)])
-        top = self._query(f"""
-            SELECT
-                fvd.cod_producto,
-                COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
-                ROUND(SUM(fvd.cantidad), 2) AS cantidad_total,
-                ROUND(SUM(fvd.total_detalle), 2) AS valor_total,
-                ROUND(SUM(fvd.total_detalle) / NULLIF(SUM(SUM(fvd.total_detalle)) OVER(), 0) * 100, 1) AS porcentaje_ingreso,
-                ANY_VALUE(dp.presentacion) AS presentacion
+
+        sales_lines_cte = """
+            SELECT fvd.cod_producto,
+                   COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
+                   fvd.cantidad,
+                   fvd.total_detalle AS valor,
+                   dp.presentacion
             FROM silver_fact_ventas_detalle fvd
             INNER JOIN silver_fact_ventas fv
-                ON fvd.num_documento = fv.num_documento
-                AND fvd.cod_clase = fv.cod_clase
-                AND fvd.business_date = fv.business_date
+              ON fvd.num_documento = fv.num_documento
+             AND fvd.cod_clase = fv.cod_clase
+             AND fvd.business_date = fv.business_date
             LEFT JOIN silver_dim_producto dp ON dp.cod_producto = fvd.cod_producto
             WHERE STRFTIME(fv.business_date, '%Y-%m') = ?
               AND fv.estado_documento != 'A'
-            GROUP BY fvd.cod_producto, dp.nombre_producto
+              AND fv.cod_clase <> 'S16'
+        """
+        sales_line_params: list[str] = [month]
+        if self._sales_returns_available():
+            sales_lines_cte += """
+                UNION ALL
+                SELECT r.cod_producto,
+                       COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
+                       -ABS(r.cantidad) AS cantidad,
+                       -ABS(r.total_detalle) AS valor,
+                       dp.presentacion
+                FROM silver_fact_ventas_devoluciones r
+                LEFT JOIN silver_dim_producto dp ON dp.cod_producto = r.cod_producto
+                WHERE STRFTIME(r.business_date, '%Y-%m') = ?
+            """
+            sales_line_params.append(month)
+        top = self._query(f"""
+            WITH lineas AS ({sales_lines_cte})
+            SELECT
+                cod_producto,
+                nom_producto,
+                ROUND(SUM(cantidad), 2) AS cantidad_total,
+                ROUND(SUM(valor), 2) AS valor_total,
+                ROUND(SUM(valor) / NULLIF(SUM(SUM(valor)) OVER(), 0) * 100, 1) AS porcentaje_ingreso,
+                ANY_VALUE(presentacion) AS presentacion
+            FROM lineas
+            GROUP BY cod_producto, nom_producto
             ORDER BY valor_total DESC
             LIMIT {products_limit}
-        """, [month])
+        """, sales_line_params)
         # Mapear presentacion -> unidad_medida label corto
         for r in top:
             r["unidad_medida"] = _presentacion_to_unidad(r.get("presentacion"))
         # V1.33: total de SKUs distintos vendidos en el mes (para "Ver todos")
-        count_prod = self._query("""
-            SELECT COUNT(DISTINCT fvd.cod_producto) AS n
-            FROM silver_fact_ventas_detalle fvd
-            INNER JOIN silver_fact_ventas fv
-                ON fvd.num_documento = fv.num_documento
-                AND fvd.cod_clase = fv.cod_clase
-                AND fvd.business_date = fv.business_date
-            WHERE STRFTIME(fv.business_date, '%Y-%m') = ?
-              AND fv.estado_documento != 'A'
-        """, [month])
+        count_prod = self._query(
+            f"WITH lineas AS ({sales_lines_cte}) SELECT COUNT(DISTINCT cod_producto) AS n FROM lineas",
+            sales_line_params,
+        )
         # Guard defensivo: nunca crashear si el valor viniera no-numérico.
         _n = count_prod[0]["n"] if count_prod else 0
         total_productos = int(_n) if isinstance(_n, (int, float)) else 0
@@ -2081,17 +2152,18 @@ class DuckDBMetricsRepo:
         periods_int = max(1, min(int(periods), 24))
         where_year = f"AND YEAR(business_date) = {int(year)}" if year is not None else ""
         first_month_offset = periods_int - 1
+        net_sales_headers_cte = self._net_sales_headers_cte()
         rows = self._query(f"""
+            WITH net_sales_headers AS ({net_sales_headers_cte})
             SELECT YEAR(business_date) AS year,
                     MONTH(business_date) AS month,
-                    ROUND(SUM(total_factura), 2) AS total_ventas,
+                    ROUND(SUM(total_factura_neta), 2) AS total_ventas,
                     COUNT(*) AS num_facturas,
-                    ROUND(SUM(total_factura) / NULLIF(COUNT(*), 0), 2) AS ticket_promedio
-            FROM silver_fact_ventas
+                    ROUND(SUM(total_factura_neta) / NULLIF(COUNT(*), 0), 2) AS ticket_promedio
+            FROM net_sales_headers
             WHERE business_date >= DATE_TRUNC('month', CURRENT_DATE)
                     - INTERVAL '{first_month_offset}' MONTH
               AND business_date <= CURRENT_DATE
-              AND estado_documento != 'A'
             {where_year}
             GROUP BY YEAR(business_date), MONTH(business_date)
             ORDER BY year, month
@@ -2454,9 +2526,12 @@ class DuckDBMetricsRepo:
         se quedó sin data de Jun 2026.
         """
         # Max date from silver + ventana abierta en vivo desde MySQL local.
-        max_d = self._con.execute(
-            "SELECT MAX(business_date) FROM silver_fact_ventas WHERE estado_documento != 'A'"
-        ).fetchone()[0]
+        net_sales_headers_cte = self._net_sales_headers_cte()
+        max_rows = self._query(
+            f"WITH net_sales_headers AS ({net_sales_headers_cte}) "
+            "SELECT MAX(business_date) AS max_date FROM net_sales_headers"
+        )
+        max_d = max_rows[0]["max_date"] if max_rows else None
         if isinstance(max_d, str):
             max_d = date.fromisoformat(max_d[:10])
         hoy = hoy_bogota()
@@ -2495,13 +2570,13 @@ class DuckDBMetricsRepo:
         day_num = max_date.day
 
         # Current month accumulated (DuckDB + overlay en vivo para ventana abierta)
-        month_rows = self._query("""
+        month_rows = self._query(f"""
+            WITH net_sales_headers AS ({net_sales_headers_cte})
             SELECT business_date,
-                   ROUND(COALESCE(SUM(total_factura),0),2) AS ventas,
+                   ROUND(COALESCE(SUM(total_factura_neta),0),2) AS ventas,
                    COUNT(*) AS facturas
-            FROM silver_fact_ventas
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
             GROUP BY business_date
         """, [current_month])
         por_dia: dict[str, tuple[float, int]] = {
@@ -2524,14 +2599,14 @@ class DuckDBMetricsRepo:
         prev_start = f"{prev_month}-01"
         prev_end = f"{prev_month}-{prev_day:02d}"
 
-        prev = self._con.execute("""
-            SELECT ROUND(COALESCE(SUM(total_factura),0),2)
-            FROM silver_fact_ventas
+        prev = self._query(f"""
+            WITH net_sales_headers AS ({net_sales_headers_cte})
+            SELECT ROUND(COALESCE(SUM(total_factura_neta),0),2) AS amount
+            FROM net_sales_headers
             WHERE business_date >= ? AND business_date <= ?
-              AND estado_documento != 'A'
-        """, [prev_start, prev_end]).fetchone()
+        """, [prev_start, prev_end])
 
-        va_prev = float(prev[0] or 0)
+        va_prev = float(prev[0]["amount"] or 0) if prev else 0.0
         delta = round((va_curr - va_prev) / va_prev * 100, 1) if va_prev else None
 
         # Same month, previous years
@@ -2540,24 +2615,24 @@ class DuckDBMetricsRepo:
             try:
                 y_start = f"{yr}-{max_date.month:02d}-01"
                 y_end = f"{yr}-{max_date.month:02d}-{day_num:02d}"
-                y_same = self._con.execute("""
-                    SELECT ROUND(COALESCE(SUM(total_factura),0),2)
-                    FROM silver_fact_ventas
+                y_same = self._query(f"""
+                    WITH net_sales_headers AS ({net_sales_headers_cte})
+                    SELECT ROUND(COALESCE(SUM(total_factura_neta),0),2) AS amount
+                    FROM net_sales_headers
                     WHERE business_date >= ? AND business_date <= ?
-                      AND estado_documento != 'A'
-                """, [y_start, y_end]).fetchone()
-                y_full = self._con.execute("""
-                    SELECT ROUND(COALESCE(SUM(total_factura),0),2)
-                    FROM silver_fact_ventas
+                """, [y_start, y_end])
+                y_full = self._query(f"""
+                    WITH net_sales_headers AS ({net_sales_headers_cte})
+                    SELECT ROUND(COALESCE(SUM(total_factura_neta),0),2) AS amount
+                    FROM net_sales_headers
                     WHERE STRFTIME(business_date, '%Y-%m') = ?
-                      AND estado_documento != 'A'
-                """, [f"{yr}-{max_date.month:02d}"]).fetchone()
-                y_amount = float(y_same[0] or 0)
+                """, [f"{yr}-{max_date.month:02d}"])
+                y_amount = float(y_same[0]["amount"] or 0) if y_same else 0.0
                 y_delta = round((va_curr - y_amount) / y_amount * 100, 1) if y_amount else None
                 years_prev.append({
                     "year": yr,
                     "same_day_window_amount": y_amount,
-                    "full_month_amount": float(y_full[0] or 0),
+                    "full_month_amount": float(y_full[0]["amount"] or 0) if y_full else 0.0,
                     "delta_same_window_pct": y_delta,
                 })
             except Exception:
@@ -2591,21 +2666,22 @@ class DuckDBMetricsRepo:
         actualizado porque la pipeline exporta las silver primero. El gold se
         quedó sin data de Jun 2026 y nadie corrió la pipeline.
         """
+        net_sales_headers_cte = self._net_sales_headers_cte()
         max_rows = self._query(f"""
-            WITH valid_sales_headers AS ({_VALID_SALES_HEADERS_CTE})
+            WITH net_sales_headers AS ({net_sales_headers_cte})
             SELECT MAX(business_date) AS max_date
-            FROM valid_sales_headers
+            FROM net_sales_headers
         """)
         max_d = max_rows[0]["max_date"] if max_rows else None
         if isinstance(max_d, str):
             max_d = date.fromisoformat(max_d[:10])
         rows = self._query(f"""
-            WITH valid_sales_headers AS ({_VALID_SALES_HEADERS_CTE})
+            WITH net_sales_headers AS ({net_sales_headers_cte})
             SELECT business_date,
-                   ROUND(COALESCE(SUM(total_factura), 0), 2) AS ventas,
+                   ROUND(COALESCE(SUM(total_factura_neta), 0), 2) AS ventas,
                    COUNT(*) AS facturas,
-                   ROUND(COALESCE(SUM(total_factura), 0) / NULLIF(COUNT(*), 0), 2) AS ticket
-            FROM valid_sales_headers
+                   ROUND(COALESCE(SUM(total_factura_neta), 0) / NULLIF(COUNT(*), 0), 2) AS ticket
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
             GROUP BY business_date
             ORDER BY business_date
@@ -3441,7 +3517,8 @@ class DuckDBMetricsRepo:
                     GROUP BY cod_producto
                 ) c ON dp.cod_producto = c.cod_producto
                 LEFT JOIN (
-                    SELECT cod_producto, SUM(cantidad) AS total_vendido
+                    SELECT cod_producto,
+                           SUM(CASE WHEN cod_clase = 'S16' THEN -ABS(cantidad) ELSE cantidad END) AS total_vendido
                     FROM silver_fact_ventas_detalle
                     WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
                     GROUP BY cod_producto
@@ -3509,7 +3586,8 @@ class DuckDBMetricsRepo:
                     GROUP BY cod_producto
                 ) c ON dp.cod_producto = c.cod_producto
                 LEFT JOIN (
-                    SELECT cod_producto, SUM(cantidad) AS total_vendido
+                    SELECT cod_producto,
+                           SUM(CASE WHEN cod_clase = 'S16' THEN -ABS(cantidad) ELSE cantidad END) AS total_vendido
                     FROM silver_fact_ventas_detalle
                     WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
                     GROUP BY cod_producto
@@ -3583,7 +3661,10 @@ class DuckDBMetricsRepo:
         """
         bundle_vivo = self._live_day_bundle(date)
         if bundle_vivo is not None:
-            skus = [str(d.get("codprod") or "").strip() for d in bundle_vivo.get("details", [])]
+            skus = [
+                str(row.get("codprod") or "").strip()
+                for row in bundle_vivo.get("details", []) + bundle_vivo.get("returns", [])
+            ]
             costo_ref_map, pres_map = self._costo_ref_y_presentaciones(skus)
             parcial = build_live_day_detail(
                 date,
@@ -3597,139 +3678,104 @@ class DuckDBMetricsRepo:
             parcial["comparativas"] = self._comparativas_dia(date, parcial["total_ventas"])
             return parcial
 
-        # 1. KPIs - de silver para tener acceso a ticket maximo e items/factura
-        kpis_rows = self._query(
-            """
-            SELECT
-                ROUND(COALESCE(SUM(total_factura), 0), 2) AS total_ventas,
-                COUNT(*) AS total_facturas,
-                ROUND(COALESCE(MAX(total_factura), 0), 2) AS ticket_mas_alto
-            FROM silver_fact_ventas
-            WHERE business_date = ?
-              AND estado_documento != 'A'
-            """,
-            [date],
+        day_data = self.get_sales_day_invoices(date)
+        day_invoices = day_data["invoices"]
+        total_ventas = float(day_data["total_dia"] or 0)
+        total_facturas = int(day_data["total_facturas"] or 0)
+        ticket_promedio = round(total_ventas / total_facturas, 2) if total_facturas else 0.0
+        ticket_mas_alto = max((float(inv["total"]) for inv in day_invoices), default=0.0)
+        items_por_factura = (
+            round(sum(len(inv["items"]) for inv in day_invoices) / total_facturas, 2)
+            if total_facturas else 0.0
         )
-        k = kpis_rows[0] if kpis_rows else {"total_ventas": 0, "total_facturas": 0, "ticket_mas_alto": 0}
-        total_ventas = float(k["total_ventas"] or 0)
-        total_facturas = int(k["total_facturas"] or 0)
-        ticket_promedio = round(total_ventas / total_facturas, 2) if total_facturas > 0 else 0.0
 
-        # Items por factura (avg)
-        items_rows = self._query(
-            """
-            SELECT ROUND(CAST(COUNT(*) AS DOUBLE) / NULLIF(COUNT(DISTINCT num_documento), 0), 2) AS items_promedio
-            FROM silver_fact_ventas_detalle
-            WHERE business_date = ?
-            """,
-            [date],
-        )
-        items_por_factura = float(items_rows[0]["items_promedio"] or 0) if items_rows else 0.0
-
-        # 2. Margen bruto. Costo = el de la venta, o el de la ultima compra
-        # si la venta no lo trae (V1.10.3 — fallback de costo).
-        margen_rows = self._query(
-            f"""
-            WITH costo_ref AS ({COSTO_REF_CTE})
-            SELECT
-                ROUND(COALESCE(SUM(d.total_detalle), 0), 2) AS revenue_detalle,
-                ROUND(COALESCE(SUM(COALESCE(NULLIF(d.costo_producto, 0), cr.costo_producto, 0) * d.cantidad), 0), 2) AS costo_total
-            FROM silver_fact_ventas_detalle d
-            LEFT JOIN costo_ref cr ON d.cod_producto = cr.cod_producto
-            WHERE d.business_date = ?
-            """,
-            [date],
-        )
-        m = margen_rows[0] if margen_rows else {"revenue_detalle": 0, "costo_total": 0}
-        revenue_detalle = float(m["revenue_detalle"] or 0)
-        costo_total = float(m["costo_total"] or 0)
+        # Margen, ingresos y costos salen del mismo detalle neto que la factura.
+        revenue_detalle = round(sum(
+            float(item["total_detalle"] or 0)
+            for inv in day_invoices for item in inv["items"]
+        ), 2)
+        costo_total = float(day_data["total_costo"] or 0)
         margen_bruto = round(revenue_detalle - costo_total, 2)
         margen_pct = round((margen_bruto / revenue_detalle) * 100, 2) if revenue_detalle > 0 else None
 
-        # 3. Distribucion horaria
-        horarios = self._query(
-            """
-            SELECT
-                CAST(EXTRACT(hour FROM fecha_documento_ts) AS INTEGER) AS hour,
-                ROUND(COALESCE(SUM(total_factura), 0), 2) AS total_ventas,
-                COUNT(*) AS num_facturas
-            FROM silver_fact_ventas
-            WHERE business_date = ?
-              AND estado_documento != 'A'
-              AND fecha_documento_ts IS NOT NULL
-            GROUP BY hour
-            ORDER BY hour
-            """,
-            [date],
-        )
+        # 3. Distribucion horaria; las notas se imputan a la hora de la factura.
+        ventas_por_hora: dict[int, dict[str, float]] = {}
+        for invoice in day_invoices:
+            hora = str(invoice.get("hora") or "")
+            if len(hora) < 2 or not hora[:2].isdigit():
+                continue
+            hour = int(hora[:2])
+            slot = ventas_por_hora.setdefault(hour, {"total": 0.0, "count": 0.0})
+            slot["total"] += float(invoice["total"] or 0)
+            slot["count"] += 1
         distribucion_horaria = []
         hora_pico = None
         max_ventas_hora = 0.0
-        for h in horarios:
-            hr = int(h["hour"])
-            tv = float(h["total_ventas"] or 0)
-            nf = int(h["num_facturas"] or 0)
-            tp = round(tv / nf, 2) if nf > 0 else 0.0
+        for hr in sorted(ventas_por_hora):
+            tv = round(ventas_por_hora[hr]["total"], 2)
+            nf = int(ventas_por_hora[hr]["count"])
             distribucion_horaria.append({
                 "hour": hr,
                 "total_ventas": tv,
                 "num_facturas": nf,
-                "ticket_promedio": tp,
+                "ticket_promedio": round(tv / nf, 2) if nf else 0.0,
             })
             if tv > max_ventas_hora:
                 max_ventas_hora = tv
                 hora_pico = hr
 
-        # 4. TODOS los productos vendidos del dia (sin LIMIT — el frontend
-        # decide cuantos mostrar con colapsable). Ordenado de mas a menos
-        # vendido por valor. V1.15: incluye unidad_medida (g/u/kg/etc).
-        productos_top = self._query(
-            """
-            SELECT
-                v.cod_producto AS sku,
-                v.nom_producto AS nombre,
-                ROUND(SUM(v.cantidad_total), 2) AS cantidad,
-                ROUND(SUM(v.valor_total), 2) AS valor,
-                ANY_VALUE(dp.presentacion) AS presentacion
-            FROM gold_mart_ventas_diarias_sku v
-            LEFT JOIN silver_dim_producto dp ON dp.cod_producto = v.cod_producto
-            WHERE v.business_date = ?
-            GROUP BY v.cod_producto, v.nom_producto
-            ORDER BY valor DESC
-            """,
-            [date],
+        # 4. Productos del día con unidades y valores de devoluciones negativos.
+        productos_agg: dict[tuple[str, str], dict[str, Any]] = {}
+        vendedores_agg: dict[tuple[str, str | None], dict[str, Any]] = {}
+        for invoice in day_invoices:
+            vendedor = str(invoice.get("vendedor") or "(sin asignar)")
+            nit_vendedor = invoice.get("nit_vendedor")
+            seller_key = (vendedor, str(nit_vendedor) if nit_vendedor else None)
+            seller = vendedores_agg.setdefault(seller_key, {
+                "nombre_vendedor": vendedor,
+                "nit_vendedor": nit_vendedor,
+                "total_ventas": 0.0,
+                "num_facturas": 0,
+            })
+            seller["total_ventas"] += float(invoice["total"] or 0)
+            seller["num_facturas"] += 1
+            for item in invoice["items"]:
+                sku = str(item["cod_producto"] or "")
+                nombre = str(item["nombre"] or sku)
+                product = productos_agg.setdefault((sku, nombre), {
+                    "sku": sku, "nombre": nombre, "cantidad": 0.0, "valor": 0.0,
+                })
+                cantidad = abs(float(item["cantidad"] or 0))
+                if item.get("tipo_movimiento") == "devolucion":
+                    cantidad = -cantidad
+                product["cantidad"] += cantidad
+                product["valor"] += float(item["total_detalle"] or 0)
+
+        _costos, presentaciones = self._costo_ref_y_presentaciones(
+            list({sku for sku, _nombre in productos_agg})
         )
-        for r in productos_top:
-            r["unidad_medida"] = _presentacion_to_unidad(r.get("presentacion"))
+        productos_top = sorted(
+            ({
+                **product,
+                "cantidad": round(product["cantidad"], 2),
+                "valor": round(product["valor"], 2),
+                "unidad_medida": _presentacion_to_unidad(presentaciones.get(product["sku"])),
+            } for product in productos_agg.values()),
+            key=lambda product: product["valor"],
+            reverse=True,
+        )
 
         # 5. Vendedores top del dia
-        vendedores_rows = self._query(
-            """
-            SELECT
-                COALESCE(NULLIF(TRIM(nombre_vendedor), ''), '(sin asignar)') AS nombre_vendedor,
-                nit_vendedor,
-                ROUND(SUM(total_factura), 2) AS total_ventas,
-                COUNT(*) AS num_facturas
-            FROM silver_fact_ventas
-            WHERE business_date = ?
-              AND estado_documento != 'A'
-            GROUP BY nombre_vendedor, nit_vendedor
-            ORDER BY total_ventas DESC
-            LIMIT 10
-            """,
-            [date],
-        )
-        vendedores_top = []
-        for v in vendedores_rows:
-            tv = float(v["total_ventas"] or 0)
-            pct = round((tv / total_ventas) * 100, 2) if total_ventas > 0 else None
-            vendedores_top.append({
-                "nombre_vendedor": v["nombre_vendedor"],
-                "nit_vendedor": v["nit_vendedor"],
-                "total_ventas": tv,
-                "num_facturas": int(v["num_facturas"] or 0),
-                "porcentaje": pct,
-            })
+        vendedores_top = sorted(
+            ({
+                **seller,
+                "total_ventas": round(seller["total_ventas"], 2),
+                "porcentaje": round(seller["total_ventas"] / total_ventas * 100, 2)
+                if total_ventas > 0 else None,
+            } for seller in vendedores_agg.values()),
+            key=lambda seller: seller["total_ventas"],
+            reverse=True,
+        )[:10]
 
         # 6. Forma de pago breakdown
         # V1.35: Si existen pagos desglosados en detapago (sgHermes) o silver_fact_ventas_pagos,
@@ -3799,14 +3845,14 @@ class DuckDBMetricsRepo:
 
         if not formas_desglosadas:
             formas_rows = self._query(
-                """
+                f"""
+                WITH net_sales_headers AS ({self._net_sales_headers_cte()})
                 SELECT
                     COALESCE(NULLIF(TRIM(cod_formapago), ''), 'SIN_COD') AS cod_formapago,
-                    ROUND(SUM(total_factura), 2) AS total_ventas,
+                    ROUND(SUM(total_factura_neta), 2) AS total_ventas,
                     COUNT(*) AS num_facturas
-                FROM silver_fact_ventas
+                FROM net_sales_headers
                 WHERE business_date = ?
-                  AND estado_documento != 'A'
                 GROUP BY cod_formapago
                 ORDER BY total_ventas DESC
                 """,
@@ -3831,12 +3877,11 @@ class DuckDBMetricsRepo:
         for label, days_back in [("semana pasada", 7), ("mes pasado", 30), ("año pasado", 365)]:
             comp_rows = self._query(
                 f"""
-                SELECT
-                    CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY AS fecha_comp,
-                    ROUND(COALESCE(SUM(total_factura), 0), 2) AS tv
-                FROM silver_fact_ventas
+                WITH net_sales_headers AS ({self._net_sales_headers_cte()})
+                SELECT CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY AS fecha_comp,
+                       ROUND(COALESCE(SUM(total_factura_neta), 0), 2) AS tv
+                FROM net_sales_headers
                 WHERE business_date = CAST(? AS DATE) - INTERVAL '{int(days_back)}' DAY
-                  AND estado_documento != 'A'
                 """,
                 [date, date],
             )
@@ -3859,7 +3904,7 @@ class DuckDBMetricsRepo:
             "margen_bruto": margen_bruto,
             "margen_porcentaje": margen_pct,
             "items_por_factura": items_por_factura,
-            "ticket_mas_alto": float(k["ticket_mas_alto"] or 0),
+            "ticket_mas_alto": float(ticket_mas_alto),
             "distribucion_horaria": distribucion_horaria,
             "hora_pico": hora_pico,
             "productos_top": productos_top,
@@ -3872,18 +3917,40 @@ class DuckDBMetricsRepo:
 
     def get_sales_month_detail(self, month: str) -> dict:
         """Detalle enriquecido del mes para complementar sales-summary."""
+        net_sales_headers_cte = self._net_sales_headers_cte()
         # 1. Margen del mes (costo con fallback a ultima compra — V1.10.3)
-        margen_rows = self._query(
-            f"""
-            WITH costo_ref AS ({COSTO_REF_CTE})
-            SELECT
-                ROUND(COALESCE(SUM(d.total_detalle), 0), 2) AS revenue,
-                ROUND(COALESCE(SUM(COALESCE(NULLIF(d.costo_producto, 0), cr.costo_producto, 0) * d.cantidad), 0), 2) AS costo
+        margin_lines_cte = """
+            SELECT d.total_detalle AS revenue,
+                   COALESCE(NULLIF(d.costo_producto, 0), cr.costo_producto, 0) * d.cantidad AS costo
             FROM silver_fact_ventas_detalle d
+            INNER JOIN silver_fact_ventas fv
+              ON d.num_documento = fv.num_documento
+             AND d.cod_clase = fv.cod_clase
+             AND d.business_date = fv.business_date
             LEFT JOIN costo_ref cr ON d.cod_producto = cr.cod_producto
             WHERE STRFTIME(d.business_date, '%Y-%m') = ?
+              AND fv.estado_documento != 'A'
+              AND d.cod_clase <> 'S16'
+        """
+        margin_params: list[str] = [month]
+        if self._sales_returns_available():
+            margin_lines_cte += """
+                UNION ALL
+                SELECT -ABS(r.total_detalle) AS revenue,
+                       -COALESCE(NULLIF(r.costo_producto, 0), cr.costo_producto, 0) * ABS(r.cantidad) AS costo
+                FROM silver_fact_ventas_devoluciones r
+                LEFT JOIN costo_ref cr ON r.cod_producto = cr.cod_producto
+                WHERE STRFTIME(r.business_date, '%Y-%m') = ?
+            """
+            margin_params.append(month)
+        margen_rows = self._query(
+            f"""
+            WITH costo_ref AS ({COSTO_REF_CTE}), margin_lines AS ({margin_lines_cte})
+            SELECT ROUND(COALESCE(SUM(revenue), 0), 2) AS revenue,
+                   ROUND(COALESCE(SUM(costo), 0), 2) AS costo
+            FROM margin_lines
             """,
-            [month],
+            margin_params,
         )
         m = margen_rows[0] if margen_rows else {"revenue": 0, "costo": 0}
         revenue = float(m["revenue"] or 0)
@@ -3893,11 +3960,11 @@ class DuckDBMetricsRepo:
 
         # 2. Total mes (para % vendedores y forma de pago)
         total_mes_rows = self._query(
-            """
-            SELECT ROUND(COALESCE(SUM(total_factura), 0), 2) AS total
-            FROM silver_fact_ventas
+            f"""
+            WITH net_sales_headers AS ({net_sales_headers_cte})
+            SELECT ROUND(COALESCE(SUM(total_factura_neta), 0), 2) AS total
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
             """,
             [month],
         )
@@ -3905,15 +3972,15 @@ class DuckDBMetricsRepo:
 
         # 3. Vendedores top del mes
         vend_rows = self._query(
-            """
+            f"""
+            WITH net_sales_headers AS ({net_sales_headers_cte})
             SELECT
                 COALESCE(NULLIF(TRIM(nombre_vendedor), ''), '(sin asignar)') AS nombre_vendedor,
                 nit_vendedor,
-                ROUND(SUM(total_factura), 2) AS total_ventas,
+                ROUND(SUM(total_factura_neta), 2) AS total_ventas,
                 COUNT(*) AS num_facturas
-            FROM silver_fact_ventas
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
             GROUP BY nombre_vendedor, nit_vendedor
             ORDER BY total_ventas DESC
             LIMIT 10
@@ -3948,14 +4015,14 @@ class DuckDBMetricsRepo:
 
         # 5. Mejor y peor dia del mes
         dias_rows = self._query(
-            """
+            f"""
+            WITH net_sales_headers AS ({net_sales_headers_cte})
             SELECT
                 business_date,
-                ROUND(SUM(total_factura), 2) AS total_ventas,
+                ROUND(SUM(total_factura_neta), 2) AS total_ventas,
                 COUNT(*) AS num_facturas
-            FROM silver_fact_ventas
+            FROM net_sales_headers
             WHERE STRFTIME(business_date, '%Y-%m') = ?
-              AND estado_documento != 'A'
             GROUP BY business_date
             ORDER BY total_ventas DESC
             """,
@@ -4065,7 +4132,10 @@ class DuckDBMetricsRepo:
         """
         bundle_vivo = self._live_day_bundle(date)
         if bundle_vivo is not None:
-            skus = [str(d.get("codprod") or "").strip() for d in bundle_vivo.get("details", [])]
+            skus = [
+                str(row.get("codprod") or "").strip()
+                for row in bundle_vivo.get("details", []) + bundle_vivo.get("returns", [])
+            ]
             costo_ref_map, _pres = self._costo_ref_y_presentaciones(skus)
             return build_live_day_invoices(
                 date,
@@ -4092,6 +4162,7 @@ class DuckDBMetricsRepo:
                 v.fecha_documento_ts,
                 COALESCE(NULLIF(TRIM(v.nombre_cliente), ''), 'Consumidor final') AS cliente,
                 COALESCE(NULLIF(TRIM(v.nombre_vendedor), ''), '(sin asignar)') AS vendedor,
+                v.nit_vendedor,
                 COALESCE(NULLIF(TRIM(v.cod_formapago), ''), 'SIN_COD') AS cod_formapago,
                 ROUND(v.subtotal, 2) AS subtotal,
                 ROUND(v.total_descuentos, 2) AS total_descuentos,
@@ -4115,6 +4186,7 @@ class DuckDBMetricsRepo:
              AND d.cod_clase = v.cod_clase
             LEFT JOIN costo_ref cr ON d.cod_producto = cr.cod_producto
             WHERE d.business_date = ?
+              AND d.cod_clase <> 'S16'
               AND (v.estado_documento IS NULL OR v.estado_documento != 'A')
             ORDER BY v.fecha_documento_ts NULLS LAST, d.num_documento, d.num_item
             """,
@@ -4135,6 +4207,7 @@ class DuckDBMetricsRepo:
                     "hora": hora_str,
                     "cliente": r["cliente"],
                     "vendedor": r["vendedor"],
+                    "nit_vendedor": r["nit_vendedor"],
                     "cod_formapago": r["cod_formapago"],
                     "nombre_formapago": _formapago_label(r["cod_formapago"]),
                     "subtotal": float(r["subtotal"] or 0),
@@ -4144,6 +4217,7 @@ class DuckDBMetricsRepo:
                     # del pipeline) se completa abajo con la suma del detalle.
                     "total": float(r["total_header"] or 0),
                     "_total_header_presente": r["total_header"] is not None,
+                    "total_devoluciones": 0.0,
                     "items": [],
                 }
             costo_total = float(r["costo_total"] or 0)
@@ -4167,6 +4241,48 @@ class DuckDBMetricsRepo:
             })
 
         invoices = list(invoices_map.values())
+        returns_by_invoice: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        sales_returns = self._sales_returns_for_day(date)
+        return_skus = list({str(row.get("cod_producto") or "") for row in sales_returns})
+        return_cost_map, _return_presentations = self._costo_ref_y_presentaciones(return_skus)
+        for returned in sales_returns:
+            key = (str(returned.get("num_documento") or ""), str(returned.get("cod_clase") or ""))
+            if key in invoices_map:
+                returns_by_invoice.setdefault(key, []).append(returned)
+
+        for key, returned_rows in returns_by_invoice.items():
+            invoice = invoices_map[key]
+            totals_by_note: dict[tuple[str, str, str], float] = {}
+            for returned in returned_rows:
+                note_key = (
+                    str(returned.get("nota_num_documento") or ""),
+                    str(returned.get("nota_cod_clase") or ""),
+                    str(returned.get("nota_prefijo") or ""),
+                )
+                totals_by_note[note_key] = abs(float(returned.get("total_nota") or 0))
+                sku = str(returned.get("cod_producto") or "")
+                cantidad = abs(float(returned.get("cantidad") or 0))
+                costo = float(returned.get("costo_producto") or return_cost_map.get(sku, 0.0) or 0.0)
+                nota_num = str(returned.get("nota_num_documento") or "")
+                nota_prefijo = str(returned.get("nota_prefijo") or "")
+                invoice["items"].append({
+                    "num_item": int(returned.get("num_item") or 0),
+                    "cod_producto": sku,
+                    "nombre": returned.get("nombre_detalle") or sku,
+                    "cantidad": cantidad,
+                    "valor_unitario": float(returned.get("valor_unitario") or 0),
+                    "descuento_valor": float(returned.get("descuento_valor") or 0),
+                    "iva_valor": float(returned.get("iva_valor") or 0),
+                    "total_detalle": -abs(float(returned.get("total_detalle") or 0)),
+                    "costo_unitario": costo,
+                    "costo_total": -round(costo * cantidad, 2),
+                    "ganancia": None,
+                    "margen_pct": None,
+                    "cod_bodega": returned.get("cod_bodega"),
+                    "tipo_movimiento": "devolucion",
+                    "documento_devolucion": f"{nota_prefijo}-{nota_num}" if nota_prefijo else nota_num,
+                })
+            invoice["total_devoluciones"] = round(sum(totals_by_note.values()), 2)
 
         pagos_por_factura = self._get_day_payments_by_invoice(
             date,
@@ -4178,10 +4294,15 @@ class DuckDBMetricsRepo:
             # Si la cabecera no traia total (o venia 0), usar la suma del
             # detalle como total de la factura. Asi nunca queda en $0 cuando
             # el header esta incompleto.
-            suma_detalle = round(sum(it["total_detalle"] for it in inv["items"]), 2)
+            suma_detalle = round(sum(
+                it["total_detalle"] for it in inv["items"]
+                if it.get("tipo_movimiento") != "devolucion"
+            ), 2)
+            total_original = inv["total"]
             if not inv.pop("_total_header_presente", True) or inv["total"] <= 0:
-                inv["total"] = suma_detalle
-            inv_costo = sum(it["costo_total"] for it in inv["items"] if it["costo_total"] > 0)
+                total_original = suma_detalle
+            inv["total"] = round(total_original - inv["total_devoluciones"], 2)
+            inv_costo = sum(it["costo_total"] for it in inv["items"])
             inv["costo_total"] = round(inv_costo, 2)
             inv["ganancia"] = round(inv["total"] - inv_costo, 2) if inv_costo > 0 else None
             inv["margen_pct"] = round((inv["total"] - inv_costo) / inv["total"] * 100, 1) if inv_costo > 0 and inv["total"] > 0 else None
@@ -4195,7 +4316,7 @@ class DuckDBMetricsRepo:
                 det_pagos = [{
                     "cod_formapago": cod,
                     "nombre_formapago": lbl,
-                    "valor": inv["total"],
+                    "valor": total_original,
                     "referencia": None,
                     "es_transferencia": es_tf,
                 }]
@@ -7871,7 +7992,8 @@ INVENTARIO_REAL_CTE = """
         GROUP BY cod_producto
     ) c ON dp.cod_producto = c.cod_producto
     LEFT JOIN (
-        SELECT cod_producto, SUM(cantidad) AS total_vendido
+        SELECT cod_producto,
+               SUM(CASE WHEN cod_clase = 'S16' THEN -ABS(cantidad) ELSE cantidad END) AS total_vendido
         FROM silver_fact_ventas_detalle
         WHERE business_date <= CURRENT_DATE
         GROUP BY cod_producto

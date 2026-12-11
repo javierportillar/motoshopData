@@ -31,10 +31,12 @@ TABLES = [
     ("motoshop.gold.mart_abc_xyz", "mart_abc_xyz"),
     ("motoshop.silver.fact_ventas", "fact_ventas"),
     ("motoshop.silver.fact_ventas_detalle", "fact_ventas_detalle"),
+    ("motoshop.silver.fact_ventas_devoluciones", "fact_ventas_devoluciones"),
     ("motoshop.silver.fact_compras", "fact_compras"),
     ("motoshop.silver.fact_compras_detalle", "fact_compras_detalle"),
     ("motoshop.silver.dim_bodega", "dim_bodega"),
     ("motoshop.silver.dim_producto", "dim_producto"),
+    ("motoshop.bronze.detcuentas", "bronze_detcuentas"),
 ]
 
 WH_ID = "43bc044eaef4cca4"

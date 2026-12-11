@@ -157,6 +157,80 @@ def fact_ventas_detalle(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
+def fact_ventas_devoluciones(con: duckdb.DuckDBPyConnection) -> None:
+    """Líneas S16 vinculadas a la factura original mediante detcuentas."""
+    try:
+        con.execute("SELECT numnum, prenum, codclas, docafe, clasafe FROM bronze_detcuentas LIMIT 0")
+    except Exception:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS silver_fact_ventas_devoluciones (
+                num_documento VARCHAR, cod_clase VARCHAR, business_date DATE,
+                nota_num_documento VARCHAR, nota_cod_clase VARCHAR,
+                nota_prefijo VARCHAR, fecha_nota_ts TIMESTAMP,
+                num_item BIGINT, cod_producto VARCHAR, nombre_detalle VARCHAR,
+                cantidad DOUBLE, valor_unitario DOUBLE, descuento_valor DOUBLE,
+                iva_valor DOUBLE, total_detalle DOUBLE, total_nota DOUBLE,
+                costo_producto DOUBLE, cod_bodega VARCHAR
+            )
+        """)
+        con.execute("DELETE FROM silver_fact_ventas_devoluciones")
+        return
+
+    con.execute("""
+        CREATE OR REPLACE TABLE silver_fact_ventas_devoluciones AS
+        WITH referencias AS (
+            SELECT
+                TRIM(numnum) AS nota_num_documento,
+                TRIM(prenum) AS nota_prefijo,
+                TRIM(codclas) AS nota_cod_clase,
+                TRIM(docafe) AS num_documento,
+                TRIM(clasafe) AS cod_clase,
+                MAX(TRIM(preafe)) AS prefijo
+            FROM bronze_detcuentas
+            WHERE TRIM(COALESCE(codclas, '')) = 'S16'
+              AND TRIM(COALESCE(clasafe, '')) <> ''
+              AND TRIM(COALESCE(clasafe, '')) = 'S15'
+              AND TRIM(COALESCE(docafe, '')) <> ''
+              AND TRIM(COALESCE(estcue, 'B')) <> 'A'
+            GROUP BY TRIM(numnum), TRIM(prenum), TRIM(codclas), TRIM(docafe), TRIM(clasafe)
+        )
+        SELECT
+            venta.num_documento,
+            venta.cod_clase,
+            venta.business_date,
+            nota.num_documento AS nota_num_documento,
+            nota.cod_clase AS nota_cod_clase,
+            nota.prefijo AS nota_prefijo,
+            nota.fecha_documento_ts AS fecha_nota_ts,
+            detalle.num_item,
+            detalle.cod_producto,
+            detalle.nombre_detalle,
+            ABS(detalle.cantidad) AS cantidad,
+            detalle.valor_unitario,
+            detalle.descuento_valor,
+            detalle.iva_valor,
+            ABS(detalle.total_detalle) AS total_detalle,
+            ABS(nota.total_factura) AS total_nota,
+            detalle.costo_producto,
+            detalle.cod_bodega
+        FROM referencias ref
+        INNER JOIN silver_fact_ventas venta
+          ON venta.num_documento = ref.num_documento
+         AND venta.cod_clase = ref.cod_clase
+         AND (ref.prefijo = '' OR venta.prefijo = ref.prefijo)
+         AND venta.estado_documento <> 'A'
+        INNER JOIN silver_fact_ventas nota
+          ON nota.num_documento = ref.nota_num_documento
+         AND nota.cod_clase = ref.nota_cod_clase
+         AND nota.cod_clase = 'S16'
+         AND (ref.nota_prefijo = '' OR nota.prefijo = ref.nota_prefijo)
+         AND nota.estado_documento <> 'A'
+        INNER JOIN silver_fact_ventas_detalle detalle
+          ON detalle.num_documento = nota.num_documento
+         AND detalle.cod_clase = nota.cod_clase
+    """)
+
+
 def fact_compras(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("""
         CREATE OR REPLACE TABLE silver_fact_compras AS

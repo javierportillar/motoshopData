@@ -15,6 +15,7 @@ está restringido) y MySQL está accesible.
 from __future__ import annotations
 
 import os
+import logging
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -23,6 +24,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import bindparam, text
 
 from motoshop_api.config import settings
+
+logger = logging.getLogger(__name__)
 
 BOGOTA_TZ = ZoneInfo("America/Bogota")
 VENTANA_DIAS_VIVO = 2
@@ -106,6 +109,7 @@ def fetch_mysql_daily_totals(
         WHERE fecfven >= :desde
           AND fecfven < :hasta_excl
           AND estfven = 'B'
+          AND codclas <> 'S16'
         GROUP BY DATE(fecfven)
         ORDER BY fecha ASC
         """
@@ -126,6 +130,54 @@ def fetch_mysql_daily_totals(
                 round(float(row.get("ventas") or 0), 2),
                 int(row.get("facturas") or 0),
             )
+
+    # Hermes stores the affected invoice on detcuentas.docafe/clasafe. Reduce
+    # the invoice's business day even when the return note was issued later.
+    try:
+        returns_sql = text(
+            """
+            SELECT DATE(venta.fecfven) AS fecha,
+                   ROUND(SUM(ABS(nota.totfven)), 2) AS devoluciones
+            FROM (
+                SELECT numnum, prenum, codclas, docafe, clasafe, MAX(preafe) AS preafe
+                FROM detcuentas
+                WHERE codclas = 'S16'
+                  AND COALESCE(estcue, 'B') <> 'A'
+                  AND TRIM(COALESCE(docafe, '')) <> ''
+                  AND TRIM(COALESCE(clasafe, '')) <> ''
+                  AND clasafe = 'S15'
+                GROUP BY numnum, prenum, codclas, docafe, clasafe
+            ) ref
+            INNER JOIN facventas nota
+              ON nota.numfven = ref.numnum
+             AND nota.codclas = ref.codclas
+             AND nota.codclas = 'S16'
+             AND (TRIM(COALESCE(ref.prenum, '')) = '' OR TRIM(COALESCE(nota.prefven, '')) = TRIM(ref.prenum))
+             AND nota.estfven = 'B'
+            INNER JOIN facventas venta
+              ON venta.numfven = ref.docafe
+             AND venta.codclas = ref.clasafe
+             AND (TRIM(COALESCE(ref.preafe, '')) = '' OR venta.prefven = ref.preafe)
+             AND venta.estfven = 'B'
+            WHERE venta.fecfven >= :desde
+              AND venta.fecfven < :hasta_excl
+            GROUP BY DATE(venta.fecfven)
+            """
+        )
+        return_rows = conn.execute(
+            returns_sql,
+            {
+                "desde": f"{desde.isoformat()} 00:00:00",
+                "hasta_excl": f"{hasta_excl.isoformat()} 00:00:00",
+            },
+        ).mappings().all()
+        for row in return_rows:
+            fecha_s = _formatear_fecha_clave(row.get("fecha"))
+            if fecha_s in out:
+                ventas, facturas = out[fecha_s]
+                out[fecha_s] = (round(ventas - float(row.get("devoluciones") or 0), 2), facturas)
+    except Exception as exc:
+        logger.warning("No se pudieron leer las devoluciones POS de detcuentas: %s", type(exc).__name__)
     return out
 
 
@@ -142,6 +194,7 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
         WHERE fecfven >= :inicio
           AND fecfven < :fin
           AND estfven = 'B'
+          AND codclas <> 'S16'
         ORDER BY fecfven ASC, numfven ASC
         """
     )
@@ -162,6 +215,7 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
 
     details: list[dict[str, Any]] = []
     payments: list[dict[str, Any]] = []
+    returns: list[dict[str, Any]] = []
     if numeros and clases:
         sql_details = text(
             """
@@ -204,7 +258,75 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
             if (_texto(row.get("numnum")), _texto(row.get("codclas"))) in pares:
                 payments.append(row)
 
-    return {"headers": raw_headers, "details": details, "payments": payments}
+        sql_returns = text(
+            """
+            SELECT DISTINCT
+                ref.docafe AS factura_numero,
+                ref.clasafe AS factura_clase,
+                ref.preafe AS factura_prefijo,
+                ref.prenum AS nota_prefijo,
+                nota.numfven,
+                nota.codclas,
+                nota.prefven,
+                nota.fecfven,
+                nota.totfven AS total_nota,
+                d.numite,
+                d.codprod,
+                d.nomdet,
+                d.candet,
+                d.valuni,
+                d.dctpes,
+                d.ivapes,
+                d.totdet,
+                d.cosprod,
+                d.codbod
+            FROM (
+                SELECT numnum, prenum, codclas, docafe, clasafe, MAX(preafe) AS preafe
+                FROM detcuentas
+                WHERE codclas = 'S16'
+                  AND COALESCE(estcue, 'B') <> 'A'
+                  AND TRIM(COALESCE(docafe, '')) <> ''
+                  AND TRIM(COALESCE(clasafe, '')) <> ''
+                  AND clasafe = 'S15'
+                  AND docafe IN :numeros
+                  AND clasafe IN :clases
+                GROUP BY numnum, prenum, codclas, docafe, clasafe
+            ) ref
+            INNER JOIN facventas nota
+              ON nota.numfven = ref.numnum
+             AND nota.codclas = ref.codclas
+             AND nota.codclas = 'S16'
+             AND (TRIM(COALESCE(ref.prenum, '')) = '' OR TRIM(COALESCE(nota.prefven, '')) = TRIM(ref.prenum))
+             AND nota.estfven = 'B'
+            INNER JOIN detfventas d
+              ON d.numfven = nota.numfven
+             AND d.codclas = nota.codclas
+            """
+        ).bindparams(
+            bindparam("clases", expanding=True),
+            bindparam("numeros", expanding=True),
+        )
+        try:
+            for r in conn.execute(sql_returns, {"clases": clases, "numeros": numeros}):
+                row = dict(r._mapping)
+                affected_key = (_texto(row.get("factura_numero")), _texto(row.get("factura_clase")))
+                if affected_key not in pares:
+                    continue
+                parent_prefix = next(
+                    (_texto(h.get("prefven")) for h in raw_headers
+                     if (_texto(h.get("numfven")), _texto(h.get("codclas"))) == affected_key),
+                    "",
+                )
+                ref_prefix = _texto(row.get("factura_prefijo"))
+                if ref_prefix and parent_prefix and ref_prefix != parent_prefix:
+                    continue
+                returns.append(row)
+        except Exception as exc:
+            # Older reader grants may not include detcuentas. Keep live sales
+            # readable, but surface the missing return source in the logs.
+            logger.warning("No se pudieron leer las devoluciones POS del día: %s", type(exc).__name__)
+
+    return {"headers": raw_headers, "details": details, "payments": payments, "returns": returns}
 
 
 def _payments_map_from_bundle(
@@ -277,6 +399,22 @@ def build_live_day_invoices(
 ) -> dict[str, Any]:
     """Construye la respuesta de ``/metrics/sales-day-invoices`` desde el bundle MySQL."""
     items_map = _items_by_invoice(bundle.get("details", []), costo_ref_map)
+    returns_by_invoice: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    totals_by_invoice: dict[tuple[str, str], dict[tuple[str, str, str], float]] = {}
+    for row in bundle.get("returns", []):
+        invoice_key = (
+            _texto(row.get("factura_numero")),
+            _texto(row.get("factura_clase")),
+        )
+        returns_by_invoice.setdefault(invoice_key, []).append(row)
+        note_key = (
+            _texto(row.get("numfven")),
+            _texto(row.get("codclas")),
+            _texto(row.get("nota_prefijo") or row.get("prefven")),
+        )
+        totals_by_invoice.setdefault(invoice_key, {})[note_key] = abs(
+            float(row.get("total_nota") or 0)
+        )
     pagos_map = _payments_map_from_bundle(
         bundle.get("payments", []),
         formapago_label_fn,
@@ -291,8 +429,35 @@ def build_live_day_invoices(
         items = items_map.get(key, [])
         suma_detalle = round(sum(it["total_detalle"] for it in items), 2)
         total_header = round(float(h.get("totfven") or 0), 2)
-        total = total_header if total_header > 0 else suma_detalle
-        inv_costo = sum(it["costo_total"] for it in items if it["costo_total"] > 0)
+        total_original = total_header if total_header > 0 else suma_detalle
+
+        total_devoluciones = round(sum(totals_by_invoice.get(key, {}).values()), 2)
+        for returned in returns_by_invoice.get(key, []):
+            sku = _texto(returned.get("codprod"))
+            cantidad = abs(float(returned.get("candet") or 0))
+            costo = float(returned.get("cosprod") or costo_ref_map.get(sku, 0.0) or 0.0)
+            total_linea = abs(float(returned.get("totdet") or 0))
+            note_prefix = _texto(returned.get("nota_prefijo") or returned.get("prefven"))
+            note_number = _texto(returned.get("numfven"))
+            items.append({
+                "num_item": int(returned.get("numite") or 0),
+                "cod_producto": sku,
+                "nombre": _texto(returned.get("nomdet"), sku),
+                "cantidad": cantidad,
+                "valor_unitario": round(float(returned.get("valuni") or 0), 2),
+                "descuento_valor": round(float(returned.get("dctpes") or 0), 2),
+                "iva_valor": round(float(returned.get("ivapes") or 0), 2),
+                "total_detalle": -total_linea,
+                "costo_unitario": round(costo, 2),
+                "costo_total": -round(costo * cantidad, 2),
+                "ganancia": None,
+                "margen_pct": None,
+                "cod_bodega": _texto(returned.get("codbod")) or None,
+                "tipo_movimiento": "devolucion",
+                "documento_devolucion": f"{note_prefix}-{note_number}" if note_prefix else note_number,
+            })
+        total = round(total_original - total_devoluciones, 2)
+        inv_costo = sum(it["costo_total"] for it in items)
 
         cod_fp = _texto(h.get("codpag"), "SIN_COD")
         det_pagos = pagos_map.get(key, [])
@@ -302,7 +467,7 @@ def build_live_day_invoices(
                 {
                     "cod_formapago": cod_fp,
                     "nombre_formapago": lbl,
-                    "valor": total,
+                    "valor": total_original,
                     "referencia": None,
                     "es_transferencia": is_transfer_fn(cod_fp, lbl),
                 }
@@ -325,6 +490,7 @@ def build_live_day_invoices(
                 "total_descuentos": round(float(h.get("totdct") or 0), 2),
                 "total_iva": round(float(h.get("totiva") or 0), 2),
                 "total": total,
+                "total_devoluciones": total_devoluciones,
                 "costo_total": round(inv_costo, 2),
                 "ganancia": round(total - inv_costo, 2) if inv_costo > 0 else None,
                 "margen_pct": (
@@ -369,8 +535,25 @@ def build_live_day_detail(
     headers = bundle.get("headers", [])
     details = bundle.get("details", [])
     payments = bundle.get("payments", [])
+    returns = bundle.get("returns", [])
 
     items_map = _items_by_invoice(details, costo_ref_map)
+    returns_by_invoice: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    totals_by_invoice: dict[tuple[str, str], dict[tuple[str, str, str], float]] = {}
+    for row in returns:
+        invoice_key = (
+            _texto(row.get("factura_numero")),
+            _texto(row.get("factura_clase")),
+        )
+        returns_by_invoice.setdefault(invoice_key, []).append(row)
+        note_key = (
+            _texto(row.get("numfven")),
+            _texto(row.get("codclas")),
+            _texto(row.get("nota_prefijo") or row.get("prefven")),
+        )
+        totals_by_invoice.setdefault(invoice_key, {})[note_key] = abs(
+            float(row.get("total_nota") or 0)
+        )
     totals_por_factura: list[float] = []
     por_hora: dict[int, list[float]] = {}
     vendedores_agg: dict[tuple[str, str | None], dict[str, Any]] = {}
@@ -383,6 +566,7 @@ def build_live_day_detail(
         tv = round(float(h.get("totfven") or 0), 2)
         if tv <= 0:
             tv = round(suma_det, 2)
+        tv = round(tv - sum(totals_by_invoice.get((num_doc, cod_cls), {}).values()), 2)
         totals_por_factura.append(tv)
 
         ts = h.get("fecfven")
@@ -412,7 +596,7 @@ def build_live_day_detail(
     ticket_promedio = round(total_ventas / total_facturas, 2) if total_facturas > 0 else 0.0
     ticket_mas_alto = round(max(totals_por_factura), 2) if totals_por_factura else 0.0
     items_por_factura = (
-        round(len(details) / total_facturas, 2) if total_facturas > 0 else 0.0
+        round((len(details) + len(returns)) / total_facturas, 2) if total_facturas > 0 else 0.0
     )
 
     revenue_detalle = 0.0
@@ -433,6 +617,26 @@ def build_live_day_detail(
                 }
             productos_agg[pk]["cantidad"] += it["cantidad"]
             productos_agg[pk]["valor"] += it["total_detalle"]
+
+    for returned in returns:
+        sku = _texto(returned.get("codprod"))
+        nombre = _texto(returned.get("nomdet"), sku)
+        cantidad = abs(float(returned.get("candet") or 0))
+        venta = abs(float(returned.get("totdet") or 0))
+        costo = float(returned.get("cosprod") or costo_ref_map.get(sku, 0.0) or 0.0)
+        revenue_detalle -= venta
+        costo_total -= costo * cantidad
+        pk = (sku, nombre)
+        if pk not in productos_agg:
+            productos_agg[pk] = {
+                "sku": sku,
+                "nombre": nombre,
+                "cantidad": 0.0,
+                "valor": 0.0,
+                "unidad_medida": unit_fn(presentacion_map.get(sku)),
+            }
+        productos_agg[pk]["cantidad"] -= cantidad
+        productos_agg[pk]["valor"] -= venta
 
     revenue_detalle = round(revenue_detalle, 2)
     costo_total = round(costo_total, 2)

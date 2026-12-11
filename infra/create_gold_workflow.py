@@ -68,6 +68,8 @@ BRONZE_SILVER_TASKS = [
     ("silver_fact_ventas", "silver/10_fact_ventas", ["bronze_ingest"]),
     ("silver_fact_ventas_detalle", "silver/11_fact_ventas_detalle",
      ["bronze_ingest", "silver_fact_ventas"]),
+    ("silver_fact_ventas_devoluciones", "silver/16_fact_ventas_devoluciones",
+     ["bronze_ingest", "silver_fact_ventas", "silver_fact_ventas_detalle"]),
     ("silver_fact_compras", "silver/12_fact_compras", ["bronze_ingest"]),
     ("silver_fact_compras_detalle", "silver/13_fact_compras_detalle",
      ["bronze_ingest", "silver_fact_compras"]),
@@ -77,6 +79,7 @@ BRONZE_SILVER_TASKS = [
         "silver_dim_producto", "silver_dim_bodega", "silver_dim_tercero",
         "silver_dim_sucursal", "silver_dim_formapago", "silver_dim_tiempo",
         "silver_fact_ventas", "silver_fact_ventas_detalle",
+        "silver_fact_ventas_devoluciones",
         "silver_fact_compras", "silver_fact_compras_detalle", "silver_fact_inventario",
     ]),
     # Silver validate
@@ -86,7 +89,8 @@ BRONZE_SILVER_TASKS = [
 # ─── Job 2: Gold ─────────────────────────────────────────────────────────
 
 GOLD_TASKS = [
-    ("gold_ventas", "gold/10_mart_ventas_diarias_sku", []),
+    ("silver_devoluciones", "silver/16_fact_ventas_devoluciones", []),
+    ("gold_ventas", "gold/10_mart_ventas_diarias_sku", ["silver_devoluciones"]),
     ("gold_inventario", "gold/11_mart_inventario_actual", []),
     ("gold_abc", "gold/12_mart_rotacion_abc", []),
     ("gold_cohortes", "gold/13_mart_cohortes_clientes", []),

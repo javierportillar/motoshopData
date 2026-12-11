@@ -75,6 +75,11 @@ _MYSQL_BRONZE_MAP = [
         ("totdet", "totdet"), ("cosprod", "cosprod"), ("numite", "numite"),
         ("codbod", "codbod"), ("codcos", "codcos"),
     ]),
+    ("detcuentas", "bronze_detcuentas", [
+        ("numnum", "numnum"), ("prenum", "prenum"), ("codclas", "codclas"),
+        ("docafe", "docafe"), ("clasafe", "clasafe"),
+        ("preafe", "preafe"), ("estcue", "estcue"),
+    ]),
     ("compras", "bronze_faccompras", [
         ("numcom", "numfcom"), ("codclas", "codclas"),
         ("feccom", "fecfcom"), ("nitter", "nitpro"),
@@ -398,10 +403,11 @@ def run_all(enable_stats: bool = True) -> str:
     silver.dim_bodega(con)
     silver.fact_ventas(con)
     silver.fact_ventas_detalle(con)
+    silver.fact_ventas_devoluciones(con)
     silver.fact_compras(con)
     silver.fact_compras_detalle(con)
     silver.fact_inventario(con)
-    logger.info("Silver: 7/7 transformations complete")
+    logger.info("Silver: 8/8 transformations complete")
 
     # ── Stats: Silver ──────────────────────────────────────────────────
     if stats_run_id is not None:

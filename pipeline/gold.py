@@ -9,27 +9,60 @@ import duckdb
 def mart_ventas_diarias_sku(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("""
         CREATE OR REPLACE TABLE gold_mart_ventas_diarias_sku AS
+        WITH ventas AS (
+            SELECT
+                fv.business_date,
+                fvd.cod_producto,
+                COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
+                fvd.cod_bodega,
+                COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
+                SUM(fvd.cantidad) AS cantidad_total,
+                SUM(fvd.total_detalle) AS valor_total,
+                COUNT(DISTINCT fv.num_documento) AS num_facturas
+            FROM silver_fact_ventas_detalle fvd
+            INNER JOIN silver_fact_ventas fv
+                ON fvd.num_documento = fv.num_documento
+                AND fvd.cod_clase = fv.cod_clase
+                AND fvd.business_date = fv.business_date
+            LEFT JOIN silver_dim_producto dp
+                ON fvd.cod_producto = dp.cod_producto
+            LEFT JOIN silver_dim_bodega db
+                ON fvd.cod_bodega = db.cod_bodega
+            WHERE fvd.business_date >= DATE '2020-01-01'
+              AND fvd.business_date <= CURRENT_DATE
+              AND fv.estado_documento != 'A'
+              AND fv.cod_clase != 'S16'
+            GROUP BY fv.business_date, fvd.cod_producto, dp.nombre_producto,
+                     fvd.cod_bodega, db.nombre_bodega
+        ), devoluciones AS (
+            SELECT
+                r.business_date,
+                r.cod_producto,
+                COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
+                r.cod_bodega,
+                COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
+                SUM(cantidad) AS cantidad_devuelta,
+                SUM(total_detalle) AS valor_devuelto
+            FROM silver_fact_ventas_devoluciones r
+            LEFT JOIN silver_dim_producto dp ON dp.cod_producto = r.cod_producto
+            LEFT JOIN silver_dim_bodega db ON db.cod_bodega = r.cod_bodega
+            GROUP BY r.business_date, r.cod_producto, dp.nombre_producto,
+                     r.cod_bodega, db.nombre_bodega
+        )
         SELECT
-            fv.business_date,
-            fvd.cod_producto,
-            COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
-            fvd.cod_bodega,
-            COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
-            ROUND(SUM(fvd.cantidad), 2)         AS cantidad_total,
-            ROUND(SUM(fvd.valor_unitario * fvd.cantidad - COALESCE(fvd.descuento_valor, 0)), 2) AS valor_total,
-            COUNT(DISTINCT fv.num_documento)    AS num_facturas
-        FROM silver_fact_ventas_detalle fvd
-        INNER JOIN silver_fact_ventas fv
-            ON fvd.num_documento = fv.num_documento
-            AND fvd.cod_clase = fv.cod_clase
-            AND fvd.business_date = fv.business_date
-        LEFT JOIN silver_dim_producto dp
-            ON fvd.cod_producto = dp.cod_producto
-        LEFT JOIN silver_dim_bodega db
-            ON fvd.cod_bodega = db.cod_bodega
-        WHERE fvd.business_date >= DATE '2020-01-01'
-          AND fvd.business_date <= CURRENT_DATE
-        GROUP BY fv.business_date, fvd.cod_producto, dp.nombre_producto, fvd.cod_bodega, db.nombre_bodega
+            COALESCE(v.business_date, d.business_date) AS business_date,
+            COALESCE(v.cod_producto, d.cod_producto) AS cod_producto,
+            COALESCE(v.nom_producto, d.nom_producto) AS nom_producto,
+            COALESCE(v.cod_bodega, d.cod_bodega) AS cod_bodega,
+            COALESCE(v.nom_bodega, d.nom_bodega) AS nom_bodega,
+            ROUND(COALESCE(v.cantidad_total, 0) - COALESCE(d.cantidad_devuelta, 0), 2) AS cantidad_total,
+            ROUND(COALESCE(v.valor_total, 0) - COALESCE(d.valor_devuelto, 0), 2) AS valor_total,
+            COALESCE(v.num_facturas, 0) AS num_facturas
+        FROM ventas v
+        FULL OUTER JOIN devoluciones d
+          ON d.business_date = v.business_date
+         AND d.cod_producto = v.cod_producto
+         AND d.cod_bodega = v.cod_bodega
     """)
 
 
@@ -55,11 +88,18 @@ def mart_inventario_actual(con: duckdb.DuckDBPyConnection) -> None:
             GROUP BY cod_producto
         ),
         ventas AS (
-            SELECT cod_producto, SUM(cantidad) AS total_vendido
-            FROM silver_fact_ventas_detalle
-            WHERE business_date >= DATE '2020-01-01'
-              AND business_date <= CURRENT_DATE
-            GROUP BY cod_producto
+            SELECT
+                d.cod_producto,
+                SUM(CASE WHEN v.cod_clase = 'S16' THEN -ABS(d.cantidad) ELSE d.cantidad END) AS total_vendido
+            FROM silver_fact_ventas_detalle d
+            INNER JOIN silver_fact_ventas v
+                ON d.num_documento = v.num_documento
+               AND d.cod_clase = v.cod_clase
+               AND d.business_date = v.business_date
+            WHERE d.business_date >= DATE '2020-01-01'
+              AND d.business_date <= CURRENT_DATE
+              AND v.estado_documento != 'A'
+            GROUP BY d.cod_producto
         )
         SELECT
             dp.cod_producto,

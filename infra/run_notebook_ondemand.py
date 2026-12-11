@@ -81,6 +81,7 @@ TASK_REGISTRY: dict[str, str] = {
     # Silver facts
     "silver_fact_ventas": "silver/10_fact_ventas",
     "silver_fact_ventas_detalle": "silver/11_fact_ventas_detalle",
+    "silver_fact_ventas_devoluciones": "silver/16_fact_ventas_devoluciones",
     "silver_fact_compras": "silver/12_fact_compras",
     "silver_fact_compras_detalle": "silver/13_fact_compras_detalle",
     "silver_fact_inventario": "silver/14_fact_inventario",

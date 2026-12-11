@@ -62,6 +62,7 @@ def seed_from_exports(con: duckdb.DuckDBPyConnection) -> None:
         ("bronze_bodegas", "bodegas"),
         ("bronze_facventas", "facventas"),
         ("bronze_detfventas", "detfventas"),
+        ("bronze_detcuentas", "detcuentas"),
     ]
     for target, source in seeds:
         path = STAGING_DIR / f"{source}.json"

@@ -301,6 +301,8 @@ class InvoiceItem(BaseModel):
     ganancia: float | None = None
     margen_pct: float | None = None
     cod_bodega: str | None = None
+    tipo_movimiento: str | None = None
+    documento_devolucion: str | None = None
 
 
 class DayInvoice(BaseModel):
@@ -316,6 +318,7 @@ class DayInvoice(BaseModel):
     total_descuentos: float
     total_iva: float
     total: float
+    total_devoluciones: float = 0.0
     costo_total: float = 0.0
     ganancia: float | None = None
     margen_pct: float | None = None

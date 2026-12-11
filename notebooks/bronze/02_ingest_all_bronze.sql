@@ -175,6 +175,21 @@ FROM parquet.`/Volumes/motoshop/bronze/_landing/detfventas/ingest_date={{ingest_
 
 -- COMMAND ----------
 
+-- TABLA: detcuentas (incluye el documento afectado por notas S16)
+CREATE TABLE IF NOT EXISTS motoshop.bronze.detcuentas
+USING DELTA
+PARTITIONED BY (ingest_date)
+AS SELECT *, CAST(NULL AS STRING) AS ingest_date
+FROM parquet.`/Volumes/motoshop/bronze/_landing/detcuentas/ingest_date={{ingest_date}}/`
+WHERE 1=0;
+
+INSERT INTO motoshop.bronze.detcuentas
+REPLACE WHERE ingest_date = '{{ingest_date}}'
+SELECT *, '{{ingest_date}}' AS ingest_date
+FROM parquet.`/Volumes/motoshop/bronze/_landing/detcuentas/ingest_date={{ingest_date}}/`;
+
+-- COMMAND ----------
+
 -- TABLA: compras
 CREATE TABLE IF NOT EXISTS motoshop.bronze.compras
 USING DELTA
@@ -218,7 +233,7 @@ JOIN (
   VALUES
     ('bodegas'), ('sucursales'), ('formapago'), ('subproduct'),
     ('productos'), ('preciosxpro'), ('terceros'), ('auxinventario'),
-    ('facventas'), ('detfventas'), ('compras'), ('detcompras')
+    ('facventas'), ('detfventas'), ('detcuentas'), ('compras'), ('detcompras')
 ) AS expected(name)
 ON t.table_name = expected.name
 WHERE t.table_schema = 'bronze'
