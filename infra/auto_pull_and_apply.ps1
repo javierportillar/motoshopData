@@ -252,16 +252,12 @@ try {
             Start-Sleep -Seconds 2
         }
 
-        # Re-instalar deps si pyproject.toml cambió
+        # Dependencias: las instala el arranque de la API (infra\sync_api_deps.py,
+        # llamado por api_launcher.py) en el .venv, con el extra `bank`. Antes se
+        # corría el `pip` del PATH, que no es el del .venv, y un fallo dejaba la
+        # API detenida (exit 1 después de pararla).
         if ($apiChanged -contains "motoshop-app/api/pyproject.toml") {
-            Log "INFO" "pyproject.toml cambió. Reinstalando deps..."
-            Push-Location "$RepoRoot\motoshop-app\api"
-            $pipOutput = pip install -e . 2>&1
-            Pop-Location
-            if ($LASTEXITCODE -ne 0) {
-                Log "ERROR" "pip install falló: $pipOutput"
-                exit 1
-            }
+            Log "INFO" "pyproject.toml cambió: el arranque de la API instala las dependencias (logs\deps_sync.log)."
         }
 
         # Inyectar keys LLM en archivos .env locales desde Supabase si faltan

@@ -63,3 +63,20 @@ def test_el_wrapper_vbs_oculta_la_ventana() -> None:
     # La ruta sale del propio .vbs: reconstruible en otra maquina.
     assert "GetParentFolderName(WScript.ScriptFullName)" in wrapper
     assert "start_api_masvital.ps1" in wrapper
+
+
+def test_los_lanzadores_sincronizan_dependencias_antes_de_arrancar() -> None:
+    """Una dependencia nueva del repo llega a las dos PC sin pasos a mano."""
+    masvital = _leer("start_api_masvital.ps1")
+    assert "sync_api_deps.py" in masvital
+    assert masvital.index("sync_api_deps.py") < masvital.index('"-m", "uvicorn"')
+    assert "-Wait" in masvital
+
+    lanzador = _leer("api_launcher.py")
+    assert "sync_api_deps" in lanzador
+    assert lanzador.index("_sincronizar_dependencias(log)") < lanzador.index("uvicorn.run(")
+
+
+def test_el_auto_pull_no_usa_el_pip_del_path() -> None:
+    auto_pull = _leer("auto_pull_and_apply.ps1")
+    assert "pip install -e ." not in auto_pull
