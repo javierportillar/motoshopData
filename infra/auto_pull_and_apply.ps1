@@ -97,9 +97,33 @@ try {
     $localHead = git rev-parse HEAD
     $remoteHead = git rev-parse origin/main
 
-    if ($localHead -eq $remoteHead) {
+    # Un deploy del propio auto-pull puede instalar el script nuevo sin ejecutar
+    # el ETL en esa misma corrida. Guardamos el último commit de datos procesado
+    # para que la siguiente corrida reintente aunque Git ya esté sincronizado.
+    $pipelineCommitPaths = @(
+        "pipeline",
+        "scripts/upload_duckdb_to_r2.py",
+        "scripts/build_metrics_duckdb.py",
+        "scripts/validate_sales_returns.py",
+        "motoshop-app/api/scripts/build_metrics_duckdb.py",
+        "infra/refresh_v15.ps1"
+    )
+    $latestPipelineCommit = (git log -1 --format=%H $remoteHead -- $pipelineCommitPaths 2>$null | Out-String).Trim()
+    $refreshMarker = "$RepoRoot\infra\logs\last_data_pipeline_refresh_commit.txt"
+    $lastPipelineRefreshCommit = ""
+    if (Test-Path $refreshMarker) {
+        $lastPipelineRefreshCommit = (Get-Content -Raw $refreshMarker -ErrorAction SilentlyContinue).Trim()
+    }
+    $pendingDataRefresh = -not [string]::IsNullOrWhiteSpace($latestPipelineCommit) -and
+        $latestPipelineCommit -ne $lastPipelineRefreshCommit
+
+    if ($localHead -eq $remoteHead -and -not $pendingDataRefresh) {
         Log "INFO" "Up-to-date (HEAD=$($localHead.Substring(0,7))). Nothing to do."
         exit 0
+    }
+
+    if ($pendingDataRefresh) {
+        Log "WARN" "ETL pendiente: commit $($latestPipelineCommit.Substring(0,7)) aún no figura como refrescado (último=$($lastPipelineRefreshCommit.Substring(0,[Math]::Min(7,$lastPipelineRefreshCommit.Length))))."
     }
 
     Log "INFO" "Updates detected: local=$($localHead.Substring(0,7)) → remote=$($remoteHead.Substring(0,7))"
@@ -122,6 +146,9 @@ try {
         $_ -match '^scripts/(upload_duckdb_to_r2|build_metrics_duckdb|validate_sales_returns)\.py$' -or
         $_ -eq 'motoshop-app/api/scripts/build_metrics_duckdb.py' -or
         $_ -eq 'infra/refresh_v15.ps1'
+    }
+    if ($pendingDataRefresh -and @($dataPipelineChanged).Count -eq 0) {
+        $dataPipelineChanged = @("commit ETL pendiente $latestPipelineCommit")
     }
     $migrationsNew = $changedFiles | Where-Object { $_ -match "^infra/migrations/F[7-9]-\d+.*\.sql$" }
     $scriptsChanged = $changedFiles | Where-Object { $_ -match "^infra/(start_|check_|auto_).*\.ps1$" }
@@ -372,6 +399,10 @@ try {
             if ($refreshExitCode -ne 0) {
                 Log "ERROR" "Refresh ETL de MotoShop falló (exit=$refreshExitCode). Revisar infra\logs\refresh_v15.log."
             } else {
+                if (-not [string]::IsNullOrWhiteSpace($latestPipelineCommit)) {
+                    Set-Content -LiteralPath $refreshMarker -Value $latestPipelineCommit -Encoding ASCII
+                    Log "INFO" "Commit ETL $($latestPipelineCommit.Substring(0,7)) registrado como refrescado."
+                }
                 Log "INFO" "Refresh ETL de MotoShop completado; DuckDB publicado y API refrescada."
             }
         }
