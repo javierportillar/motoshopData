@@ -73,21 +73,39 @@ function Test-SintaxisPython {
     Log "deploy: no encuentro el codigo del API en $src"
     return $false
   }
-  $cachePrevio = $env:PYTHONPYCACHEPREFIX
-  $cacheTemp = Join-Path $env:TEMP "guardian-pycache-masvital"
-  Remove-Item -LiteralPath $cacheTemp -Recurse -Force -ErrorAction SilentlyContinue
-  $env:PYTHONPYCACHEPREFIX = $cacheTemp
-  $LASTEXITCODE = 1
-  $salida = & $python -m compileall -q -f $src 2>&1
-  $codigo = $LASTEXITCODE
-  if ($null -eq $cachePrevio) {
-    Remove-Item Env:\PYTHONPYCACHEPREFIX -ErrorAction SilentlyContinue
-  } else {
-    $env:PYTHONPYCACHEPREFIX = $cachePrevio
+  $verificador = @'
+import pathlib
+import sys
+
+raiz = pathlib.Path(sys.argv[1])
+malos = 0
+for ruta in raiz.rglob('*.py'):
+    try:
+        compile(ruta.read_text(encoding='utf-8-sig'), str(ruta), 'exec')
+    except (SyntaxError, ValueError) as exc:
+        malos = 1
+        print(f'{ruta}: {exc}')
+    except Exception as exc:
+        malos = 1
+        print(f'{ruta}: {type(exc).__name__}: {exc}')
+raise SystemExit(malos)
+'@
+  $codigo = 1
+  $intentos = 0
+  while ($intentos -lt 2) {
+    $intentos++
+    $LASTEXITCODE = 1
+    $salida = & $python -c $verificador $src 2>&1
+    $codigo = $LASTEXITCODE
+    if ($codigo -eq 0) { break }
+    if ($intentos -lt 2) { Start-Sleep -Seconds 3 }
   }
   if ($codigo -ne 0) {
-    $detalle = ($salida | Select-Object -Last 8) -join " | "
-    Log "deploy: compileall fallo (code=$codigo): $detalle"
+    $detalle = "sin salida"
+    if ($salida) {
+      $detalle = ($salida | Select-Object -Last 8) -join " | "
+    }
+    Log "deploy: validacion de sintaxis fallo (code=$codigo, intentos=$intentos): $detalle"
     return $false
   }
   return $true
