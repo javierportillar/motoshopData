@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam
 
 from motoshop_api.auth.deps import get_current_user
-from motoshop_api.auth.users import User
+from motoshop_api.auth.users import User, get_user_by_username
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant
 from motoshop_api.erp.invoicing.repo import (
@@ -158,6 +158,15 @@ def _sku_of(item: PosSaleItem) -> str:
         if value:
             return str(value)
     return str(item.product.get("sku") or "")
+
+
+def _cashier_label(actor: Any) -> str:
+    """Resolve stored login ids to the current human-readable cashier name."""
+    value = str(actor or "").strip() or "Cajero"
+    user = get_user_by_username(value)
+    if user and user.display_name.strip():
+        return user.display_name.strip()
+    return value
 
 
 def _name_of(item: PosSaleItem) -> str:
@@ -314,7 +323,9 @@ def create_pos_sale(
             invoice,
             tenant=tenant.id,
             empresa=tenant.erp.empresa,
-            actor=sale.cashier or user.username,
+            # Mantener el identificador de login para la auditoría; el endpoint
+            # de consulta lo transforma al nombre visible del perfil.
+            actor=user.username,
             request_id=sale.id or "pos",
             idempotency_key=key,
         )
@@ -479,7 +490,7 @@ def list_pos_sales(
             "formapago": doc["nombre_formapago"] or doc["codpag"],
             "total": str(doc["totfven"]),
             "estado": doc["estfven"],
-            "cajero": doc["actor"],
+            "cajero": _cashier_label(doc["actor"]),
             "anulada": (
                 str(doc["status"] or "").upper() == "ANNULLED"
                 or str(doc["estfven"] or "").upper() == "A"
