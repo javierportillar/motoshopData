@@ -8,6 +8,29 @@
 
 ---
 
+## Sesión 2026-12-11 (70) · Anulación POS: fix preflight 1064 + F8-006
+
+**Estado:** fix de código desplegado (`f3f328c`). Falta decisión humana sobre dos estados parciales.
+
+### Hecho
+- `fix(erp)`: preflight INSERT usa `FROM DUAL` (MySQL 5.0 rechazaba `SELECT ... WHERE` sin `FROM`, ERROR 1064).
+- `motanu` truncado a 300 (columna `varchar(300)`), evita ERROR 1406 en el apply MyISAM.
+- `F8-006`: `GRANT SELECT, UPDATE ON financiacion` a `app_writer@localhost` en `masvital`; ledger `F8-001..006` alineado.
+- Tests: 40 herméticos + 2 integración MySQL 5.0; dry-run real como `app_writer` = 0 filas.
+- Deploy Guardian: `deployed_sha=f3f328c`, `/health=200`.
+- Evidencia: `docs/hermes/evidence/masvital_annulment_preflight_fix_2026-12-11.md`.
+
+### Pendiente (humano)
+- 🔴 FVP4846/FVP4847: decidir completar la anulación o revertir a estado `B` + journal `FAILED`. No se tocaron.
+- ⬜ MotoShop (`motoshop2024`): aplicar la serie F8 cuando la PC esté accesible.
+- ⬜ REA: no se ejecutó. Es `rea-agents` sobre `SgHermes.exe`, no el endpoint POS.
+
+### Notas
+- FVP4850: anulada manualmente en Hermes; no se reintentó ni se modificó.
+- `GET /api/erp/pos/sales` NO es REA; es el read del POS.
+
+---
+
 ## Sesión 2026-06-15/16 (69) · Plataforma multi-tenant en prod + Ventas enriquecida
 
 **Estado:** ✅ ciclo completo cerrado. Multi-tenant operando con datos reales de MotoShop y MasVital en `app.fragloesja.uk`. Frontend separado a su propio repo. Sección Ventas reescrita.
