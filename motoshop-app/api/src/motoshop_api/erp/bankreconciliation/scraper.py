@@ -1789,72 +1789,61 @@ class PlaywrightPortalSession:
     # --- cuentas y movimientos ---
 
     def tarjetas_de_cuenta(self) -> list[str]:
-        """Etiquetas de las cuentas **visibles** de la pantalla, en orden.
+        """Etiquetas de botones de cuenta visibles, en el orden de la pantalla.
 
-        El portal renderiza copias responsive dentro de `aria-hidden` o con
-        CSS oculto; esas copias no son la tarjeta que se puede abrir. Se
-        excluyen para que la espera del home no termine antes de que la
-        tarjeta real esté en pantalla.
+        La etiqueta `<p>` interna puede llevar `aria-hidden="true"` aunque el
+        botón padre sea la tarjeta visible y abrible. Por eso la visibilidad y
+        el filtro ARIA se aplican al botón, y el nombre se lee del `<p>` hijo.
         """
         etiquetas: list[str] = []
-        elementos = self._llamar(self._localizar(self._spec("account_card_label")).all)
-        for elemento in elementos:
+        tarjetas = self._llamar(self._localizar(self._spec("account_cards")).all)
+        for tarjeta in tarjetas:
             try:
-                if self._esta_oculto_para_aria(elemento):
+                if self._esta_oculto_para_aria(tarjeta):
                     continue
-                if hasattr(elemento, "is_visible") and not elemento.is_visible():
+                if hasattr(tarjeta, "is_visible") and not tarjeta.is_visible():
                     continue
             except Exception:
                 # Si no se puede determinar la visibilidad, no se acepta como
-                # tarjeta abrible.
+                # botón abrible.
                 continue
-            try:
-                raw_texto = elemento.inner_text(timeout=1_000)
-            except TypeError:
-                raw_texto = self._llamar(elemento.inner_text)
-            except Exception:
-                continue
-            texto = str(raw_texto or "").strip()
+            texto = self._etiqueta_de(tarjeta)
             if texto:
                 etiquetas.append(texto)
         return etiquetas
 
     def abrir_cuenta(self, etiqueta: str) -> None:
-        """Abre la cuenta con esa etiqueta (nunca por posición)."""
-        elementos = self._llamar(self._localizar(self._spec("account_card_label")).all)
+        """Abre el botón visible de la cuenta indicada, nunca por posición."""
+        tarjetas = self._llamar(self._localizar(self._spec("account_cards")).all)
         objetivo = " ".join(etiqueta.split()).casefold()
         coincidencias = 0
         ultimo_error: str | None = None
         ultimo_hit: str | None = None
         visibles_omitidos = 0
 
-        for elemento in elementos:
+        for tarjeta in tarjetas:
             try:
-                if self._esta_oculto_para_aria(elemento):
+                if self._esta_oculto_para_aria(tarjeta):
                     visibles_omitidos += 1
                     continue
-                if hasattr(elemento, "is_visible") and not elemento.is_visible():
+                if hasattr(tarjeta, "is_visible") and not tarjeta.is_visible():
                     visibles_omitidos += 1
                     continue
             except Exception:
-                pass
-            try:
-                raw_texto = elemento.inner_text(timeout=1_000)
-            except TypeError:
-                raw_texto = self._llamar(elemento.inner_text)
-            except Exception as exc:
-                ultimo_error = f"inner_text:{type(exc).__name__}"
+                # Una tarjeta cuya visibilidad no se puede confirmar no es segura
+                # para seleccionar.
+                visibles_omitidos += 1
                 continue
-            texto = " ".join(str(raw_texto or "").split())
+            texto = " ".join(self._etiqueta_de(tarjeta).split())
             if texto.casefold() != objetivo:
                 continue
             coincidencias += 1
-            ultimo_hit = self._hit_test(elemento) or ultimo_hit
+            ultimo_hit = self._hit_test(tarjeta) or ultimo_hit
             try:
-                self._click_acotado(elemento, 3_000)
+                self._click_acotado(tarjeta, 3_000)
                 self.ultimo_click_info = {
-                    "spec": "account_card_label",
-                    "total_all": len(elementos),
+                    "spec": "account_cards",
+                    "total_all": len(tarjetas),
                     "coincidencias": coincidencias,
                     "ocultos": visibles_omitidos,
                     **({"hit": ultimo_hit} if ultimo_hit else {}),
@@ -1865,8 +1854,8 @@ class PlaywrightPortalSession:
                 continue
 
         self.ultimo_click_info = {
-            "spec": "account_card_label",
-            "total_all": len(elementos),
+            "spec": "account_cards",
+            "total_all": len(tarjetas),
             "coincidencias": coincidencias,
             "ocultos": visibles_omitidos,
             **({"hit": ultimo_hit} if ultimo_hit else {}),
@@ -1875,20 +1864,23 @@ class PlaywrightPortalSession:
         if coincidencias > 0:
             raise BankScrapeError(
                 CODIGO_PORTAL_NO_DISPONIBLE,
-                f"la cuenta '{etiqueta}' ({coincidencias} nodos) no respondió al clic: {ultimo_error}",
+                f"la cuenta '{etiqueta}' ({coincidencias} nodos) no respondió "
+                f"al clic: {ultimo_error}",
             )
         raise BankScrapeError(
             CODIGO_CUENTA_NO_ENCONTRADA,
-            f"la etiqueta de cuenta '{etiqueta}' no está en la pantalla de cuentas (nodos={len(elementos)}, ocultos={visibles_omitidos})",
+            f"la etiqueta de cuenta '{etiqueta}' no está en la pantalla de cuentas "
+            f"(nodos={len(tarjetas)}, ocultos={visibles_omitidos})",
         )
 
     @staticmethod
     def _esta_oculto_para_aria(elemento: Any) -> bool:
-        """Excluye etiquetas dentro de copias marcadas `aria-hidden=true`.
+        """Excluye botones de cuenta dentro de copias `aria-hidden=true`.
 
         `Locator.is_visible()` sólo evalúa visibilidad CSS; el portal también
-        renderiza una copia responsive fuera del árbol accesible que puede
-        recibir el texto, pero no el clic de la tarjeta real.
+        renderiza copias responsive fuera del árbol accesible. Esta función se
+        aplica al botón de la cuenta, nunca al `<p>` hijo: el banco marca ese
+        texto `aria-hidden` intencionalmente aunque el botón sea visible.
         """
         evaluar = getattr(elemento, "evaluate", None)
         if not callable(evaluar):
@@ -2146,10 +2138,15 @@ class PlaywrightPortalSession:
         try:
             etiqueta = self._localizar(self._spec("account_card_label"), tarjeta)
             if etiqueta.count() > 0:
-                return etiqueta.inner_text().strip()
+                objetivo = getattr(etiqueta, "first", etiqueta)
+                return " ".join(str(objetivo.inner_text() or "").split())
         except Exception:
             pass
-        return str(tarjeta.inner_text()).strip()
+        try:
+            texto = str(tarjeta.inner_text() or "")
+        except Exception:
+            return ""
+        return " ".join(texto.splitlines()[0].split()) if texto.splitlines() else ""
 
     def _localizar(self, spec: LocatorSpec, raiz: Any | None = None) -> Any:
         """Primer localizador que encuentra algo (rol → texto → etiqueta → CSS)."""

@@ -102,8 +102,8 @@ class PortalContract:
         otp_codigo: campo del código de un solo uso.
         otp_enviar: botón de envío del código.
         otp_prompt: texto del prompt en la consola del nodo.
-        account_cards: tarjetas de cuenta listadas en la pantalla.
-        account_card_label: etiqueta (nombre) de cada tarjeta.
+        account_cards: botones visibles que representan cada cuenta.
+        account_card_label: texto del nombre dentro de cada botón de cuenta.
         movements_tab: pestaña "Movimientos".
         movements_table: tabla "Tus movimientos".
         pagination_next: botón "Siguiente".
@@ -159,15 +159,13 @@ class PortalContract:
     otp_prompt: str = "Código de verificación del banco (escríbalo aquí): "
 
     # --- cuentas y movimientos ---
-    # La etiqueta de la cuenta en el home es el <p> del card de producto:
-    # `p.bc-mb-1.bc-cibsans-font-style-4-bold.text-ellipsis`.
+    # En el DOM real la tarjeta se abre en este botón. El nombre interno es
+    # aria-hidden para lectores de pantalla, pero sigue siendo texto visible.
     account_cards: LocatorSpec = LocatorSpec(
-        rol="article",
-        css="article",
+        css="div.account-item__account[role='button']",
     )
     account_card_label: LocatorSpec = LocatorSpec(
-        css="div.account-item__account p.bc-mb-1.bc-cibsans-font-style-4-bold."
-        "text-ellipsis, p.bc-mb-1.bc-cibsans-font-style-4-bold.text-ellipsis",
+        css="p.bc-mb-1.bc-cibsans-font-style-4-bold.text-ellipsis",
     )
     # La pestaña real es un <span> con el texto exacto "Movimientos", dentro de
     # un <nav> que también contiene "Detalles". Evitamos el selector genérico

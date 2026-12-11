@@ -144,66 +144,128 @@ def test_cuenta_se_selecciona_por_etiqueta_y_nunca_por_indice(tmp_path: Path) ->
 
 
 def test_tarjetas_de_cuenta_ignora_copias_ocultas_y_devuelve_solo_visibles() -> None:
-    """La copia `aria-hidden`/CSS oculta no cuenta como tarjeta abrible."""
+    """Filtra el botón oculto, pero conserva su etiqueta hija aria-hidden."""
 
-    class _Elemento:
-        def __init__(self, texto: str, visible: bool, aria_oculto: bool) -> None:
+    class _Etiqueta:
+        def __init__(self, texto: str, aria_oculta: bool) -> None:
             self._texto = texto
+            self.aria_oculta = aria_oculta
+
+        def inner_text(self) -> str:
+            return self._texto
+
+    class _Tarjeta:
+        def __init__(
+            self,
+            texto: str,
+            visible: bool,
+            aria_oculto: bool,
+            etiqueta_aria_oculta: bool = True,
+        ) -> None:
+            self.etiqueta = _Etiqueta(texto, etiqueta_aria_oculta)
             self._visible = visible
             self._aria_oculto = aria_oculto
             self._scripts: list[str] = []
+            self.clics = 0
 
         def is_visible(self) -> bool:
             return self._visible
 
         def inner_text(self, timeout: int | None = None) -> str:
-            return self._texto
+            return f"{self.etiqueta.inner_text()}\nAhorros"
 
         def evaluate(self, script: str) -> bool:
             self._scripts.append(script)
             return self._aria_oculto
 
-    class _ElementoQueFalla(_Elemento):
+        def click(self) -> None:
+            self.clics += 1
+
+    class _TarjetaQueFalla(_Tarjeta):
         def is_visible(self) -> bool:
             raise RuntimeError("visibilidad no disponible")
 
     class _Localizador:
-        def __init__(self, elementos: list[_Elemento]) -> None:
+        def __init__(self, elementos: list[object]) -> None:
             self._elementos = elementos
 
-        def all(self) -> list[_Elemento]:
+        def all(self) -> list[object]:
             return self._elementos
 
+        def count(self) -> int:
+            return len(self._elementos)
+
+        @property
+        def first(self):
+            return self._elementos[0]
+
+        def inner_text(self) -> str:
+            return self.first.inner_text()
+
     class _Sesion:
-        def __init__(self, elementos: list[_Elemento]) -> None:
-            self._elementos = elementos
+        def __init__(self, tarjetas: list[_Tarjeta]) -> None:
+            self.tarjetas = tarjetas
 
         def _spec(self, nombre: str) -> str:
             return nombre
 
-        def _localizar(self, _spec: str) -> _Localizador:
-            return _Localizador(self._elementos)
+        def _localizar(self, spec: str, raiz: _Tarjeta | None = None) -> _Localizador:
+            if spec == "account_cards":
+                return _Localizador(list(self.tarjetas))
+            if spec == "account_card_label" and raiz is not None:
+                return _Localizador([raiz.etiqueta])
+            return _Localizador([])
 
         def _llamar(self, accion, *args, **kwargs):
             return accion(*args, **kwargs)
+
+        def _etiqueta_de(self, tarjeta: _Tarjeta) -> str:
+            return PlaywrightPortalSession._etiqueta_de(self, tarjeta)
+
+        def _hit_test(self, _tarjeta: _Tarjeta) -> None:
+            return None
+
+        def _click_acotado(self, tarjeta: _Tarjeta, _timeout: int) -> None:
+            tarjeta.click()
 
         _esta_oculto_para_aria = staticmethod(
             PlaywrightPortalSession._esta_oculto_para_aria
         )
 
-    elementos = [
-        _Elemento(ETIQUETA_TENANT, True, True),  # copia aria-hidden
-        _Elemento(ETIQUETA_TENANT, False, False),  # copia CSS oculta
-        _ElementoQueFalla(ETIQUETA_TENANT, True, False),  # visibilidad ilegible
-        _Elemento(ETIQUETA_TENANT, True, False),  # tarjeta real
-        _Elemento(ETIQUETA_OTRO_TENANT, True, False),
+    tarjetas = [
+        _Tarjeta(ETIQUETA_TENANT, True, False),  # botón visible; etiqueta hija aria-hidden
+        _Tarjeta(ETIQUETA_TENANT, False, False),  # copia CSS oculta
+        _TarjetaQueFalla(ETIQUETA_TENANT, True, False),  # visibilidad ilegible
+        _Tarjeta(ETIQUETA_TENANT, True, True),  # botón dentro de copia aria-hidden
+        _Tarjeta(ETIQUETA_OTRO_TENANT, True, False),
     ]
-    assert PlaywrightPortalSession.tarjetas_de_cuenta(_Sesion(elementos)) == [
+    sesion = _Sesion(tarjetas)
+    assert PlaywrightPortalSession.tarjetas_de_cuenta(sesion) == [
         ETIQUETA_TENANT,
         ETIQUETA_OTRO_TENANT,
     ]
-    assert any("aria-hidden" in script for script in elementos[0]._scripts)
-    assert PlaywrightPortalSession.tarjetas_de_cuenta(_Sesion(elementos[:2])) == []
+    assert tarjetas[0].etiqueta.aria_oculta is True
+    assert any("aria-hidden" in script for script in tarjetas[0]._scripts)
+    assert PlaywrightPortalSession.tarjetas_de_cuenta(_Sesion(tarjetas[1:4])) == []
+
+    PlaywrightPortalSession.abrir_cuenta(sesion, ETIQUETA_TENANT)
+
+    assert tarjetas[0].clics == 1
+    assert all(tarjeta.clics == 0 for tarjeta in tarjetas[1:])
+
+    with pytest.raises(BankScrapeError) as error:
+        PlaywrightPortalSession.abrir_cuenta(_Sesion([]), ETIQUETA_TENANT)
+    assert error.value.codigo == "cuenta_no_encontrada"
+
+
+def test_selector_de_cuenta_apunta_al_boton_y_al_nombre_hijo() -> None:
+    """El nombre puede ser aria-hidden; la tarjeta clicable es el padre."""
+    assert CONTRATO_PORTAAL.account_cards.css == (
+        "div.account-item__account[role='button']"
+    )
+    assert CONTRATO_PORTAAL.account_card_label.css == (
+        "p.bc-mb-1.bc-cibsans-font-style-4-bold.text-ellipsis"
+    )
 
 
 def test_esperar_cuentas_no_termina_con_una_copia_oculta(

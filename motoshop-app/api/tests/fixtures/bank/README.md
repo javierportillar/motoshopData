@@ -1,27 +1,23 @@
-# Fixtures offline del portal (bancolombia)
+# Fixtures offline del portal de Bancolombia
 
-Estos archivos son una **APROXIMACIÓN** del DOM del portal de Bancolombia,
-construida a partir de las capturas que el operador/envió y de la semántica de
-las columnas que se ven en pantalla. **No son una captura del portal real y
-nadie verificó que reproduzcan su HTML.**
+Estos fixtures sirven para pruebas sin navegador ni conexión al banco. El
+fragmento `cuentas.html` reproduce la estructura compartida por el operador el
+11 dic 2026: la cuenta se abre desde `div.account-item__account[role="button"]`
+y su nombre aparece en un `<p aria-hidden="true">`. Se omitieron los números
+de cuenta y los saldos.
 
 | Fixture | Qué representa |
 |---|---|
-| `cuentas.html` | La sección **"Cuentas (2)"** con dos tarjetas de cuenta (`Distribuidora del Norte S.A.` y `MasVital`). |
-| `movimientos_pagina1.html` | Primera página de la tabla **"Tus movimientos"** (columnas `Fecha \| Descripción \| Referencia \| Valor`) con el botón *Siguiente* habilitado. |
-| `movimientos_pagina2.html` | Segunda página de la misma tabla, con *Siguiente* deshabilitado. |
-| `login_otp.html` | La pantalla de verificación de dos pasos (el código se pide en la consola del nodo, no en el navegador). |
+| `cuentas.html` | Dos botones de cuenta con el nombre en un elemento hijo. |
+| `movimientos_pagina1.html` | Primera página de "Tus movimientos", con Siguiente habilitado. |
+| `movimientos_pagina2.html` | Segunda página de movimientos, con Siguiente deshabilitado. |
+| `login_otp.html` | La pantalla de verificación de dos pasos. |
 
-Valores, descripciones y referencias provienen de lo que el operador vio en
-el portal (importes con separador de miles y dos decimales, negativos con el
-signo adelante, referencias con el sufijo `" null"`).
+Los fixtures de movimientos y login siguen siendo aproximaciones de las
+pantallas observadas. Las pruebas offline cubren el contrato del scraper, pero
+una corrida viva sigue siendo necesaria para confirmar el estado actual del
+portal.
 
-## Lo que rompería si el DOM real difiere
-
-- Los **selectores** viven todos en `portal_pages.py` (`PortalContract`): un
-  rediseño del portal se corrige en ese único archivo.
-- El **parser** (`parser.py`) no depende del DOM: recibe las celdas de una
-  fila. Si el portal cambia el *número* de columnas o el *significado* de
-  alguna, hay que tocar el parser y sus tests.
-- La suite offline **no puede** detectar un cambio real del DOM: hace falta
-  una corrida viva contra el portal para confirmar los selectores.
+Los selectores viven en `portal_pages.py` (`PortalContract`). El parser recibe
+las celdas de cada fila, así que solo cambia si el portal modifica el número o
+el significado de las columnas.
