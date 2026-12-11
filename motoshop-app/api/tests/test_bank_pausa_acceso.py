@@ -536,3 +536,39 @@ def test_un_gerente_libera_la_pausa_y_un_vendedor_no(
     assert resp.status_code == 200
     assert resp.json()["pausa"]["activa"] is False
     assert not PausaDeAcceso(config.profile_dir, config.tenant).estado().activa
+
+
+class _SesionConVentana(_SesionTibiaFalsa):
+    eventos: list[str] = []
+
+    def mostrar_ventana(self) -> None:
+        self.eventos.append("mostrar")
+
+    def ocultar_ventana(self) -> None:
+        self.eventos.append("ocultar")
+
+    def ir_a_autenticacion(self) -> None:
+        self.eventos.append("autenticacion")
+        super().ir_a_autenticacion()
+
+    def enviar_login(self) -> None:
+        self.eventos.append("enviar_login")
+        super().enviar_login()
+
+
+def test_el_login_se_hace_con_la_ventana_en_pantalla_y_luego_se_oculta(
+    tmp_path: Path,
+) -> None:
+    _SesionConVentana.eventos = []
+    estado = _EstadoCompartido()
+    scraper = _scraper(tmp_path, estado, _SesionConVentana, reloj_pausa=_Reloj())
+
+    scraper.scrape(_config(tmp_path))
+
+    assert _SesionConVentana.eventos[:4] == [
+        "mostrar",
+        "autenticacion",
+        "enviar_login",
+        "ocultar",
+    ]
+
