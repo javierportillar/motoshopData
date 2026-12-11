@@ -120,12 +120,23 @@ async def trigger_local_etl_refresh(
     )
     manual_log_path = repo_root / "infra" / "logs" / "manual_auto_pull.log"
     manual_log_path.parent.mkdir(parents=True, exist_ok=True)
+    script_literal = str(script).replace("'", "''")
+    log_literal = str(manual_log_path).replace("'", "''")
+    powershell_literal = powershell.replace("'", "''")
+    command = (
+        "$ErrorActionPreference='Stop'; "
+        f"Add-Content -LiteralPath '{log_literal}' -Value ('['+(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')+'] PowerShell wrapper started.'); "
+        f"& '{powershell_literal}' -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '{script_literal}'; "
+        "$childExit = $LASTEXITCODE; "
+        f"Add-Content -LiteralPath '{log_literal}' -Value ('['+(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')+'] Child exit='+$childExit); "
+        "exit $childExit"
+    )
     try:
         with manual_log_path.open("a", encoding="utf-8") as output:
             output.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S %z')}] Starting auto-pull process.\n")
             output.flush()
             process = subprocess.Popen(
-                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+                [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
                 cwd=str(repo_root),
                 stdin=subprocess.DEVNULL,
                 stdout=output,
