@@ -11,7 +11,8 @@ that runs sequentially every day at 19:00 COL (after the last dump):
      snapshot alertas (32) → quality (20) → validate (30)
   4. drift monitor (25) — final task, optional
 
-This replaces the previous two-job setup (motoshop_bronze_silver + motoshop_gold_workflow).
+This keeps the existing two-job production setup in sync and configures the
+unified workflow paused until its manual validation is complete.
 The Windows Task Scheduler still handles dump_to_cloud.py (bronze landing),
 but ALL PySpark transformations are now managed in Databricks.
 
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import subprocess
 import sys
 
 try:
@@ -151,14 +153,6 @@ def build_tasks(task_defs: list[tuple[str, str, list[str]]]) -> list[jobs.Task]:
     return result
 
 
-def delete_existing_jobs(w: WorkspaceClient, names: list[str]) -> None:
-    """Elimina jobs viejos para evitar duplicados."""
-    for j in w.jobs.list():
-        if j.settings and j.settings.name in names:
-            print(f"  Eliminando job anterior: '{j.settings.name}' (ID {j.job_id})")
-            w.jobs.delete(job_id=j.job_id)
-
-
 def create_or_update_job(
     w: WorkspaceClient,
     job_name: str,
@@ -231,11 +225,18 @@ def main():
         print(f"  ❌ Error de conexion: {e}")
         sys.exit(1)
 
-    # ── Paso 2: Eliminar jobs viejos ──
-    print(f"\n2. Eliminando jobs anteriores (motoshop_bronze_silver + motoshop_gold_workflow)...")
-    delete_existing_jobs(w, ["motoshop_bronze_silver", "motoshop_gold_workflow"])
+    # Mantener sincronizados los dos jobs activos. El flujo unificado sigue
+    # pausado para su validación manual; no debe borrar ni reemplazar producción.
+    print("\n2. Actualizando los dos workflows activos...")
+    active_workflows = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "infra" / "create_gold_workflow.py")],
+        check=False,
+    )
+    if active_workflows.returncode != 0:
+        print("  ❌ No se pudieron actualizar los workflows activos.")
+        sys.exit(active_workflows.returncode)
 
-    # ── Paso 3: Crear/actualizar el unified workflow ──
+    # ── Paso 3: Crear/actualizar el unified workflow en pausa ──
     print(f"\n═══ FULL WORKFLOW: motoshop_full_workflow ({len(FULL_TASKS)} tasks) ═══")
     full_schedule = jobs.CronSchedule(
         quartz_cron_expression="0 0 19 * * ?",
@@ -258,8 +259,7 @@ def main():
     print(f"     2. Correr manual:   Ir a Databricks → Workflows → {full_id} → Run Now")
     print(f"     3. Verificar éxito → UNPAUSE desde la UI o API")
     print(f"     4. Ver R7: consultar system.workflows.runs para confirmar ≥7 corridas")
-    print(f"     5. Eliminar jobs viejos (motoshop_bronze_silver, motoshop_gold_workflow)")
-    print(f"        si no se eliminaron automáticamente")
+    print(f"     5. Validar y habilitar el workflow unificado antes de retirar los dos jobs activos")
 
 
 if __name__ == "__main__":
