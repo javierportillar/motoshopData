@@ -4,7 +4,7 @@ Uso:
     python scripts/build_metrics_duckdb.py <gold_completo.duckdb> <salida.duckdb>
 
 Se corre después de publicar el gold en R2. Abre el origen en sólo lectura,
-copia las 16 tablas del manifiesto y verifica que ninguna falte: si el pipeline
+copia las 17 tablas del manifiesto y verifica que ninguna falte: si el pipeline
 renombró una tabla, este script falla en vez de publicar un archivo incompleto.
 """
 

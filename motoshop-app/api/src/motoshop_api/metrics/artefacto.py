@@ -24,10 +24,12 @@ VENTANA_POR_TABLA: dict[str, int] = {
 
 #: Tablas del gold que el backend lee (verificado contra los SQL de
 #: ``metrics/``, ``products/``, ``erp/repo.py``, ``llm/briefing.py`` y
-#: ``purchase_assessments/``).
+#: ``purchase_assessments/``). La tabla de devoluciones es necesaria para que
+#: el cálculo histórico de ventas netas sobreviva al uso del artefacto liviano.
 TABLAS_ARTEFACTO: tuple[str, ...] = (
     "silver_fact_ventas",
     "silver_fact_ventas_detalle",
+    "silver_fact_ventas_devoluciones",
     "silver_fact_compras",
     "silver_fact_compras_detalle",
     "silver_dim_producto",
