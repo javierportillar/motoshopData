@@ -189,6 +189,53 @@ def _with_emails(store: FakeMastersStore, row: dict, emails: list[str] | None = 
     return {**row, "emails": row.get("emails") if emails is None else list(emails)}
 
 
+# ─── seller candidates (user admin links an app user to a tercero) ──
+
+#: Most candidates one lookup returns: the admin form shows a short list.
+SELLERS_MAX_LIMIT = 50
+
+
+def _flag(row: dict, column: str) -> bool:
+    return str(row.get(column) or "").strip().upper() == "SI"
+
+
+def seller_view(row: dict) -> dict:
+    """One tercero as the user admin form shows it.
+
+    ``nombre`` follows the rule the POS writes to ``facventas.venfven``, so
+    the admin sees the name the invoices will carry.
+    """
+    from motoshop_api.erp.invoicing.repo import seller_name
+
+    return {
+        "nitter": str(row.get("nitter") or "").strip(),
+        "nombre": seller_name(row),
+        "activo": not _flag(row, "inater"),
+        "vendedor": _flag(row, "venter"),
+        "empleado": _flag(row, "empter"),
+        "empresa": _flag(row, "emppro"),
+    }
+
+
+def _seller_rank(view: dict, needle: str = "") -> tuple:
+    """The exact NIT first, then staff, then active, then by name."""
+    staff = view["vendedor"] or view["empleado"]
+    return (view["nitter"] != needle, not staff, not view["activo"], view["nombre"])
+
+
+def clamp_sellers_limit(limit: int) -> int:
+    return max(1, min(int(limit), SELLERS_MAX_LIMIT))
+
+
+#: MySQL "Unknown column": a SgHermes build without the staff flag columns.
+_MYSQL_UNKNOWN_COLUMN = 1054
+
+
+def _is_unknown_column(exc: Exception) -> bool:
+    args = getattr(getattr(exc, "orig", None), "args", ())
+    return bool(args) and args[0] == _MYSQL_UNKNOWN_COLUMN
+
+
 # ════════════════════════════ Terceros ═══════════════════════════════════
 
 
@@ -213,6 +260,24 @@ class FakeTercerosRepo:
             if search.lower() in key or search.lower() in str(row.get("nomcom", "")).lower()
         ]
         return rows[offset : offset + limit]
+
+    def sellers(self, search: str = "", limit: int = 20) -> list[dict]:
+        """Terceros an app user can be linked to (see RealTercerosRepo.sellers)."""
+        needle = search.strip().lower()
+        views = []
+        for row in self.store.terceros.values():
+            view = seller_view(row)
+            if needle:
+                haystack = " ".join(
+                    str(row.get(key) or "") for key in ("nitter", "nomcom", "razsoc")
+                ).lower()
+                if needle not in haystack:
+                    continue
+            elif not (view["vendedor"] or view["empleado"]):
+                continue
+            views.append(view)
+        ranked = sorted(views, key=lambda view: _seller_rank(view, search.strip()))
+        return ranked[: clamp_sellers_limit(limit)]
 
     # ── write side ──
     def create(
@@ -362,6 +427,48 @@ class RealTercerosRepo:
                 {"s": search, "l": limit, "o": offset},
             ).fetchall()
         return [dict(r._mapping) | {"emails": []} for r in rows]
+
+    _SELLER_COLUMNS = (
+        "nitter, nomcom, razsoc, nomter, nomter2, apeter, apeter2, inater, emppro"
+    )
+
+    def sellers(self, search: str = "", limit: int = 20) -> list[dict]:
+        """Terceros an app user can be linked to as POS seller.
+
+        Without ``search`` it lists SgHermes staff (``venter`` or ``empter`` =
+        'SI'); with it, any tercero whose NIT or name contains the text, staff
+        first (an exact NIT before anything else, so the admin form can confirm
+        a typed NIT). A database without the staff columns still answers
+        searches.
+        """
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        from motoshop_api.db.engine import get_engine
+
+        needle = search.strip()
+        params = {"s": needle, "l": clamp_sellers_limit(limit)}
+        match = "CONCAT_WS(' ', nitter, nomcom, razsoc) LIKE CONCAT('%', :s, '%')"
+        with_flags = (
+            f"SELECT {self._SELLER_COLUMNS}, venter, empter FROM terceros WHERE "
+            f"(:s = '' AND (venter = 'SI' OR empter = 'SI')) OR (:s <> '' AND {match}) "
+            "ORDER BY (nitter = :s) DESC, (venter = 'SI' OR empter = 'SI') DESC, "
+            "(inater = 'SI'), nomcom "
+            "LIMIT :l"
+        )
+        without_flags = (
+            f"SELECT {self._SELLER_COLUMNS} FROM terceros WHERE :s <> '' AND {match} "
+            "ORDER BY (nitter = :s) DESC, (inater = 'SI'), nomcom LIMIT :l"
+        )
+        with get_engine().connect() as conn:
+            try:
+                rows = conn.execute(text(with_flags), params).fetchall()
+            except DBAPIError as exc:
+                if not _is_unknown_column(exc):
+                    raise
+                conn.rollback()
+                rows = conn.execute(text(without_flags), params).fetchall()
+        return [seller_view(dict(r._mapping)) for r in rows]
 
     def _email_rows(self, nitter: str) -> list[dict]:
         from sqlalchemy import text

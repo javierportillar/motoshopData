@@ -57,6 +57,8 @@ ERP_ROUTE_MODULES: dict[tuple[str, str], tuple[str, ...]] = {
     ("GET", "/api/erp/terceros/{id}"): ("erp-masters",),
     ("POST", "/api/erp/terceros"): ("erp-masters-write",),
     ("PATCH", "/api/erp/terceros/{id}"): ("erp-masters-write",),
+    # User admin's seller picker; the route itself is admin-only.
+    ("GET", "/api/erp/vendedores"): ("erp-masters",),
     ("GET", "/api/erp/productos"): ("erp-masters",),
     ("GET", "/api/erp/productos/{id}"): ("erp-masters",),
     ("POST", "/api/erp/productos"): ("erp-masters-write",),
