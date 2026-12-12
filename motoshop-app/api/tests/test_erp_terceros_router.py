@@ -240,3 +240,112 @@ def test_production_app_mounts_terceros_router():
     paths = {getattr(route, "path", "") for route in production_app.routes}
     assert "/api/erp/terceros" in paths
     assert "/api/erp/terceros/{id}" in paths
+    assert "/api/erp/vendedores" in paths
+
+
+# ─── Seller picker for user admin (GET /api/erp/vendedores) ────
+
+
+def _tercero(nitter, nomcom, *, venter="NO", empter="NO", inater="NO", **extra) -> dict:
+    return {
+        "nitter": nitter, "nomcom": nomcom, "venter": venter, "empter": empter,
+        "inater": inater, "emppro": "NO", **extra,
+    }
+
+
+def _seller_store() -> FakeMastersStore:
+    store = FakeMastersStore()
+    for row in (
+        _tercero("59312669", "KAROLINA MOSQUERA CABRERA", venter="SI"),
+        _tercero("1085244361", "JENNY ARMERO", empter="SI"),
+        _tercero("55555555", "VENDEDOR RETIRADO", venter="SI", inater="SI"),
+        _tercero("1085343471", "DAYANA  VALERIA  ACHICANOY  CUICUAN"),
+        _tercero("1038359440", "JENNY PEREZ"),
+    ):
+        store.terceros[row["nitter"]] = row
+    return store
+
+
+def _admin_headers() -> dict:
+    return _headers("admin", "boss", ())
+
+
+def test_vendedores_without_search_lists_staff_active_first():
+    client = _app(_seller_store(), FakeJournalRepo(), FakeAuditRepo())
+
+    response = client.get("/api/erp/vendedores", headers=_admin_headers())
+
+    assert response.status_code == 200
+    assert [(r["nitter"], r["activo"]) for r in response.json()] == [
+        ("1085244361", True),
+        ("59312669", True),
+        ("55555555", False),
+    ]
+    assert response.json()[0] == {
+        "nitter": "1085244361", "nombre": "JENNY ARMERO", "activo": True,
+        "vendedor": False, "empleado": True, "empresa": False,
+    }
+
+
+def test_vendedores_search_finds_any_tercero_by_name_or_nit_staff_first():
+    client = _app(_seller_store(), FakeJournalRepo(), FakeAuditRepo())
+
+    by_name = client.get("/api/erp/vendedores?search=jenny", headers=_admin_headers())
+    by_nit = client.get("/api/erp/vendedores?search=1085343", headers=_admin_headers())
+
+    assert [r["nombre"] for r in by_name.json()] == ["JENNY ARMERO", "JENNY PEREZ"]
+    # the name keeps SgHermes' inner double spaces: it is what venfven carries
+    assert [r["nombre"] for r in by_nit.json()] == ["DAYANA  VALERIA  ACHICANOY  CUICUAN"]
+
+
+def test_vendedores_limit_is_capped():
+    store = FakeMastersStore()
+    for i in range(60):
+        row = _tercero(f"1000{i:04d}", f"EMPLEADO {i:02d}", empter="SI")
+        store.terceros[row["nitter"]] = row
+    client = _app(store, FakeJournalRepo(), FakeAuditRepo())
+
+    response = client.get("/api/erp/vendedores?limit=500", headers=_admin_headers())
+
+    assert len(response.json()) == 50
+
+
+def test_vendedores_is_admin_only():
+    client = _app(_seller_store(), FakeJournalRepo(), FakeAuditRepo())
+
+    response = client.get(
+        "/api/erp/vendedores",
+        headers=_headers("gerente", "ger1", ("erp-masters",)),
+    )
+
+    assert response.status_code == 403
+
+
+def test_unknown_column_detection_reads_the_mysql_code():
+    from motoshop_api.erp.masters.repo import _is_unknown_column
+
+    class _Orig(Exception):
+        pass
+
+    class _Wrapped(Exception):
+        def __init__(self, code):
+            super().__init__("db")
+            self.orig = _Orig(code, "message")
+
+    assert _is_unknown_column(_Wrapped(1054))
+    assert not _is_unknown_column(_Wrapped(1146))
+    assert not _is_unknown_column(ValueError("no orig"))
+
+
+def test_vendedores_exact_nit_comes_first_even_if_not_staff():
+    store = _seller_store()
+    row = _tercero("593126690", "CLIENTE CON NIT PARECIDO")
+    store.terceros[row["nitter"]] = row
+    client = _app(store, FakeJournalRepo(), FakeAuditRepo())
+
+    exact = client.get("/api/erp/vendedores?search=593126690", headers=_admin_headers())
+    partial = client.get("/api/erp/vendedores?search=5931266", headers=_admin_headers())
+
+    assert [r["nitter"] for r in exact.json()] == ["593126690"]
+    # without an exact match, staff still lead
+    assert [r["nitter"] for r in partial.json()] == ["59312669", "593126690"]

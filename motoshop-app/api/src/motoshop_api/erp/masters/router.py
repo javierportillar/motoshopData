@@ -19,7 +19,7 @@ import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 
 from motoshop_api.app_writes.repo import AuditRepo, FakeAuditRepo, get_audit_repo
-from motoshop_api.auth.deps import get_current_user
+from motoshop_api.auth.deps import get_current_user, require_role
 from motoshop_api.auth.users import User
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import require_erp_masters_write, require_erp_tenant
@@ -191,6 +191,23 @@ def list_terceros(
 ) -> list[dict]:
     """List third parties (MW-5: reads are open to all tenant roles)."""
     return repo.list(search=search, limit=limit, offset=offset)
+
+
+@router.get("/vendedores")
+def list_vendedores(
+    search: str = "",
+    limit: int = 20,
+    tenant: Tenant = Depends(require_erp_tenant),
+    admin: User = Depends(require_role("admin")),
+    repo: FakeTercerosRepo | RealTercerosRepo = Depends(get_terceros_repo),
+) -> list[dict]:
+    """Terceros an app user can be linked to as POS seller (user admin).
+
+    Without ``search``: the business' SgHermes sellers and employees. With
+    it: any tercero whose NIT or name contains the text, staff first. Served
+    by the business' own PC, so each business lists its own terceros.
+    """
+    return repo.sellers(search=search.strip()[:60], limit=limit)
 
 
 @router.get("/terceros/{id}")
