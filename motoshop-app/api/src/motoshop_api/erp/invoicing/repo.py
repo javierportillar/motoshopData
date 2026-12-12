@@ -95,6 +95,21 @@ LEGACY_CASH_FORMS = frozenset({"F01", "F08", "CASH", "EFECTIVO"})
 LEGACY_CREDIT_FORMS = frozenset({"F10", "CREDIT", "CREDITO", "CRÉDITO"})
 
 
+def seller_name(row: dict) -> str:
+    """The seller's name as SgHermes writes it in ``facventas.venfven``.
+
+    SgHermes copies ``terceros.nomcom`` verbatim (inner double spaces kept:
+    'FRANCISCO  JAVIER PORTILLA ERAZO'); companies fall back to ``razsoc``
+    and people without nomcom to their name parts.
+    """
+    for key in ("nomcom", "razsoc", "nombre"):
+        value = str(row.get(key) or "").strip()
+        if value:
+            return value
+    parts = (str(row.get(key) or "").strip() for key in ("nomter", "nomter2", "apeter", "apeter2"))
+    return " ".join(part for part in parts if part)
+
+
 def legacy_debit_account(codpag: str | None) -> str:
     """PUC account that receives the debit for a payment form.
 
@@ -173,6 +188,13 @@ class FakeInvoiceStore:
         self.sellers: dict[str, dict] = {
             "VEN01": {"nitvend": "VEN01", "nombre": "MOTOSHOP CALI"},
             "900123456": {"nitvend": "900123456", "nombre": "MOTOSHOP CALI"},
+            # Employees who sell (SgHermes writes their nomcom in venfven).
+            "1116274616": {
+                "nitter": "1116274616",
+                "nomcom": "KAROL NATALIA BURGOS BUSTOS",
+                "inater": "NO",
+            },
+            "55555555": {"nitter": "55555555", "nomcom": "VENDEDOR RETIRADO", "inater": "SI"},
         }
         self.formapago: dict[str, dict] = {
             "F01": {"codpag": "F01", "forpag": "EFECTIVO"},
@@ -429,8 +451,11 @@ class _BaseInvoicesRepo:
             except InactiveMasterError:
                 raise
 
-        if body.nitvend not in self.store.sellers:
+        seller = self.store.sellers.get(body.nitvend)
+        if seller is None:
             fields["nitvend"] = "El vendedor no existe"
+        elif str(seller.get("inater") or "NO").strip().upper() == "SI":
+            fields["nitvend"] = "El vendedor está inactivo en SgHermes"
 
         lines: list[dict] = []
         for index, line in enumerate(body.lines):
@@ -479,7 +504,11 @@ class _BaseInvoicesRepo:
         if fields:
             raise LegacyValidationError(fields)
 
-        return {"totals": totals, "lines": lines}
+        return {
+            "totals": totals,
+            "lines": lines,
+            "seller_name": seller_name(seller or {}),
+        }
 
     # ─── persistence (φ3) ─────────────────────────────────────────
 
@@ -526,6 +555,11 @@ class _BaseInvoicesRepo:
         # payment's form ("01" when the sale has no payment rows).
         header_pag = str(body.payments[0].codpag if body.payments else "01")[:4]
         now_dt = datetime.now()
+        # SgHermes keeps the seller's NIT and name in the header and the
+        # operator's NIT in every row's codemp; empty venfven made the sale show
+        # "(sin asignar)" in SgHermes and Movimientos.
+        seller_label = (body.venfven or computed.get("seller_name") or "").strip()[:120]
+        operator_nit = (body.codemp or "").strip()[:15] or LEGACY_OPERATOR_NIT
 
         header = {
             "numfven": number,
@@ -536,6 +570,7 @@ class _BaseInvoicesRepo:
             "nitter": body.nitter,
             "clifven": (body.nomclien or "")[:120],
             "nitvend": body.nitvend or "",
+            "venfven": seller_label,
             "codcaj": caja_code,
             "nomuso": "",
             "obsfven": body.obsfven or "",
@@ -545,7 +580,7 @@ class _BaseInvoicesRepo:
             "totipo": totals["totipo"],
             "totfven": totals["totfven"],
             "estfven": "B",
-            "codemp": LEGACY_OPERATOR_NIT,
+            "codemp": operator_nit,
             "empcod": "",
             "estfele": "N",
             "codpag": header_pag,
@@ -623,7 +658,7 @@ class _BaseInvoicesRepo:
                 "numpag": (payment.referencia or "")[:NUMPAG_MAX_LEN],
                 "soldeb": ZERO,
                 "solcre": payment.amount,
-                "codemp": LEGACY_OPERATOR_NIT,
+                "codemp": operator_nit,
                 "codcaj": caja_code,
                 "estado": "B",
             }
@@ -679,7 +714,7 @@ class _BaseInvoicesRepo:
                 "valhab": credit_value,
                 "fecdoc": now_dt,
                 "nitter": body.nitter,
-                "codemp": LEGACY_OPERATOR_NIT,
+                "codemp": operator_nit,
                 "empcod": "",
                 "estcue": "B",
             }

@@ -29,6 +29,7 @@ from __future__ import annotations
 import datetime
 import logging
 import re
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -38,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam
 
 from motoshop_api.auth.deps import get_current_user
-from motoshop_api.auth.users import User, get_user_by_username
+from motoshop_api.auth.users import User, cashier_label
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant
 from motoshop_api.erp.invoicing.repo import (
@@ -47,6 +48,7 @@ from motoshop_api.erp.invoicing.repo import (
     FakeInvoicesRepo,
     RealInvoicesRepo,
     get_invoices_repo,
+    seller_name,
 )
 from motoshop_api.erp.invoicing.schemas import (
     InvoiceCreate,
@@ -162,11 +164,7 @@ def _sku_of(item: PosSaleItem) -> str:
 
 def _cashier_label(actor: Any) -> str:
     """Resolve stored login ids to the current human-readable cashier name."""
-    value = str(actor or "").strip() or "Cajero"
-    user = get_user_by_username(value)
-    if user and user.display_name.strip():
-        return user.display_name.strip()
-    return value
+    return cashier_label(actor)
 
 
 def _name_of(item: PosSaleItem) -> str:
@@ -229,7 +227,13 @@ def _resolve_client_nit(
 
 
 def _to_invoice(
-    sale: PosSaleCreate, *, nitvend: str, codcaj: str, repo: Any = None
+    sale: PosSaleCreate,
+    *,
+    nitvend: str,
+    codcaj: str,
+    repo: Any = None,
+    venfven: str | None = None,
+    codemp: str | None = None,
 ) -> InvoiceCreate:
     """Map the POS payload onto the invoice contract."""
     lines = [
@@ -264,6 +268,8 @@ def _to_invoice(
         nitter=resolved_nit,
         nomclien=(sale.customer.name or "").strip()[:120] or None,
         nitvend=nitvend,
+        venfven=venfven,
+        codemp=codemp,
         codcaj=codcaj,
         obsfven=sale.notes,
         lines=lines,
@@ -273,7 +279,8 @@ def _to_invoice(
 
 
 def _resolve_seller(repo: Any) -> str:
-    """The seller NIT: the company's own NIT (``terceros.emppro = 'SI'``)."""
+    """The company's own NIT (``terceros.emppro = 'SI'``): the seller when the
+    user has no SgHermes NIT and the business allows it."""
     store = getattr(repo, "store", None)
     resolver = getattr(store, "company_nit", None)
     if callable(resolver):
@@ -281,6 +288,60 @@ def _resolve_seller(repo: Any) -> str:
         if nit:
             return str(nit)
     return DEFAULT_CLIENT_NIT
+
+
+@dataclass(frozen=True)
+class PosSeller:
+    """Who sold, as SgHermes stores it in ``facventas``."""
+
+    nitvend: str
+    venfven: str | None = None
+    codemp: str | None = None
+
+
+def _seller_error(code: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=HTTP_422,
+        detail={"message": message, "code": code, "fields": {"nitvend": message}},
+    )
+
+
+def _resolve_pos_seller(repo: Any, user: User, tenant: Tenant) -> PosSeller:
+    """The seller of a POS sale, taken from the signed-in user, never the body.
+
+    SgHermes writes the seller's NIT in ``nitvend``, the seller's ``nomcom`` in
+    ``venfven`` and the operator's NIT in ``codemp``. With the user's SgHermes
+    NIT for this business, all three are that third party. Without it, a
+    business that always invoices with a seller (``vendedor_obligatorio``)
+    rejects the sale; the others keep the company as the seller.
+    """
+    linked = user.hermes_nit(tenant.id)
+    if not linked:
+        if tenant.erp.vendedor_obligatorio:
+            raise _seller_error(
+                "pos_seller_required",
+                f"Tu usuario no tiene NIT de vendedor de SgHermes para {tenant.nombre}. "
+                "Pide a un administrador que lo agregue en Administración de usuarios "
+                "antes de facturar.",
+            )
+        return PosSeller(nitvend=_resolve_seller(repo))
+
+    sellers = getattr(getattr(repo, "store", None), "sellers", None)
+    row = sellers.get(linked) if sellers is not None else None
+    if row is None:
+        raise _seller_error(
+            "pos_seller_not_found",
+            f"Tu usuario está vinculado al NIT {linked}, que no existe en los terceros "
+            f"de SgHermes de {tenant.nombre}. Pide a un administrador que lo corrija "
+            "en Administración de usuarios.",
+        )
+    if str(row.get("inater") or "NO").strip().upper() == "SI":
+        raise _seller_error(
+            "pos_seller_inactive",
+            f"El tercero {linked} vinculado a tu usuario está inactivo en SgHermes de "
+            f"{tenant.nombre}. Pide a un administrador que lo revise.",
+        )
+    return PosSeller(nitvend=linked, venfven=seller_name(row) or None, codemp=linked)
 
 
 @router.post("/sales", status_code=201)
@@ -312,9 +373,14 @@ def create_pos_sale(
     # cuando el payload trae el placeholder "01"/vacío (ver invoicing/repo.py).
     raw_caja = str(getattr(tenant.erp, "caja", "01") or "01").strip()
     codcaj = LEGACY_CASH_REGISTER if raw_caja in ("", "01") else raw_caja[:4]
+    # The body's `cashier` is display text only: the seller comes from the
+    # authenticated user so a client cannot sell on someone else's name.
+    seller = _resolve_pos_seller(repo, user, tenant)
     invoice = _to_invoice(
         sale,
-        nitvend=_resolve_seller(repo),
+        nitvend=seller.nitvend,
+        venfven=seller.venfven,
+        codemp=seller.codemp,
         codcaj=codcaj,
         repo=repo,
     )

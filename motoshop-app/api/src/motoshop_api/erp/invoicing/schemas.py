@@ -89,7 +89,13 @@ class InvoiceCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     nitter: LegacyText = Field(min_length=1, max_length=15)
-    nitvend: LegacyText = Field(min_length=1, max_length=13)  # seller (venfven)
+    nitvend: LegacyText = Field(min_length=1, max_length=15)  # seller NIT
+    #: The seller's name (``facventas.venfven``). Omitted, the server writes
+    #: the seller's ``terceros.nomcom``, as SgHermes does.
+    venfven: LegacyText | None = Field(default=None, max_length=120)
+    #: The operator NIT (``facventas/detapago/detcuentas.codemp``). Omitted,
+    #: the legacy MasVital operator constant is kept.
+    codemp: LegacyText | None = Field(default=None, max_length=15)
     #: The client's name (legacy ``facventas.clifven``) - optional.
     nomclien: LegacyText | None = Field(default=None, max_length=120)
     codcaj: LegacyText = Field(default="01", min_length=1, max_length=3)

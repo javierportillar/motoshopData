@@ -1223,7 +1223,7 @@ class DuckDBMetricsRepo:
             return None
         try:
             with self._abrir_conexion_mysql() as conn:
-                return fetch_mysql_day_bundle(conn, date_str)
+                return fetch_mysql_day_bundle(conn, date_str, tenant=self._tenant)
         except Exception as exc:
             logger.warning("Lectura en vivo MySQL (%s) no disponible: %s", date_str, type(exc).__name__)
             return None

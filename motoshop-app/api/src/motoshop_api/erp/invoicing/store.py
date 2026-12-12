@@ -115,16 +115,20 @@ class RealInvoiceStore:
         return dict(row._mapping) if row is not None else None
 
     def find_seller(self, nitvend: str) -> dict | None:
-        """The seller (the company) - legacy parity: the company is a third
-        party with ``emppro = 'SI'`` (the legacy SofP_CreaLatam1 read the
-        seller's NIT from there; there is no ``venfven`` table)."""
+        """The seller third party (``facventas.nitvend``).
+
+        SgHermes stores the NIT of whoever sold (an employee in MotoShop, the
+        company when nobody is picked) and copies that third party's
+        ``nomcom`` into ``facventas.venfven`` - a column, not a table. Any
+        existing third party qualifies; ``_validate`` rejects inactive ones.
+        """
         from sqlalchemy import text
 
         with self._read_engine().connect() as conn:
             row = conn.execute(
                 text(
-                    "SELECT nitter, nomter FROM terceros "
-                    "WHERE nitter = :n AND emppro = 'SI' LIMIT 1"
+                    "SELECT nitter, nomcom, razsoc, nomter, nomter2, apeter, apeter2, "
+                    "inater, emppro FROM terceros WHERE nitter = :n LIMIT 1"
                 ),
                 {"n": str(nitvend)},
             ).fetchone()

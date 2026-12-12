@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import bindparam, text
 
+from motoshop_api.auth.users import cashier_label
 from motoshop_api.config import settings
 
 logger = logging.getLogger(__name__)
@@ -171,8 +172,10 @@ def fetch_mysql_daily_totals(
     return out
 
 
-def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
-    """Lee cabeceras, líneas y pagos del día desde MySQL."""
+def fetch_mysql_day_bundle(
+    conn: Any, date_str: str, *, tenant: str | None = None
+) -> dict[str, Any]:
+    """Lee cabeceras, líneas, pagos y cajeros POS del día desde MySQL."""
     inicio, fin = _rango_dia(date_str)
     sql_headers = text(
         """
@@ -305,7 +308,70 @@ def fetch_mysql_day_bundle(conn: Any, date_str: str) -> dict[str, Any]:
             # readable, but surface the missing return source in the logs.
             logger.warning("No se pudieron leer las devoluciones POS del día: %s", type(exc).__name__)
 
-    return {"headers": raw_headers, "details": details, "payments": payments, "returns": returns}
+    cajeros = _fetch_pos_cashiers(conn, numeros, clases, tenant) if numeros and clases else {}
+    return {
+        "headers": raw_headers,
+        "details": details,
+        "payments": payments,
+        "returns": returns,
+        "cajeros": cajeros,
+    }
+
+
+def _fetch_pos_cashiers(
+    conn: Any, numeros: list[str], clases: list[str], tenant: str | None
+) -> dict[tuple[str, str], str]:
+    """Login of the cashier of each POS web invoice, from ``app_doc_journal``.
+
+    Until 2026-12-12 the POS left ``facventas.venfven`` empty, so those sales
+    showed "(sin asignar)"; the journal still knows who charged them. Degrades
+    to no names when the table or the grant is missing.
+    """
+    docnums = sorted({int(n) for n in numeros if n.isdigit()})
+    if not docnums:
+        return {}
+    filtro_tenant = "AND tenant = :tenant" if tenant else ""
+    sql = text(
+        f"""
+        SELECT codclas, docnum, actor
+        FROM app_doc_journal
+        WHERE status = 'COMMITTED'
+          AND COALESCE(doc_type, '') <> 'anulacion_documento'
+          AND codclas IN :clases
+          AND docnum IN :docnums
+          {filtro_tenant}
+        ORDER BY id ASC
+        """
+    ).bindparams(
+        bindparam("clases", expanding=True),
+        bindparam("docnums", expanding=True),
+    )
+    params: dict[str, Any] = {"clases": clases, "docnums": docnums}
+    if tenant:
+        params["tenant"] = tenant
+    cajeros: dict[tuple[str, str], str] = {}
+    try:
+        for r in conn.execute(sql, params):
+            row = dict(r._mapping)
+            key = (_texto(row.get("docnum")), _texto(row.get("codclas")))
+            actor = _texto(row.get("actor"))
+            if actor and key not in cajeros:
+                cajeros[key] = actor
+    except Exception as exc:
+        logger.warning("No se pudo leer el cajero de las ventas POS: %s", type(exc).__name__)
+        return {}
+    return cajeros
+
+
+def _vendedor_de(h: dict[str, Any], cajeros: dict[tuple[str, str], str]) -> str:
+    """The invoice's seller name: ``venfven``, else the POS cashier, else none."""
+    nombre = _texto(h.get("venfven"))
+    if nombre:
+        return nombre
+    actor = cajeros.get((_texto(h.get("numfven")), _texto(h.get("codclas"))))
+    if actor:
+        return cashier_label(actor)
+    return "(sin asignar)"
 
 
 def _payments_map_from_bundle(
@@ -462,7 +528,7 @@ def build_live_day_invoices(
                 "prefijo": _texto(h.get("prefven")) or None,
                 "hora": _hora_de_ts(h.get("fecfven")),
                 "cliente": _texto(h.get("clifven"), "Consumidor final"),
-                "vendedor": _texto(h.get("venfven"), "(sin asignar)"),
+                "vendedor": _vendedor_de(h, bundle.get("cajeros") or {}),
                 "cod_formapago": cod_fp,
                 "nombre_formapago": formapago_label_fn(cod_fp),
                 "subtotal": round(float(h.get("subfven") or 0), 2),
@@ -535,7 +601,7 @@ def build_live_day_detail(
         )
     totals_por_factura: list[float] = []
     por_hora: dict[int, list[float]] = {}
-    vendedores_agg: dict[tuple[str, str | None], dict[str, Any]] = {}
+    vendedores_agg: dict[str, dict[str, Any]] = {}
 
     for h in headers:
         num_doc = _texto(h.get("numfven"))
@@ -557,18 +623,25 @@ def build_live_day_detail(
         if hora_int is not None:
             por_hora.setdefault(hora_int, []).append(tv)
 
-        vend_nombre = _texto(h.get("venfven"), "(sin asignar)")
+        # One row per name: the same cashier appears with the company NIT on
+        # the POS sales saved before 2026-12-12 and with her own afterwards,
+        # and every "(sin asignar)" belongs together. The row keeps the NIT
+        # of an invoice that really carries the seller (venfven filled).
+        vend_nombre = _vendedor_de(h, bundle.get("cajeros") or {})
         vend_nit = _texto(h.get("nitvend")) or None
-        vk = (vend_nombre, vend_nit)
-        if vk not in vendedores_agg:
-            vendedores_agg[vk] = {
+        entry = vendedores_agg.setdefault(
+            vend_nombre,
+            {
                 "nombre_vendedor": vend_nombre,
                 "nit_vendedor": vend_nit,
                 "total_ventas": 0.0,
                 "num_facturas": 0,
-            }
-        vendedores_agg[vk]["total_ventas"] += tv
-        vendedores_agg[vk]["num_facturas"] += 1
+            },
+        )
+        if vend_nit and (entry["nit_vendedor"] is None or _texto(h.get("venfven"))):
+            entry["nit_vendedor"] = vend_nit
+        entry["total_ventas"] += tv
+        entry["num_facturas"] += 1
 
     total_ventas = round(sum(totals_por_factura), 2)
     total_facturas = len(headers)
@@ -844,7 +917,7 @@ def build_live_cash_closure(
                 "prefijo": _texto(h.get("prefven")) or None,
                 "hora": _hora_de_ts(h.get("fecfven")),
                 "cliente": _texto(h.get("clifven"), "Consumidor final"),
-                "vendedor": _texto(h.get("venfven"), "(sin asignar)"),
+                "vendedor": _vendedor_de(h, bundle.get("cajeros") or {}),
                 "cod_formapago": cod_fp,
                 "nombre_formapago": nombre_fp,
                 "total": total_inv,
