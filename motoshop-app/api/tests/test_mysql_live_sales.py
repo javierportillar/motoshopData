@@ -349,3 +349,130 @@ def test_router_bypassea_cache_solo_para_ventana_en_vivo(tmp_path: Path) -> None
     finally:
         repo_mod.close_all_shared_connections()
         mysql_engine.dispose()
+
+
+def _mysql_con_ventas_pos(dia: date):
+    """MasVital-like day: old POS sale without venfven, new POS sale with the
+    real seller, and a SgHermes sale without seller."""
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    ts = f"{dia.isoformat()} 09:30:00"
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE facventas (numfven TEXT, codclas TEXT, prefven TEXT, fecfven TEXT, "
+            "nitter TEXT, clifven TEXT, nitvend TEXT, venfven TEXT, codpag TEXT, subfven REAL, "
+            "totdct REAL, totiva REAL, totfven REAL, estfven TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE detfventas (numfven TEXT, codclas TEXT, codprod TEXT, nomdet TEXT, "
+            "candet REAL, valuni REAL, dctpes REAL, ivapes REAL, totdet REAL, cosprod REAL, "
+            "numite INTEGER, codbod TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE detapago (numnum TEXT, codclas TEXT, numite INTEGER, fecdoc TEXT, "
+            "codpag TEXT, valpag REAL, numpag TEXT, estado TEXT)"
+        ))
+        conn.execute(text("CREATE TABLE formapago (codpag TEXT, forpag TEXT)"))
+        conn.execute(text(
+            "CREATE TABLE app_doc_journal (id INTEGER PRIMARY KEY, codclas TEXT, docnum INTEGER, "
+            "status TEXT, doc_type TEXT, tenant TEXT, actor TEXT)"
+        ))
+        conn.execute(
+            text(
+                """
+                INSERT INTO facventas VALUES
+                ('4899', 'S15', 'FVP', :ts, '222222222', 'CF', '1151970853', '', 'F01', 20000, 0, 0, 20000, 'B'),
+                ('4900', 'S15', 'FVP', :ts, '222222222', 'CF', '59312669', 'KAROLINA MOSQUERA CABRERA', 'F01', 15000, 0, 0, 15000, 'B'),
+                ('4901', 'S15', 'FVP', :ts, '222222222', 'CF', '', '', 'F01', 5000, 0, 0, 5000, 'B'),
+                ('4902', 'S15', 'FVP', :ts, '222222222', 'CF', '', ' ', 'F01', 1000, 0, 0, 1000, 'B')
+                """
+            ),
+            {"ts": ts},
+        )
+        conn.execute(text(
+            """
+            INSERT INTO app_doc_journal (codclas, docnum, status, doc_type, tenant, actor) VALUES
+            ('S15', 4899, 'COMMITTED', 'invoice', 'masvital', 'karolina'),
+            ('S15', 4900, 'COMMITTED', 'invoice', 'masvital', 'karolina'),
+            ('S15', 4901, 'COMMITTED', 'invoice', 'motoshop', 'intruso'),
+            ('S15', 4902, 'FAILED', 'invoice', 'masvital', 'karolina')
+            """
+        ))
+    return engine
+
+
+def test_ventas_pos_sin_venfven_muestran_el_cajero_del_journal() -> None:
+    from motoshop_api.auth.users import User, _users_cache
+    from motoshop_api.metrics.mysql_live_sales import (
+        build_live_cash_closure,
+        build_live_day_detail,
+        build_live_day_invoices,
+        fetch_mysql_day_bundle,
+    )
+
+    dia = date(2026, 12, 12)
+    _users_cache["karolina"] = User(
+        username="karolina",
+        display_name="KAROLINA MOSQUERA CABRERA",
+        hashed_password="x",
+        email="",
+        role="vendedor",
+    )
+    try:
+        with _mysql_con_ventas_pos(dia).connect() as conn:
+            bundle = fetch_mysql_day_bundle(conn, dia.isoformat(), tenant="masvital")
+
+        # Only COMMITTED rows of this business name a cashier.
+        assert bundle["cajeros"] == {("4899", "S15"): "karolina", ("4900", "S15"): "karolina"}
+
+        def label(code: str) -> str:
+            return code
+
+        detail = build_live_day_detail(
+            dia.isoformat(), bundle, {}, {}, [], label, lambda _p: "und"
+        )
+        vendedores = {v["nombre_vendedor"]: v for v in detail["vendedores_top"]}
+        assert set(vendedores) == {"KAROLINA MOSQUERA CABRERA", "(sin asignar)"}
+        karolina = vendedores["KAROLINA MOSQUERA CABRERA"]
+        assert karolina["num_facturas"] == 2
+        assert karolina["total_ventas"] == 35000.0
+        # The row keeps the NIT of the invoice that really carries the seller.
+        assert karolina["nit_vendedor"] == "59312669"
+        # Every sale without a seller lands in one row, not one per NIT.
+        assert vendedores["(sin asignar)"]["num_facturas"] == 2
+
+        invoices = build_live_day_invoices(
+            dia.isoformat(), bundle, {}, label, lambda _c, _l: False
+        )
+        by_doc = {inv["num_documento"]: inv["vendedor"] for inv in invoices["invoices"]}
+        assert by_doc == {
+            "4899": "KAROLINA MOSQUERA CABRERA",
+            "4900": "KAROLINA MOSQUERA CABRERA",
+            "4901": "(sin asignar)",
+            "4902": "(sin asignar)",
+        }
+
+        closure = build_live_cash_closure(dia.isoformat(), bundle, label, lambda _c, _l: False)
+        assert {f["num_documento"]: f["vendedor"] for f in closure["facturas"]}["4899"] == (
+            "KAROLINA MOSQUERA CABRERA"
+        )
+    finally:
+        _users_cache.pop("karolina", None)
+
+
+def test_sin_tabla_journal_las_ventas_quedan_sin_asignar() -> None:
+    from motoshop_api.metrics.mysql_live_sales import build_live_day_detail, fetch_mysql_day_bundle
+
+    dia = date(2026, 12, 12)
+    engine = _mysql_con_ventas_pos(dia)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE app_doc_journal"))
+    with engine.connect() as conn:
+        bundle = fetch_mysql_day_bundle(conn, dia.isoformat(), tenant="masvital")
+    assert bundle["cajeros"] == {}
+    detail = build_live_day_detail(
+        dia.isoformat(), bundle, {}, {}, [], lambda c: c, lambda _p: "und"
+    )
+    nombres = {v["nombre_vendedor"] for v in detail["vendedores_top"]}
+    assert nombres == {"KAROLINA MOSQUERA CABRERA", "(sin asignar)"}

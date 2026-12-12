@@ -6,7 +6,12 @@ import re
 
 from pydantic import BaseModel, Field, field_validator
 
-from motoshop_api.users.service import VALID_ROLES, validate_modules, validate_tenants
+from motoshop_api.users.service import (
+    VALID_ROLES,
+    validate_hermes_nits,
+    validate_modules,
+    validate_tenants,
+)
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,64}$")
 
@@ -19,6 +24,10 @@ class UserCreate(BaseModel):
     role: str
     tenants_allowed: list[str] = Field(..., min_length=1)
     allowed_modules: list[str] = Field(default_factory=list)
+    hermes_nits: dict[str, str] = Field(
+        default_factory=dict,
+        description="NIT de SgHermes (terceros.nitter) con el que vende en cada negocio",
+    )
     migrate_legacy: bool = Field(
         default=False,
         description="Explicitly replace a users.yaml identity with a managed Supabase row",
@@ -54,6 +63,11 @@ class UserCreate(BaseModel):
     def validar_modulos(cls, v: list[str]) -> list[str]:
         return validate_modules(v)
 
+    @field_validator("hermes_nits")
+    @classmethod
+    def validar_hermes_nits(cls, v: dict[str, str]) -> dict[str, str]:
+        return validate_hermes_nits(v)
+
 
 class UserUpdate(BaseModel):
     """Edición parcial. Sólo los campos presentes se modifican."""
@@ -65,11 +79,17 @@ class UserUpdate(BaseModel):
     tenants_allowed: list[str] | None = None
     allowed_modules: list[str] | None = None
     active: bool | None = None
+    hermes_nits: dict[str, str] | None = None
 
     @field_validator("display_name")
     @classmethod
     def validar_display_name(cls, v: str | None) -> str | None:
         return v.strip() if v is not None else None
+
+    @field_validator("hermes_nits")
+    @classmethod
+    def validar_hermes_nits(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        return validate_hermes_nits(v) if v is not None else None
 
     @field_validator("role")
     @classmethod
@@ -97,6 +117,7 @@ class UserPublic(BaseModel):
     tenants_allowed: list[str]
     allowed_modules: list[str]
     active: bool
+    hermes_nits: dict[str, str] = Field(default_factory=dict)
     source: str
     manageable: bool
     created_by: str | None = None

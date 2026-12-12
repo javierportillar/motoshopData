@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from threading import Lock
 from time import monotonic
 
@@ -89,6 +90,45 @@ def validate_tenants(tenant_ids: list[str]) -> list[str]:
     return list(dict.fromkeys(tenant_ids))
 
 
+_HERMES_NIT_RE = re.compile(r"^[0-9A-Za-z]{3,15}$")
+
+
+def validate_hermes_nits(nits: dict[str, str]) -> dict[str, str]:
+    """Validate the per-tenant SgHermes seller NITs set by an administrator.
+
+    Keys are configured tenants; values are a ``terceros.nitter`` (up to 15
+    chars, without the check digit). An empty value removes the link.
+    """
+    known = set(get_all_tenants())
+    unknown = sorted(set(nits) - known)
+    if unknown:
+        raise ValueError(f"tenant(s) inválido(s) en hermes_nits: {', '.join(unknown)}")
+    cleaned: dict[str, str] = {}
+    for tenant_id, raw in nits.items():
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        if not _HERMES_NIT_RE.match(value):
+            raise ValueError(
+                f"NIT de SgHermes inválido para {tenant_id}: solo letras y números "
+                "(3 a 15), sin puntos ni dígito de verificación"
+            )
+        cleaned[tenant_id] = value
+    return cleaned
+
+
+def stored_hermes_nits(row: dict) -> dict[str, str]:
+    """Read ``app_users.hermes_nits`` tolerating rows from before the column."""
+    raw = row.get("hermes_nits")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(tenant_id): str(value).strip()
+        for tenant_id, value in raw.items()
+        if str(value or "").strip()
+    }
+
+
 def row_to_user(row: dict) -> User:
     """Construye un User de dominio desde una fila de app_users."""
     return User(
@@ -101,6 +141,7 @@ def row_to_user(row: dict) -> User:
         allowed_modules=list(row.get("allowed_modules") or []),
         active=bool(row.get("active", True)),
         source="supabase",
+        hermes_nits=stored_hermes_nits(row),
     )
 
 
@@ -114,6 +155,7 @@ def public_view(row: dict) -> dict:
         "tenants_allowed": list(row.get("tenants_allowed") or []),
         "allowed_modules": list(row.get("allowed_modules") or []),
         "active": bool(row.get("active", True)),
+        "hermes_nits": stored_hermes_nits(row),
         "source": "supabase",
         "manageable": True,
         "created_by": row.get("created_by"),
@@ -132,6 +174,7 @@ def legacy_public_view(user: User) -> dict:
         "tenants_allowed": list(user.tenants_allowed),
         "allowed_modules": list(user.allowed_modules or []),
         "active": user.active,
+        "hermes_nits": dict(user.hermes_nits),
         "source": "legacy",
         "manageable": False,
         "created_by": None,

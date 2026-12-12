@@ -28,6 +28,7 @@ from motoshop_api.users.service import (
     count_active_admins,
     merge_public_users,
     public_view,
+    stored_hermes_nits,
     sync_users_from_supabase,
 )
 
@@ -88,6 +89,10 @@ def create_user(
             f"{admin.username}:legacy-migration" if migrating_legacy else admin.username
         ),
     }
+    # Only send the column when there is something to store, so creating users
+    # keeps working on a Supabase that has not run the hermes_nits migration.
+    if payload.hermes_nits:
+        row["hermes_nits"] = payload.hermes_nits
     created = supabase_repo.create_user(row)
     sync_users_from_supabase()
     return UserPublic(**public_view(created))
@@ -124,6 +129,10 @@ def update_user(
         patch["allowed_modules"] = payload.allowed_modules
     if payload.active is not None:
         patch["active"] = payload.active
+    # The edit form always sends the links; patch only a real change so editing
+    # other fields never touches the column (absent before its migration).
+    if payload.hermes_nits is not None and payload.hermes_nits != stored_hermes_nits(existing):
+        patch["hermes_nits"] = payload.hermes_nits
     if payload.password:
         patch["hashed_password"] = hash_password(payload.password)
 

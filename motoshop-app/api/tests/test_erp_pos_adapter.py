@@ -264,3 +264,91 @@ def test_default_and_legacy_consumidor_final_resolve_to_9_digit_tercero():
     )
     assert r2.status_code == 201, r2.text
     assert store.facventas[1]["nitter"] == "222222222"
+
+
+# ─── the seller is the signed-in user's SgHermes third party ────────────
+
+
+def _link_cashier(nit: str) -> None:
+    _users_cache["cajero1"].hermes_nits = {"motoshop": nit}
+
+
+def test_linked_user_is_written_as_seller_and_operator():
+    client, store, _journal = _client()
+    _link_cashier("1116274616")
+    # The body's cashier is display text: it can never pick the seller.
+    body = {**_BODY, "cashier": "PAOLA ANDREA OTEGA E"}
+    response = client.post("/api/pos/sales", json=body, headers=_headers())
+    assert response.status_code == 201, response.text
+
+    header = store.facventas[0]
+    assert header["nitvend"] == "1116274616"
+    assert header["venfven"] == "KAROL NATALIA BURGOS BUSTOS"
+    assert header["codemp"] == "1116274616"
+    assert {row["codemp"] for row in store.detapago} == {"1116274616"}
+    assert {row["codemp"] for row in store.detcuentas} == {"1116274616"}
+
+
+def test_unlinked_user_keeps_the_company_with_its_name():
+    client, store, _journal = _client()
+    response = client.post("/api/pos/sales", json=_BODY, headers=_headers())
+    assert response.status_code == 201, response.text
+
+    header = store.facventas[0]
+    assert header["nitvend"] == "900123456"
+    # Before 2026-12-12 venfven stayed empty and the sale read "(sin asignar)".
+    assert header["venfven"] == "MOTOSHOP CALI"
+    assert header["codemp"] == "59312669"
+
+
+def test_business_that_requires_a_seller_rejects_an_unlinked_user():
+    _tenants_cache["motoshop"].erp.vendedor_obligatorio = True
+    client, store, journal = _client()
+    response = client.post("/api/pos/sales", json=_BODY, headers=_headers())
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "pos_seller_required"
+    assert "Administración de usuarios" in detail["message"]
+    assert store.facventas == []
+    assert journal.entries == []
+
+
+def test_business_that_requires_a_seller_accepts_a_linked_user():
+    _tenants_cache["motoshop"].erp.vendedor_obligatorio = True
+    client, store, _journal = _client()
+    _link_cashier("1116274616")
+    response = client.post("/api/pos/sales", json=_BODY, headers=_headers())
+    assert response.status_code == 201, response.text
+    assert store.facventas[0]["nitvend"] == "1116274616"
+
+
+def test_link_to_a_missing_third_party_is_rejected_before_writing():
+    client, store, journal = _client()
+    _link_cashier("99999999")
+    response = client.post("/api/pos/sales", json=_BODY, headers=_headers())
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "pos_seller_not_found"
+    assert "99999999" in detail["message"]
+    assert store.facventas == []
+    assert journal.entries == []
+
+
+def test_link_to_an_inactive_third_party_is_rejected():
+    client, store, _journal = _client()
+    _link_cashier("55555555")
+    response = client.post("/api/pos/sales", json=_BODY, headers=_headers())
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "pos_seller_inactive"
+    assert store.facventas == []
+
+
+def test_link_of_another_business_does_not_apply():
+    client, store, _journal = _client()
+    _users_cache["cajero1"].hermes_nits = {"masvital": "1116274616"}
+    response = client.post("/api/pos/sales", json=_BODY, headers=_headers())
+    assert response.status_code == 201, response.text
+    assert store.facventas[0]["nitvend"] == "900123456"

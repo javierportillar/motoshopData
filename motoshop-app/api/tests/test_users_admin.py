@@ -150,6 +150,7 @@ def test_empty_supabase_table_still_lists_legacy_admin(
         "tenants_allowed": [],
         "allowed_modules": [],
         "active": True,
+        "hermes_nits": {},
         "source": "legacy",
         "manageable": False,
         "created_by": None,
@@ -292,3 +293,95 @@ def test_guard_blocks_deactivating_last_admin() -> None:
         users_router._guard_last_admin(existing, {"active": False}, actor="solo", username="solo")
     assert exc.value.status_code == 400
     _users_cache.clear()
+
+
+# ─── NIT de SgHermes por negocio (vendedor del POS) ─────────────────────
+
+
+def _crear_cajero(client, admin_token, **extra) -> dict:
+    resp = client.post(
+        "/api/admin/users",
+        json={
+            "username": "cajera1",
+            "password": "clave123",
+            "role": "vendedor",
+            "tenants_allowed": ["motoshop", "masvital"],
+            "allowed_modules": ["erp-invoicing"],
+            **extra,
+        },
+        headers=_admin_headers(admin_token),
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def test_create_stores_hermes_nits_per_tenant(client, admin_token, fake_store) -> None:
+    body = _crear_cajero(
+        client, admin_token, hermes_nits={"motoshop": " 1116274616 ", "masvital": ""}
+    )
+    # Blank values are dropped and spaces trimmed: an empty NIT means "no link".
+    assert body["hermes_nits"] == {"motoshop": "1116274616"}
+    assert fake_store.rows["cajera1"]["hermes_nits"] == {"motoshop": "1116274616"}
+    assert _users_cache["cajera1"].hermes_nit("motoshop") == "1116274616"
+    assert _users_cache["cajera1"].hermes_nit("masvital") == ""
+
+
+def test_create_without_hermes_nits_does_not_send_the_column(
+    client, admin_token, fake_store
+) -> None:
+    body = _crear_cajero(client, admin_token)
+    # Creating users must keep working on a Supabase without the migration.
+    assert "hermes_nits" not in fake_store.rows["cajera1"]
+    assert body["hermes_nits"] == {}
+
+
+def test_hermes_nits_rejects_unknown_tenant_and_check_digit(
+    client, admin_token, fake_store
+) -> None:
+    for nits in ({"otro": "1116274616"}, {"motoshop": "1085320887-9"}):
+        resp = client.post(
+            "/api/admin/users",
+            json={
+                "username": "cajera2",
+                "password": "clave123",
+                "role": "vendedor",
+                "tenants_allowed": ["motoshop"],
+                "hermes_nits": nits,
+            },
+            headers=_admin_headers(admin_token),
+        )
+        assert resp.status_code == 422, resp.text
+    assert "cajera2" not in fake_store.rows
+
+
+def test_update_patches_hermes_nits_only_when_they_change(
+    client, admin_token, fake_store
+) -> None:
+    _crear_cajero(client, admin_token)
+    patches: list[dict] = []
+    original_update = fake_store.update_user
+
+    def spy(username: str, patch: dict) -> dict:
+        patches.append(dict(patch))
+        return original_update(username, patch)
+
+    supabase_repo.update_user = spy  # restored by monkeypatch teardown of fake_store
+
+    # The edit form sends the links on every save; unchanged = column untouched.
+    resp = client.patch(
+        "/api/admin/users/cajera1",
+        json={"display_name": "KAROL NATALIA BURGOS BUSTOS", "hermes_nits": {}},
+        headers=_admin_headers(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    assert "hermes_nits" not in patches[-1]
+
+    resp = client.patch(
+        "/api/admin/users/cajera1",
+        json={"hermes_nits": {"motoshop": "1116274616"}},
+        headers=_admin_headers(admin_token),
+    )
+    assert resp.status_code == 200, resp.text
+    assert patches[-1]["hermes_nits"] == {"motoshop": "1116274616"}
+    assert resp.json()["hermes_nits"] == {"motoshop": "1116274616"}
+    assert _users_cache["cajera1"].hermes_nit("motoshop") == "1116274616"

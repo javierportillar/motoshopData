@@ -11,6 +11,8 @@ tenants:
       enabled: true
       empresa: "E01"
       database: "motoshop2024"  # MYSQL_DATABASE de la PC MotoShop
+      # Toda venta POS lleva el vendedor real (NIT de SgHermes del usuario).
+      vendedor_obligatorio: true
     telegram_chat_id_gerente: null  # delivery uses TELEGRAM_CHAT_ID_MOTOSHOP
     enabled_features:
       - products

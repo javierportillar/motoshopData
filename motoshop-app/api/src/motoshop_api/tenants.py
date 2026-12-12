@@ -40,6 +40,11 @@ class TenantErpConfig(BaseModel):
     #: de su PC). Con ella cada nodo sabe de qué negocio son sus datos en vivo
     #: y no le sirve a otro negocio lo que hay en su base (erp.guards).
     database: str = ""
+    #: True cuando el negocio factura siempre con vendedor (MotoShop: 99,6 %
+    #: de sus facturas en SgHermes lo tienen). El POS rechaza la venta si el
+    #: usuario no tiene su NIT de SgHermes para este negocio, en vez de
+    #: dejarla a nombre de la empresa.
+    vendedor_obligatorio: bool = False
 
 
 class Tenant(BaseModel):
