@@ -292,8 +292,17 @@ try {
     # ── Publicar DuckDB a R2 (datos frescos + pipeline finalizado) ──
     Write-Log "Subiendo ${Tenant}_gold.duckdb + pipeline_runs.duckdb a R2..." "INFO"
     $env:TENANT = $Tenant
-    $result = & $python $uploadScript 2>&1
-    $uploadExitCode = $LASTEXITCODE
+    $uploadErrorActionPreference = $ErrorActionPreference
+    try {
+        # Windows PowerShell can promote native stderr to a terminating
+        # ErrorRecord when ErrorActionPreference=Stop, before output capture.
+        # Continue temporarily so the entire Python traceback is retained.
+        $ErrorActionPreference = "Continue"
+        $result = & $python $uploadScript 2>&1
+        $uploadExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $uploadErrorActionPreference
+    }
     if ($uploadExitCode -ne 0) {
         # Preserve the Python/botocore traceback. Logging only $result[-1] hid
         # the S3 error on the Windows refresh host, leaving production failures
