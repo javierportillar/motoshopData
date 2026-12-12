@@ -293,8 +293,18 @@ try {
     Write-Log "Subiendo ${Tenant}_gold.duckdb + pipeline_runs.duckdb a R2..." "INFO"
     $env:TENANT = $Tenant
     $result = & $python $uploadScript 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Upload a R2 falló: $($result[-1])"
+    $uploadExitCode = $LASTEXITCODE
+    if ($uploadExitCode -ne 0) {
+        # Preserve the Python/botocore traceback. Logging only $result[-1] hid
+        # the S3 error on the Windows refresh host, leaving production failures
+        # impossible to diagnose from /api/admin/etl/refresh/status.
+        $uploadDetails = ($result | ForEach-Object { $_.ToString() }) -join "`n"
+        $uploadDetails = $uploadDetails -replace '(?i)(password|token|secret|access[_-]?key|api[_-]?key)(\s*[:=]\s*)[^\s,;]+', '$1$2[REDACTED]'
+        $uploadDetails = $uploadDetails -replace '(?i)(https?://)[^/@\s]+:[^/@\s]+@', '$1[REDACTED]@'
+        if ($uploadDetails.Length -gt 12000) {
+            $uploadDetails = $uploadDetails.Substring($uploadDetails.Length - 12000)
+        }
+        throw "Upload a R2 falló (exit=$uploadExitCode):`n$uploadDetails"
     }
     Write-Log "Upload a R2 completado para $Tenant" "OK"
 
