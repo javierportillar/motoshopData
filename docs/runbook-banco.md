@@ -161,6 +161,11 @@ Chromium. El motor que lo maneja es **patchright** (extra `bank` del `pyproject.
   `BANK_MOTOR=playwright` fuerza el estándar (sólo para comparar).
 - **Verificación sin tocar el banco:** `GET /api/erp/bank/diagnostico` (con `X-Tenant`)
   devuelve `motor.efectivo` y las versiones instaladas. Debe decir `patchright`.
+- **Ventana:** Chrome corre *headed* pero siempre fuera del escritorio (`-32000`), con el
+  tamaño de una ventana maximizada en esa PC (mínimo 1366x728): nunca tapa la caja. La
+  página igual se ve «visible» (Playwright arranca Chrome con
+  `--disable-backgrounding-occluded-windows`). `BANK_VENTANA_LOGIN=visible` hace el login
+  en pantalla, sólo para diagnosticar un rechazo del banco.
 
 ### 2.3 Perfil del navegador: fuera del repo y con permisos `700`
 

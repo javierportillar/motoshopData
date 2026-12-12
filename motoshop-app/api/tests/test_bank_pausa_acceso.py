@@ -557,9 +557,26 @@ class _SesionConVentana(_SesionTibiaFalsa):
         super().enviar_login()
 
 
-def test_el_login_se_hace_con_la_ventana_en_pantalla_y_luego_se_oculta(
-    tmp_path: Path,
+def test_el_login_no_muestra_la_ventana_por_defecto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """El scraper trabaja por debajo: la ventana nunca tapa la caja."""
+    monkeypatch.delenv("BANK_VENTANA_LOGIN", raising=False)
+    _SesionConVentana.eventos = []
+    estado = _EstadoCompartido()
+    scraper = _scraper(tmp_path, estado, _SesionConVentana, reloj_pausa=_Reloj())
+
+    scraper.scrape(_config(tmp_path))
+
+    assert "mostrar" not in _SesionConVentana.eventos
+    assert _SesionConVentana.eventos[:3] == ["autenticacion", "enviar_login", "ocultar"]
+
+
+def test_con_bank_ventana_login_visible_el_login_se_hace_en_pantalla(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Modo diagnóstico: login en pantalla y la ventana se esconde al entrar."""
+    monkeypatch.setenv("BANK_VENTANA_LOGIN", "visible")
     _SesionConVentana.eventos = []
     estado = _EstadoCompartido()
     scraper = _scraper(tmp_path, estado, _SesionConVentana, reloj_pausa=_Reloj())
