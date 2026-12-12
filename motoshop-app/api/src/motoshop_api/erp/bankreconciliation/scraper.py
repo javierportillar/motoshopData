@@ -211,11 +211,55 @@ _SCRIPT_HUELLA_LOGIN = """() => ({
     ventana_x: screenX,
 })"""
 
-#: Ventana de lectura (tras el login): fuera del escritorio para no tapar la
-#: caja, y 1920 de ancho porque el ancho de la VENTANA decide el breakpoint
-#: del portal (a 1280 renderiza además la variante mobile y la tabla de
-#: movimientos sale duplicada => verificación "ambiguo").
-VENTANA_OCULTA = {"left": -32000, "top": -32000, "width": 1920, "height": 1080}
+#: La ventana del navegador vive SIEMPRE fuera del escritorio: el scraper
+#: trabaja por debajo y no tapa la caja. -32000 es donde Windows deja las
+#: ventanas minimizadas: fuera de cualquier monitor.
+VENTANA_FUERA_X = -32000
+#: Tamaño mínimo. El ancho de la VENTANA decide el breakpoint del portal: a
+#: 1280 renderiza además la variante mobile y la tabla de movimientos sale
+#: duplicada => "ambiguo". A 1366x728 (maximizada en las PC de caja) la lectura
+#: salió bien en los dos nodos el 2026-12-11.
+ANCHO_MINIMO_VENTANA = 1366
+ALTO_MINIMO_VENTANA = 728
+#: `BANK_VENTANA_LOGIN=visible` hace el login con la ventana maximizada en
+#: pantalla y la esconde al confirmar el ingreso. Sólo para diagnosticar un
+#: rechazo del banco: por defecto la ventana no se ve nunca. (El rechazo del
+#: 2026-12-11 no era la ventana sino Playwright: lo resolvió patchright.)
+ENV_VENTANA_LOGIN = "BANK_VENTANA_LOGIN"
+
+
+def _area_de_trabajo() -> tuple[int, int]:
+    """Ancho y alto del área de trabajo de la pantalla principal (sin barra de tareas)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            area = wintypes.RECT()
+            spi_getworkarea = 0x0030
+            if ctypes.windll.user32.SystemParametersInfoW(
+                spi_getworkarea, 0, ctypes.byref(area), 0
+            ):
+                return area.right - area.left, area.bottom - area.top
+        except Exception:
+            pass
+    return 1920, 1080
+
+
+def tamano_ventana() -> tuple[int, int]:
+    """El tamaño de una ventana maximizada en esta PC, con el mínimo del portal."""
+    ancho, alto = _area_de_trabajo()
+    return max(ancho, ANCHO_MINIMO_VENTANA), max(alto, ALTO_MINIMO_VENTANA)
+
+
+def ventana_oculta() -> dict[str, int]:
+    """Límites de la ventana fuera del escritorio (CDP `Browser.setWindowBounds`)."""
+    ancho, alto = tamano_ventana()
+    return {"left": VENTANA_FUERA_X, "top": VENTANA_FUERA_X, "width": ancho, "height": alto}
+
+
+def _login_en_pantalla() -> bool:
+    return os.environ.get(ENV_VENTANA_LOGIN, "").strip().lower() == "visible"
 
 
 def _pausa_humana(rango_s: tuple[float, float]) -> None:
@@ -1182,13 +1226,14 @@ class BankScraper:
             return ""
 
         def ingreso_confirmado() -> None:
-            # El banco ya respondió: la ventana deja de tapar la pantalla.
+            # Con el ingreso confirmado la ventana queda (o vuelve) fuera del
+            # escritorio, aunque Chrome la haya restaurado en pantalla.
             if hasattr(session, "ocultar_ventana"):
                 session.ocultar_ventana()
             if al_confirmar_ingreso is not None:
                 al_confirmar_ingreso()
 
-        if hasattr(session, "mostrar_ventana"):
+        if _login_en_pantalla() and hasattr(session, "mostrar_ventana"):
             session.mostrar_ventana()
         if traza is not None:
             traza.iniciar_paso("ir_a_autenticacion")
@@ -1710,7 +1755,7 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         ) from exc
 
     pagina = contexto.pages[0] if contexto.pages else contexto.new_page()
-    return PlaywrightPortalSession(
+    sesion = PlaywrightPortalSession(
         gestor=gestor,
         contexto=contexto,
         pagina=pagina,
@@ -1718,6 +1763,9 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         base_url=base,
         motor=motor,
     )
+    # Por si Chrome restauró la ventana en pantalla pese a los flags.
+    sesion.ocultar_ventana()
+    return sesion
 
 
 #: Hosts del portal (y de sus proveedores) a los que se permite **navegar**.
@@ -1836,6 +1884,13 @@ def _sanear_perfil_chrome(profile_dir: Path) -> None:
         if translate_cfg.get("enabled") is not False:
             translate_cfg["enabled"] = False
             changed = True
+        # Una ventana guardada como maximizada se restauraría en pantalla y
+        # taparía la caja: la posición la deciden los flags de arranque.
+        browser_cfg = raw.get("browser")
+        colocacion = browser_cfg.get("window_placement") if isinstance(browser_cfg, dict) else None
+        if isinstance(colocacion, dict) and colocacion.get("maximized") is not False:
+            colocacion["maximized"] = False
+            changed = True
         if changed:
             prefs_path.write_text(json.dumps(raw), encoding="utf-8")
     except Exception:
@@ -1857,24 +1912,22 @@ def _abrir_contexto(
     """
     profile_dir = config.profile_dir.expanduser()
     _sanear_perfil_chrome(profile_dir)
+    ancho, alto = tamano_ventana()
     argumentos = dict(
         user_data_dir=str(profile_dir),
         headless=_headless(),
         locale=os.environ.get(ENV_LOCALE, "es-CO"),
         timezone_id=os.environ.get(ENV_TIMEZONE, "America/Bogota"),
-        # Sin viewport emulado: la página mide lo que mide la ventana real.
-        # Con 1440x960 emulado dentro de una ventana de 1920x1080 escondida en
-        # -32000, la página veía una ventana más ancha que la pantalla y un
-        # `screenX` imposible; desde el 2026-12-11 Bancolombia responde «Debes
-        # esperar» a ese login aunque el mismo perfil entre a mano. El login se
-        # hace con la ventana maximizada en pantalla (`mostrar_ventana`) y, ya
-        # dentro, se esconde para leer (`ocultar_ventana`, ver VENTANA_OCULTA).
+        # Sin viewport emulado: la página mide lo que mide la ventana real, que
+        # tiene el tamaño de una maximizada en esta PC pero vive fuera del
+        # escritorio (ver VENTANA_FUERA_X): nunca se ve en la caja.
         no_viewport=True,
         ignore_default_args=["--enable-automation"],
         # El portal rebota headless (portal_no_disponible): corre *headed*.
         args=[
             "--disable-blink-features=AutomationControlled",
-            "--start-maximized",
+            f"--window-position={VENTANA_FUERA_X},{VENTANA_FUERA_X}",
+            f"--window-size={ancho},{alto}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-session-crashed-bubble",
@@ -1974,9 +2027,8 @@ class PlaywrightPortalSession:
     def mostrar_ventana(self) -> None:
         """Ventana real y maximizada en pantalla para el login.
 
-        El banco rechaza el login hecho desde una ventana fuera del escritorio
-        (`screenX` = -32000). Se ve unos segundos en la PC del nodo, sólo
-        cuando hay que iniciar sesión; una sesión tibia no la vuelve a mostrar.
+        Sólo con `BANK_VENTANA_LOGIN=visible` (diagnóstico): por defecto la
+        ventana nunca sale del área fuera del escritorio.
         """
         ventana = self._ventana()
         if ventana is None:
@@ -1998,13 +2050,13 @@ class PlaywrightPortalSession:
                 cdp.detach()
 
     def ocultar_ventana(self) -> None:
-        """Con el ingreso confirmado, saca la ventana del escritorio para leer."""
+        """Lleva la ventana fuera del escritorio, con el tamaño de una maximizada."""
         ventana = self._ventana()
         if ventana is None:
             return
         cdp, ventana_id, _limites = ventana
         try:
-            self._ajustar_ventana(cdp, ventana_id, {"windowState": "normal"}, VENTANA_OCULTA)
+            self._ajustar_ventana(cdp, ventana_id, {"windowState": "normal"}, ventana_oculta())
         except Exception:
             return
         finally:

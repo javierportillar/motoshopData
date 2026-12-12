@@ -494,8 +494,10 @@ def test_chrome_real_no_recibe_el_script_de_disfraz(tmp_path: Path) -> None:
     assert respaldo.chromium.contexto.scripts == [scraper_module._SCRIPT_SIN_AUTOMATIZACION]
 
 
-def test_chrome_abre_con_ventana_real_sin_viewport_emulado(tmp_path: Path) -> None:
-    """Sin 1440x960 emulado dentro de 1920x1080 ni ventana en -32000."""
+def test_chrome_abre_fuera_del_escritorio_sin_viewport_emulado(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """La ventana nunca se ve en la caja y la página mide la ventana real."""
 
     class _Contexto:
         pages: list[object] = []
@@ -518,14 +520,16 @@ def test_chrome_abre_con_ventana_real_sin_viewport_emulado(tmp_path: Path) -> No
         chromium = _Chromium()
 
     gestor = _Gestor()
+    monkeypatch.setattr(scraper_module, "_area_de_trabajo", lambda: (1366, 728))
     scraper_module._abrir_contexto(gestor, _config(tmp_path))
 
     kwargs = gestor.chromium.kwargs
     assert kwargs["no_viewport"] is True
     assert "viewport" not in kwargs
     args = kwargs["args"]
-    assert "--start-maximized" in args
-    assert not any(str(a).startswith(("--window-position", "--window-size")) for a in args)
+    assert "--start-maximized" not in args, "la ventana nunca se ve en la caja"
+    assert "--window-position=-32000,-32000" in args
+    assert "--window-size=1366,728" in args
 
 
 class _CdpFalso:
@@ -585,13 +589,30 @@ def test_mostrar_ventana_no_toca_una_ventana_ya_maximizada() -> None:
     assert cdp.enviados == []
 
 
-def test_ocultar_ventana_la_saca_del_escritorio_con_ancho_de_escritorio() -> None:
+def test_ocultar_ventana_la_saca_del_escritorio_con_tamano_de_maximizada(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scraper_module, "_area_de_trabajo", lambda: (1366, 728))
     sesion, cdp = _sesion_con_ventana("maximized")
 
     sesion.ocultar_ventana()
 
-    assert cdp.enviados == [{"windowState": "normal"}, scraper_module.VENTANA_OCULTA]
-    assert scraper_module.VENTANA_OCULTA["width"] >= 1920
+    assert cdp.enviados == [
+        {"windowState": "normal"},
+        {"left": -32000, "top": -32000, "width": 1366, "height": 728},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("area", "esperado"),
+    [((1366, 728), (1366, 728)), ((1920, 1040), (1920, 1040)), ((1280, 680), (1366, 728))],
+)
+def test_la_ventana_tiene_el_tamano_de_una_maximizada_con_minimo_del_portal(
+    monkeypatch: pytest.MonkeyPatch, area: tuple[int, int], esperado: tuple[int, int]
+) -> None:
+    """A 1280 de ancho el portal duplica la tabla (variante mobile): mínimo 1366."""
+    monkeypatch.setattr(scraper_module, "_area_de_trabajo", lambda: area)
+    assert scraper_module.tamano_ventana() == esperado
 
 
 def test_la_ventana_es_best_effort_sin_cdp() -> None:
