@@ -358,6 +358,23 @@ class HealthResponse(BaseModel):
     version: str
     env: str
     deployed_commit: str | None = None
+    #: Negocio cuya base SgHermes tiene esta PC (None = no se pudo determinar).
+    #: Permite verificar desde afuera que la guarda de nodo reconoce su base.
+    node_tenant: str | None = None
+
+
+def _node_tenant() -> str | None:
+    """Negocio de la base MySQL de este proceso; nunca rompe el /health."""
+    import os
+
+    if os.environ.get("RENDER"):
+        return None  # la nube no tiene SgHermes propio
+    try:
+        from motoshop_api.erp.guards import tenant_del_nodo
+
+        return tenant_del_nodo()
+    except Exception:  # noqa: BLE001 - el health no depende de tenants.yaml
+        return None
 
 
 @app.get("/health", response_model=HealthResponse, tags=["meta"])
@@ -368,6 +385,7 @@ def health() -> HealthResponse:
         version=__version__,
         env=settings.env,
         deployed_commit=_deployed_commit(),
+        node_tenant=_node_tenant(),
     )
 
 

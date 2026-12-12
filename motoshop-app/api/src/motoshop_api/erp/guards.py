@@ -16,6 +16,7 @@ Server-side authorization decided here; the frontend only hides controls
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
@@ -342,7 +343,93 @@ async def require_erp_tenant(tenant_id: str = Depends(get_tenant)) -> Tenant:
             detail=f"El tenant '{tenant_id}' no está habilitado para escrituras "
             "transaccionales ERP",
         )
+    exigir_nodo_del_tenant(tenant_id)
     return _tenant_model(tenant_id)
+
+
+# ─── node ownership: a PC only serves the business whose MySQL it holds ──
+
+#: Error code when this node holds another business' SgHermes database.
+CODIGO_TENANT_NO_SERVIDO = "tenant_no_servido"
+
+
+def tenant_del_nodo(
+    base_del_nodo: str | None = None,
+    configs: Mapping[str, TenantErpConfig] | None = None,
+) -> str | None:
+    """Business whose SgHermes lives in this process' MySQL, or ``None``.
+
+    Each PC runs its own API against its own legacy database
+    (``MYSQL_DATABASE``), and ``tenants.yaml`` names that database per
+    business (``erp.database``). ``None`` means "cannot tell" (no database
+    configured, or a name no business claims): the caller must then let the
+    request through, so a naming mismatch never blocks a legitimate node.
+    """
+    if base_del_nodo is None:
+        from motoshop_api.config import settings
+
+        base_del_nodo = settings.mysql_database
+    base = (base_del_nodo or "").strip().lower()
+    if not base:
+        return None
+    configs = _erp_configs() if configs is None else configs
+    duenos = [
+        tenant_id
+        for tenant_id, config in configs.items()
+        if (config.database or "").strip().lower() == base
+    ]
+    return duenos[0] if len(duenos) == 1 else None
+
+
+def _guarda_de_nodo_activa() -> bool:
+    """The hermetic suite runs on fakes and Render holds no SgHermes."""
+    from motoshop_api.config import settings
+
+    return settings.env != "test" and not os.environ.get("RENDER")
+
+
+def exigir_nodo_del_tenant(
+    tenant_id: str,
+    *,
+    base_del_nodo: str | None = None,
+    configs: Mapping[str, TenantErpConfig] | None = None,
+    activa: bool | None = None,
+) -> None:
+    """503 ``tenant_no_servido`` when this PC holds ANOTHER business' data.
+
+    The frontend proxy falls back to the other business' PC when a node blips
+    (tunnel reconnects last ~30 s). ERP reads go to the node's MySQL, so that
+    PC answered with its own invoices, products and prices under the other
+    business' name: MasVital's POS listed MotoShop's (empty) sales on
+    2026-12-12. Rejecting here makes the failover honest — the proxy keeps
+    looking, and the cashier sees "that PC is not answering" instead of
+    someone else's data.
+    """
+    if not (_guarda_de_nodo_activa() if activa is None else activa):
+        return
+    nodo = tenant_del_nodo(base_del_nodo, configs)
+    if nodo is None or nodo == tenant_id:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail={
+            "code": CODIGO_TENANT_NO_SERVIDO,
+            "error_codigo": CODIGO_TENANT_NO_SERVIDO,
+            "message": (
+                f"Esta PC tiene la base de '{nodo}': los datos en vivo de "
+                f"'{tenant_id}' solo se leen en la PC de '{tenant_id}', que no "
+                "respondió. Reintenta en unos segundos."
+            ),
+            "retryable": True,
+            "tenant_del_nodo": nodo,
+        },
+    )
+
+
+async def require_tenant_node(tenant_id: str = Depends(get_tenant)) -> str:
+    """Router-level dependency for ERP routes that skip ``require_erp_tenant``."""
+    exigir_nodo_del_tenant(tenant_id)
+    return tenant_id
 
 
 def _erp_configs() -> dict[str, TenantErpConfig]:

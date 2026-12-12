@@ -18,6 +18,7 @@ from fastapi import (
 from motoshop_api.auth.deps import get_current_user
 from motoshop_api.auth.tenant_dep import get_tenant
 from motoshop_api.auth.users import User
+from motoshop_api.erp.guards import require_tenant_node
 from motoshop_api.erp.models import (
     CashMovementIn,
     CashMovementOut,
@@ -31,7 +32,9 @@ from motoshop_api.erp.models import (
 )
 from motoshop_api.erp.repo import ERPRepository, get_erp_repo
 
-router = APIRouter(tags=["erp-pos"])
+# Todo lo de este router lee o escribe la MySQL del nodo: una PC no le sirve a
+# un negocio los datos de la base del otro (ver erp.guards.exigir_nodo_del_tenant).
+router = APIRouter(tags=["erp-pos"], dependencies=[Depends(require_tenant_node)])
 
 UUID_V4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",

@@ -10,6 +10,7 @@ tenants:
     erp:
       enabled: true
       empresa: "E01"
+      database: "motoshop2024"  # MYSQL_DATABASE de la PC MotoShop
     telegram_chat_id_gerente: null  # delivery uses TELEGRAM_CHAT_ID_MOTOSHOP
     enabled_features:
       - products
@@ -57,6 +58,7 @@ tenants:
     erp:
       enabled: true
       empresa: "E01"
+      database: "masvital"  # MYSQL_DATABASE de la PC MasVital
     telegram_chat_id_gerente: null  # delivery uses TELEGRAM_CHAT_ID_MASVITAL
     enabled_features:
       - products

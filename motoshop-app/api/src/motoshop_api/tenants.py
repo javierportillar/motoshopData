@@ -36,6 +36,10 @@ class TenantErpConfig(BaseModel):
     empresa: str = ""          # e.g. "E01" → facventas.codemp
     stock_negative_policy: str = "warn"  # warn | reject
     dian_provider: str = "stub"          # stub | facture
+    #: Base MySQL que guarda el SgHermes de este negocio (el `MYSQL_DATABASE`
+    #: de su PC). Con ella cada nodo sabe de qué negocio son sus datos en vivo
+    #: y no le sirve a otro negocio lo que hay en su base (erp.guards).
+    database: str = ""
 
 
 class Tenant(BaseModel):
