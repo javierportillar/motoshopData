@@ -28,11 +28,13 @@ from __future__ import annotations
 
 import datetime
 import logging
+import os
 import re
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any
 
+import sqlalchemy.exc
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -422,6 +424,44 @@ def create_pos_sale(
     }
 
 
+def _consulta_del_respaldo(tenant_id: str):
+    """Punto de inyección para las pruebas (ver ``erp.pos.respaldo``)."""
+    from motoshop_api.erp.pos.respaldo import consulta_del_respaldo
+
+    return consulta_del_respaldo(tenant_id)
+
+
+def _ventas_del_respaldo(tenant: Tenant, fecha: datetime.date, limit: int, motivo: str) -> dict:
+    from motoshop_api.erp.pos.respaldo import ventas_del_respaldo
+
+    try:
+        consultar = _consulta_del_respaldo(tenant.id)
+        return ventas_del_respaldo(consultar, fecha, limit, motivo=motivo)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # DuckDBNotReadyError (descarga de R2 tras un reinicio) ya tiene su 503
+        # "loading": se deja pasar para que el cliente reintente.
+        from motoshop_api.metrics.repo_duckdb import DuckDBNotReadyError
+
+        if isinstance(exc, DuckDBNotReadyError):
+            raise
+        logger.warning(
+            "pos_sales_backup_unavailable tenant=%s error=%s", tenant.id, type(exc).__name__
+        )
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "respaldo_no_disponible",
+                "message": (
+                    "La PC del negocio no responde y el respaldo de la nube no se pudo "
+                    "leer. Reintenta en unos minutos."
+                ),
+                "retryable": True,
+            },
+        ) from exc
+
+
 @router.get("/sales")
 def list_pos_sales(
     fecha: datetime.date = Query(...),
@@ -436,9 +476,27 @@ def list_pos_sales(
     `motanudoc`, para incluir las anulaciones hechas directamente en SgHermes.
     La fecha de consulta acepta tanto la fecha de venta como la de anulación.
 
+    Sin la MySQL del negocio (Render, o la PC con la base caída) responde con
+    el respaldo de la nube: todas las facturas del día que la PC alcanzó a
+    subir, con ``fuente = "respaldo"`` (ver ``erp.pos.respaldo``).
+
     Los importes viajan como **texto** (nunca `float`), igual que el resto de la
     API del ERP.
     """
+    if os.environ.get("RENDER"):
+        return _ventas_del_respaldo(tenant, fecha, limit, motivo="sin_pc")
+    try:
+        respuesta = _ventas_en_vivo(fecha, limit, tenant)
+    except sqlalchemy.exc.OperationalError as exc:
+        logger.warning(
+            "pos_sales_live_unavailable tenant=%s error=%s", tenant.id, type(exc).__name__
+        )
+        return _ventas_del_respaldo(tenant, fecha, limit, motivo="mysql_caida")
+    respuesta["fuente"] = "en_vivo"
+    return respuesta
+
+
+def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
     from sqlalchemy import text
 
     from motoshop_api.db.engine import get_engine
