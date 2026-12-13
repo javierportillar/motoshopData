@@ -86,3 +86,43 @@ def test_construir_falla_si_falta_una_tabla(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit):
         construir(origen, tmp_path / "salida.duckdb")
+
+
+def test_el_script_corre_con_el_python_de_los_pcs(tmp_path: Path) -> None:
+    """Los PCs publican con ``.venv-infra``, donde la API no está instalada.
+
+    Si el script no encuentra ``motoshop_api``, el uploader avisa con un WARN,
+    sube sólo el gold completo y Render lo carga entero: así se quedaba sin
+    memoria (2026-12-12). Se simula ese Python: con ``-S`` no se procesa el
+    ``.pth`` del paquete editable, y las librerías se agregan como ruta simple.
+    """
+    import subprocess
+    import sys
+    import sysconfig
+
+    origen = tmp_path / "gold.duckdb"
+    con = duckdb.connect(str(origen))
+    for tabla in TABLAS_ARTEFACTO:
+        con.execute(f"CREATE TABLE {tabla} (id INTEGER, business_date DATE)")
+    con.close()
+    destino = tmp_path / "metrics.duckdb"
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "build_metrics_duckdb.py"
+    rutas = sysconfig.get_paths()
+    lanzador = (
+        "import runpy, sys; sys.path += sys.argv[1:3]; "
+        "sys.argv = sys.argv[3:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    resultado = subprocess.run(
+        [
+            sys.executable, "-S", "-c", lanzador,
+            rutas["purelib"], rutas["platlib"],
+            str(script), str(origen), str(destino),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert resultado.returncode == 0, resultado.stderr
+    assert destino.is_file()
