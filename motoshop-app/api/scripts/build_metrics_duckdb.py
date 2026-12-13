@@ -15,7 +15,15 @@ from pathlib import Path
 
 import duckdb
 
-from motoshop_api.metrics.artefacto import TABLAS_ARTEFACTO, VENTANA_POR_TABLA
+# Los PCs corren este script con su Python de infraestructura (.venv-infra),
+# donde la API no está instalada. Sin esta ruta el import falla, el uploader sólo
+# avisa y sube el gold completo, y Render lo carga entero hasta quedarse sin
+# memoria.
+_SRC_API = Path(__file__).resolve().parent.parent / "src"
+if str(_SRC_API) not in sys.path:
+    sys.path.insert(0, str(_SRC_API))
+
+from motoshop_api.metrics.artefacto import TABLAS_ARTEFACTO, VENTANA_POR_TABLA  # noqa: E402
 
 
 def construir(origen: Path, destino: Path) -> dict[str, int]:
