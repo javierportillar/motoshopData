@@ -36,7 +36,8 @@ class TerceroCreate(BaseModel):
     nitter: LegacyText = Field(min_length=3, max_length=15, pattern=r"^\d+$")
     tipnit: LegacyText = Field(min_length=1, max_length=2)
     digter: LegacyText = Field(default="", max_length=2, pattern=r"^\d{0,2}$")
-    perjur: Literal["S", "N"] = "N"
+    # "J" is SgHermes' value; "S" is the old web value, stored as "J".
+    perjur: Literal["S", "J", "N"] = "N"
     apeter: LegacyText | None = Str30
     apeter2: LegacyText | None = Str30
     nomter: LegacyText | None = Str30
@@ -51,6 +52,8 @@ class TerceroCreate(BaseModel):
     codlis: LegacyText | None = Field(default=None, max_length=3)
     cupblo: LegacyText = Field(default="R", max_length=1)  # R normal / B blocked
     inater: LegacyText = Field(default="NO", max_length=2)
+    # SgHermes' "Cliente" flag; a tercero created from the web is a customer.
+    cliter: Literal["SI", "NO"] = "SI"
     emails: list[LegacyText] = Field(default_factory=list, max_length=10)
 
 

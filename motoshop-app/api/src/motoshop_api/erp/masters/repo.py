@@ -337,6 +337,9 @@ class FakeTercerosRepo:
             if body.emails is not None
             else _store_emails(self.store, nitter)
         )
+        if body.emails is not None:
+            # SgHermes reads the main e-mail from terceros.corele.
+            changes["corele"] = emails[0] if emails else ""
 
         def _write(conn) -> dict:
             if body.emails is not None:
@@ -368,15 +371,15 @@ class RealTercerosRepo:
     _INSERT_TER = (
         "INSERT INTO terceros (nitter, tipnit, digter, perjur, apeter, apeter2, "
         "nomter, nomter2, razsoc, nomcom, dirter, telter, movter, codciu, codzon, "
-        "codlis, cupblo, inater, regven, feccrea) VALUES "
+        "codlis, cupblo, inater, corele, cliter, regven, feccrea) VALUES "
         "(:nitter, :tipnit, :digter, :perjur, :apeter, :apeter2, :nomter, "
         ":nomter2, :razsoc, :nomcom, :dirter, :telter, :movter, :codciu, :codzon, "
-        ":codlis, :cupblo, :inater, 'S', CURDATE())"
+        ":codlis, :cupblo, :inater, :corele, :cliter, 'S', CURDATE())"
     )
     _TER_COLUMNS = (
         "nitter", "tipnit", "digter", "perjur", "apeter", "apeter2", "nomter",
         "nomter2", "razsoc", "nomcom", "dirter", "telter", "movter", "codciu",
-        "codzon", "codlis", "cupblo", "inater",
+        "codzon", "codlis", "cupblo", "inater", "corele", "cliter",
     )
 
     def __init__(self, journal=None, idempotency=None):
@@ -546,6 +549,9 @@ class RealTercerosRepo:
             if body.emails is not None
             else [e["corele"] for e in self._email_rows(nitter)]
         )
+        if body.emails is not None:
+            # SgHermes reads the main e-mail from terceros.corele.
+            changes["corele"] = emails[0] if emails else ""
 
         def _write(conn) -> dict:
             from sqlalchemy import text
