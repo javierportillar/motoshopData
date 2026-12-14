@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -276,7 +277,8 @@ async def mysql_offline_handler(
                 "detail": (
                     "La PC del negocio está conectada, pero su MySQL no le da "
                     f"permiso a la aplicación para escribir{donde} (MySQL {mysql_code}). "
-                    "Reintentar no lo arregla: hay que aplicar ese permiso en la PC."
+                    "Reintentar no lo arregla: la PC aplica los permisos al reiniciar "
+                    "la API; si sigue pasando, avisa al administrador."
                 ),
                 "status": "degraded",
                 "error_code": "database_permission_denied",
@@ -388,6 +390,16 @@ def _deployed_commit() -> str | None:
     return value if re.fullmatch(r"[0-9a-f]{7,40}", value) else None
 
 
+class PermisosBd(BaseModel):
+    """Resultado de `infra/sync_db_grants.py` en el último arranque de la API."""
+
+    #: ok | incompleto | sin_credencial | error | omitido
+    estado: str
+    #: Tablas donde app_writer todavía no tiene lo que declaran los grants.
+    faltan: list[str] = []
+    fecha: str | None = None
+
+
 class HealthResponse(BaseModel):
     status: str
     version: str
@@ -396,6 +408,23 @@ class HealthResponse(BaseModel):
     #: Negocio cuya base SgHermes tiene esta PC (None = no se pudo determinar).
     #: Permite verificar desde afuera que la guarda de nodo reconoce su base.
     node_tenant: str | None = None
+    #: Permisos MySQL de app_writer según el último arranque (None = sin dato).
+    permisos_bd: PermisosBd | None = None
+
+
+def _permisos_bd() -> PermisosBd | None:
+    """Lee el resultado que deja el arranque; nunca rompe el /health."""
+    repo_root = Path(__file__).resolve().parents[4]
+    ruta = repo_root / "infra" / "logs" / "db_grants.json"
+    try:
+        datos = json.loads(ruta.read_text(encoding="utf-8"))
+        return PermisosBd(
+            estado=str(datos.get("estado") or "desconocido"),
+            faltan=[str(t) for t in datos.get("faltan") or []],
+            fecha=datos.get("fecha"),
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def _node_tenant() -> str | None:
@@ -421,6 +450,7 @@ def health() -> HealthResponse:
         env=settings.env,
         deployed_commit=_deployed_commit(),
         node_tenant=_node_tenant(),
+        permisos_bd=_permisos_bd(),
     )
 
 

@@ -87,6 +87,15 @@ if (Test-Path $sync) {
   Start-Process -FilePath $pythonw -ArgumentList "`"$sync`"" -Wait -WindowStyle Hidden -WorkingDirectory $Api
 }
 
+# --- permisos MySQL de app_writer: los que declaran los archivos de grants ----
+# Asi un permiso nuevo (p. ej. crear clientes) llega con el despliegue normal.
+# Nunca frena el arranque. Detalle en logs\db_grants.log y en /health.
+$grants = Join-Path $PSScriptRoot "sync_db_grants.py"
+if (Test-Path $grants) {
+  Log "revisando permisos de app_writer"
+  Start-Process -FilePath $pythonw -ArgumentList "`"$grants`"" -Wait -WindowStyle Hidden -WorkingDirectory $Api
+}
+
 # --- arranque con vigilante ---------------------------------------------------
 for ($intento = 1; $intento -le $Intentos; $intento++) {
   Matar-Instancia -Id 0

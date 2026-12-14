@@ -11,9 +11,15 @@
 -- motor de guardado) y para reemplazar correos, unidades, códigos de barras
 -- y precios al editar.
 --
--- Mismo patrón que F8-004/F10-003: lo aplica el operador con un usuario
--- privilegiado (root), nunca la aplicación. Las tablas no llevan base: se
--- aplica sobre la base activa (MySQL 5.0 falla con ERROR 1046 si no la hay):
+-- Se aplica solo: infra/sync_db_grants.py corre en cada arranque de la API (en
+-- las dos PC), ve qué le falta a app_writer y lo otorga con el usuario
+-- privilegiado del .env. Llega con el despliegue normal; el resultado sale en
+-- /health -> permisos_bd. Por eso este archivo sólo puede tener GRANT de tabla
+-- a 'app_writer'@'localhost' (y SELECT de verificación).
+--
+-- A mano (si el .env no tiene un usuario que pueda dar permisos). Las tablas
+-- no llevan base: se aplica sobre la base activa (MySQL 5.0 falla con ERROR
+-- 1046 si no la hay):
 --   mysql --user root -p --database=masvital -e "SOURCE infra/migrations/F11-001-grant_app_writer_maestros.sql"
 --   mysql --user root -p --database=motoshop2024 -e "SOURCE infra/migrations/F11-001-grant_app_writer_maestros.sql"
 --
