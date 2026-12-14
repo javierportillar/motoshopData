@@ -227,6 +227,21 @@ async def duckdb_not_ready_handler(request: Request, _exc: DuckDBNotReadyError) 
     )
 
 
+# MySQL: permiso denegado al usuario de la API (tabla o base completa).
+_MYSQL_PERMISO_DENEGADO = {1142, 1143, 1044}
+_TABLA_DENEGADA = re.compile(r"for table '([^']+)'")
+
+
+def _tabla_denegada(driver_args: tuple) -> str | None:
+    """``INSERT command denied ... for table 'terceros'`` -> ``terceros``.
+
+    El mensaje de MySQL sólo trae el usuario y la tabla: ningún dato del cliente.
+    """
+    mensaje = next((a for a in driver_args if isinstance(a, str)), "")
+    encontrado = _TABLA_DENEGADA.search(mensaje)
+    return encontrado.group(1) if encontrado else None
+
+
 # MySQL operational errors return a diagnostic 503 without exposing SQL data.
 @app.exception_handler(sqlalchemy.exc.OperationalError)
 async def mysql_offline_handler(
@@ -241,14 +256,34 @@ async def mysql_offline_handler(
         if driver_args and isinstance(driver_args[0], int)
         else None
     )
+    tabla = _tabla_denegada(driver_args) if mysql_code in _MYSQL_PERMISO_DENEGADO else None
     logger.error(
         "mysql_operational_error",
         path=str(request.url.path),
         mysql_code=mysql_code,
+        mysql_tabla=tabla,
         driver_error_type=(
             type(driver_error).__name__ if driver_error is not None else None
         ),
     )
+    if mysql_code in _MYSQL_PERMISO_DENEGADO and not _assistant_path(request):
+        # No es una caída: el usuario de MySQL de la API no tiene el permiso.
+        # Reintentar no sirve; hay que aplicar el grant en la PC del negocio.
+        donde = f" en la tabla «{tabla}»" if tabla else ""
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": (
+                    "La PC del negocio está conectada, pero su MySQL no le da "
+                    f"permiso a la aplicación para escribir{donde} (MySQL {mysql_code}). "
+                    "Reintentar no lo arregla: hay que aplicar ese permiso en la PC."
+                ),
+                "status": "degraded",
+                "error_code": "database_permission_denied",
+                "database_error_code": mysql_code,
+                "database_table": tabla,
+            },
+        )
     if _assistant_path(request):
         return problem_response(
             503,
