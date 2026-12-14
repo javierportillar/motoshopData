@@ -690,6 +690,171 @@ class ERPRepository:
 
         return matched
 
+    # ─── Catálogo del POS guardado en el navegador ─────────────────
+
+    def catalog_products(self, tenant_id: str) -> tuple[list[ProductSearchResult], str]:
+        """Todo el catálogo del POS y de dónde salió.
+
+        El navegador lo guarda y resuelve la pistola de códigos sin ir a la PC
+        en cada lectura. Mismas columnas y precio que ``search_products``.
+        Devuelve ``("mysql" | "respaldo" | "memoria" | "sin_datos")``: el
+        catálogo de muestra en memoria NUNCA se entrega fuera de las pruebas,
+        para que el navegador no guarde productos inventados.
+        """
+        from motoshop_api.config import settings
+
+        if getattr(settings, "env", "") == "test":
+            with self._lock:
+                return list(self._ensure_tenant_products(tenant_id).values()), "memoria"
+
+        try:
+            from sqlalchemy import text
+
+            from motoshop_api.db.engine import get_engine
+
+            with get_engine().connect() as conn:
+                rows = conn.execute(
+                    text(_SELECT_PRODUCTOS_POS + "ORDER BY nomprod")
+                ).fetchall()
+            if rows:
+                return [_producto_desde_mysql(r) for r in rows], "mysql"
+        except Exception as e:
+            logger.info("Catálogo POS sin MySQL para %s: %s", tenant_id, e)
+
+        respaldo = _productos_duckdb(tenant_id, "", [], None)
+        if respaldo:
+            return respaldo, "respaldo"
+        return [], "sin_datos"
+
+    def find_product_by_code(self, tenant_id: str, code: str) -> ProductSearchResult | None:
+        """Producto cuyo código (``codprod``) o código de barras sea exactamente ``code``.
+
+        Comparación por igualdad, con índice (``codprod`` PRI, ``codbar`` MUL):
+        no recorre la tabla como el ``LIKE '%…%'`` de ``search_products``. Si
+        MySQL respondió, su respuesta manda (``None`` = no existe). Gana el
+        código interno sobre el de barras, igual que en el navegador.
+        """
+        from motoshop_api.config import settings
+
+        clean = code.strip()
+        if not clean:
+            return None
+
+        if getattr(settings, "env", "") == "test":
+            lower = clean.lower()
+            with self._lock:
+                items = list(self._ensure_tenant_products(tenant_id).values())
+            for p in items:
+                if p.sku.strip().lower() == lower:
+                    return p
+            for p in items:
+                if p.barcode and p.barcode.strip().lower() == lower:
+                    return p
+            return None
+
+        try:
+            from sqlalchemy import text
+
+            from motoshop_api.db.engine import get_engine
+
+            with get_engine().connect() as conn:
+                rows = conn.execute(
+                    text(
+                        _SELECT_PRODUCTOS_POS
+                        + "WHERE codprod = :c OR codbar = :c "
+                        "ORDER BY (codprod = :c) DESC, nomprod LIMIT 1"
+                    ),
+                    {"c": clean},
+                ).fetchall()
+            return _producto_desde_mysql(rows[0]) if rows else None
+        except Exception as e:
+            logger.info("Producto por código sin MySQL para %s: %s", tenant_id, e)
+
+        respaldo = _productos_duckdb(
+            tenant_id,
+            "WHERE lower(trim(cod_producto)) = lower(?) OR lower(trim(codigo_barras)) = lower(?)",
+            [clean, clean],
+            1,
+            orden="(lower(trim(cod_producto)) = lower(?)) DESC, nombre_producto ASC",
+            orden_params=[clean],
+        )
+        return respaldo[0] if respaldo else None
+
+
+_SELECT_PRODUCTOS_POS = (
+    "SELECT codprod, nomprod, codbar, codmed, codlin1, "
+    "COALESCE(pvsini, pvconi, 0) as price, "
+    "COALESCE(exiprod, 0) as stock, "
+    "COALESCE(impinvi, 19.0) as tax_rate "
+    "FROM productos "
+)
+
+
+def _producto_desde_mysql(r: Any) -> ProductSearchResult:
+    m = r._mapping
+    return ProductSearchResult(
+        sku=str(m["codprod"] or "").strip(),
+        name=str(m["nomprod"] or "").strip(),
+        price=Decimal(str(m["price"] or 0)),
+        stock=Decimal(str(m["stock"] or 0)),
+        tax_rate=Decimal(str(m["tax_rate"] or 19)),
+        category=str(m["codlin1"] or "GENERAL").strip(),
+        barcode=str(m["codbar"] or m["codprod"] or "").strip(),
+    )
+
+
+def _productos_duckdb(
+    tenant_id: str,
+    where: str,
+    params: list[Any],
+    limit: int | None,
+    *,
+    orden: str = "nombre_producto ASC",
+    orden_params: list[Any] | None = None,
+) -> list[ProductSearchResult]:
+    """Productos del respaldo DuckDB (Render o PC sin MySQL); ``[]`` si no hay."""
+    try:
+        import duckdb
+
+        from motoshop_api.db.duckdb_limits import aplicar_limites
+        from motoshop_api.metrics.repo_duckdb import _make_db_path
+
+        db_path = _make_db_path(tenant_id)
+        if not db_path.exists():
+            return []
+        con = duckdb.connect(str(db_path), read_only=True)
+        try:
+            aplicar_limites(con)
+            sql = (
+                "SELECT cod_producto, nombre_producto, codigo_barras, "
+                "ROUND(COALESCE(precio_venta_con_iva, precio_venta_sin_iva, 0), 2), "
+                "ROUND(COALESCE(existencia, 0), 2), COALESCE(cod_linea1, 'GENERAL') "
+                f"FROM silver_dim_producto {where} ORDER BY {orden}"
+                + (" LIMIT ?" if limit else "")
+            )
+            rows = con.execute(
+                sql, [*params, *(orden_params or []), *([limit] if limit else [])]
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception as e:
+        logger.warning("Respaldo DuckDB de productos falló para %s: %s", tenant_id, e)
+        return []
+
+    iva = Decimal("19.00") if tenant_id == "motoshop" else Decimal("0.00")
+    return [
+        ProductSearchResult(
+            sku=str(r[0] or "").strip(),
+            name=str(r[1] or "").strip(),
+            barcode=str(r[2] or r[0] or "").strip(),
+            price=Decimal(str(r[3] or 0)),
+            stock=Decimal(str(r[4] or 0)),
+            tax_rate=iva,
+            category=str(r[5] or "GENERAL").strip(),
+        )
+        for r in rows
+    ]
+
 
 # Global singleton repo instance
 _erp_repo: ERPRepository | None = None

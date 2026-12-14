@@ -656,6 +656,61 @@ async def list_pos_products(
     return repo.search_products(tenant_id=tenant.id, q=q, limit=limit)
 
 
+_COLUMNAS_CATALOGO = ("sku", "name", "barcode", "price", "stock", "tax_rate", "category")
+
+
+@router.get("/products/catalog")
+def pos_products_catalog(
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    repo: ERPRepository = Depends(get_erp_repo),
+) -> dict:
+    """Todo el catálogo para que el POS lo guarde y la pistola no espere a la PC.
+
+    Filas como listas (``columnas`` dice el orden) para que miles de productos
+    viajen livianos; ``fuente`` dice si salió de MySQL o del respaldo.
+    Síncrona a propósito: FastAPI la corre en un hilo y la consulta no frena
+    las demás peticiones del nodo.
+    """
+    productos, fuente = repo.catalog_products(tenant_id=tenant.id)
+    return {
+        "fuente": fuente,
+        "total": len(productos),
+        "columnas": list(_COLUMNAS_CATALOGO),
+        "filas": [
+            [
+                p.sku,
+                p.name,
+                p.barcode,
+                float(p.price),
+                float(p.stock),
+                float(p.tax_rate),
+                p.category,
+            ]
+            for p in productos
+        ],
+    }
+
+
+class ProductoPorCodigo(BaseModel):
+    producto: ProductSearchResult | None
+
+
+@router.get("/products/by-code", response_model=ProductoPorCodigo)
+def pos_product_by_code(
+    code: Annotated[str, Query(min_length=1, max_length=60)],
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    repo: ERPRepository = Depends(get_erp_repo),
+) -> ProductoPorCodigo:
+    """Producto con ese código o código de barras exacto (``producto: null`` si no existe).
+
+    Igualdad con índice: es lo que necesita la pistola, no un ``LIKE`` sobre
+    toda la tabla.
+    """
+    return ProductoPorCodigo(producto=repo.find_product_by_code(tenant.id, code))
+
+
 @router.post("/sales/{cod_clase}/{num_documento}/comprobante-foto", status_code=201)
 async def upload_comprobante_foto(
     cod_clase: str,
