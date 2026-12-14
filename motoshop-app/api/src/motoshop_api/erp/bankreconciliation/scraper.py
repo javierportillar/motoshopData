@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import random
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -170,6 +171,18 @@ ENV_LOCALE = "BANK_BROWSER_LOCALE"
 
 #: Variable de entorno para la zona horaria del navegador (América/Bogotá).
 ENV_TIMEZONE = "BANK_BROWSER_TIMEZONE"
+
+#: Puerto local (127.0.0.1) de depuración con el que, si la pestaña muere pero
+#: Chrome sigue vivo, el nodo se **reconecta** a la ventana ya abierta y sigue
+#: sin volver a iniciar sesión. Comprobado en vivo (2026-12-12): patchright
+#: acepta el puerto en el arranque y, al reconectarse, conserva el disfraz
+#: (`navigator.webdriver` sigue `false`).
+ENV_CDP_PORT = "BANK_CDP_PORT"
+_PUERTO_CDP_POR_DEFECTO = 9333
+
+#: Interruptor de la recuperación por reconexión (activa por defecto). Con
+#: `BANK_RECONEXION=0` el nodo vuelve al comportamiento anterior (re-login).
+ENV_RECONEXION = "BANK_RECONEXION"
 
 #: Guion que se inyecta antes de cada página para quitar las huellas más
 #: obvias de automatización (`navigator.webdriver`).
@@ -769,6 +782,10 @@ class BankScraper:
             if warm_session is not None
             else (session_factory is None and warm_session_enabled())
         )
+        #: Recuperar por reconexión (pestaña nueva en el navegador aún vivo)
+        #: antes de re-autenticar. Sólo aplica con la sesión real; las pruebas
+        #: con fakes simplemente no exponen `recuperar_pagina`.
+        self._reconexion = _reconexion_habilitada()
         self.ultima_traza: dict[str, Any] | None = None
         #: El worker crea un scraper por job: tras una corrida que envió las
         #: credenciales y FALLÓ, esta instancia no vuelve a enviarlas (el
@@ -839,10 +856,33 @@ class BankScraper:
         avisar("movimientos_leidos", 85)
         return cuenta, movimientos, paginas
 
+    def _recuperar_para_reintento(self, session: PortalSession | None) -> bool:
+        """Intenta recuperar la sesión por reconexión, sin re-login (best-effort).
+
+        Sólo tiene efecto con la sesión real (expone `recuperar_pagina` y
+        `navegador_vivo`); con los fakes de prueba devuelve `False` y el flujo
+        sigue como antes.
+        """
+        if session is None:
+            return False
+        recuperar = getattr(session, "recuperar_pagina", None)
+        if not callable(recuperar):
+            return False
+        vivo = getattr(session, "navegador_vivo", None)
+        if callable(vivo) and not vivo():
+            return False
+        try:
+            return bool(recuperar()) and self._sigue_autenticada(session)
+        except Exception:  # noqa: BLE001 - ante la duda, no se recupera
+            return False
+
     def _sesion_tibia_lista(self, session: PortalSession) -> bool:
         """Verifica si la sesión tibia sigue autenticada y puede volver a `/home`."""
         esta_viva = getattr(session, "esta_viva", None)
-        if callable(esta_viva) and not esta_viva():
+        # La pestaña pudo morir mientras el navegador sigue vivo: se intenta
+        # recuperar abriendo una pestaña nueva (mismo perfil, sigue logueado).
+        pagina_muerta = callable(esta_viva) and not esta_viva()
+        if pagina_muerta and not (self._reconexion and self._recuperar_para_reintento(session)):
             return False
         sigue_ok = getattr(session, "sesion_autenticada_aparente", None)
         if callable(sigue_ok) and not sigue_ok(self._spec("path_auth")):
@@ -1005,8 +1045,21 @@ class BankScraper:
             )
             if warm_slot is not None:
                 previa = warm_slot.session
-                warm_slot.descartar(self._log)
-                conservar_sesion = session is previa
+                # La pestaña se cayó (p. ej. TargetClosedError), pero si el
+                # navegador sigue vivo se recupera por reconexión y el reintento
+                # lee sin volver a iniciar sesión. Sólo si no se puede, se descarta.
+                if self._reconexion and self._recuperar_para_reintento(session):
+                    warm_slot.session = session
+                    warm_slot.autenticada = True
+                    warm_slot.cuenta_abierta = None
+                    conservar_sesion = True
+                    self._log.info(
+                        "Sesión recuperada por reconexión tras caída del target [%s]",
+                        config.tenant,
+                    )
+                else:
+                    warm_slot.descartar(self._log)
+                    conservar_sesion = session is previa
             raise
         finally:
             if session is not None and not conservar_sesion:
@@ -1669,6 +1722,28 @@ def _headless() -> bool:
     return os.environ.get(ENV_HEADLESS, "").strip().lower() in {"1", "true", "yes", "si"}
 
 
+def _puerto_cdp(config: NodeConfig) -> int:
+    """Puerto local de reconexión del nodo (uno por tenant, configurable).
+
+    Un offset estable por tenant evita el choque si dos tenants compartieran la
+    misma PC; en los nodos reales hay un tenant por máquina.
+    """
+    bruto = os.environ.get(ENV_CDP_PORT, "").strip()
+    if bruto:
+        try:
+            return int(bruto)
+        except ValueError:
+            pass
+    offset = int(hashlib.sha256(config.tenant.encode("utf-8")).hexdigest(), 16) % 200
+    return _PUERTO_CDP_POR_DEFECTO + offset
+
+
+def _reconexion_habilitada() -> bool:
+    """¿Se recupera por reconexión antes de re-autenticar? (sí por defecto)."""
+    bruto = os.environ.get(ENV_RECONEXION, "true").strip().lower()
+    return bruto not in {"0", "false", "no", "off"}
+
+
 def _version_instalada(paquete: str) -> str | None:
     """Versión instalada de `paquete`, o `None` si no está (no lo importa)."""
     try:
@@ -1740,12 +1815,20 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         ) from exc
 
     base = os.environ.get(ENV_URL_BASE, "").strip() or URL_BASE_PORTAAL
+    # El puerto de reconexión sólo se abre si la recuperación está activa: así
+    # `BANK_RECONEXION=0` es un interruptor completo (sin puerto, sin recuperación)
+    # y deja el arranque idéntico al anterior.
+    puerto = _puerto_cdp(config) if _reconexion_habilitada() else None
+    log = obtener_logger_scraper(__name__)
+    # Antes de un arranque nuevo: cerrar el Chrome huérfano del perfil (sobrante
+    # de una caída anterior) y soltar su bloqueo, para no pelear contra él.
+    _preparar_lanzamiento_limpio(config, log)
     gestor = sync_playwright().start()
     try:
         # Sin `trace`, sin `video` y sin capturas: el login es un secreto.
         # Nunca corras el nodo con `DEBUG=pw:api`: Playwright imprime en
         # pantalla los valores que se escriben en los formularios.
-        contexto = _abrir_contexto(gestor, config, motor=motor)
+        contexto = _abrir_contexto(gestor, config, motor=motor, puerto=puerto)
     except Exception as exc:
         with contextlib.suppress(Exception):
             gestor.stop()
@@ -1762,6 +1845,7 @@ def default_session_factory(config: NodeConfig) -> PortalSession:
         contrato=CONTRATO_PORTAAL,
         base_url=base,
         motor=motor,
+        puerto_cdp=puerto,
     )
     # Por si Chrome restauró la ventana en pantalla pese a los flags.
     sesion.ocultar_ventana()
@@ -1832,11 +1916,20 @@ def _bloquear_redirecciones(contexto: Any) -> None:
 
 
 def _cerrar_popups(contexto: Any) -> None:
-    """Cierra los pop-up: se abren como páginas nuevas del contexto."""
+    """Cierra los pop-up (se abren como páginas nuevas del contexto).
+
+    Sólo cierra la página nueva si YA hay otra página viva (la principal): así un
+    pop-under de afiliado se cierra, pero una pestaña de *recuperación* abierta
+    cuando la principal murió (no queda ninguna otra viva) sobrevive en vez de
+    auto-cerrarse.
+    """
 
     def _al_abrir_pagina(pagina_nueva: Any) -> None:
         with contextlib.suppress(Exception):
-            if pagina_nueva != contexto.pages[0]:
+            otras_vivas = [
+                p for p in contexto.pages if p is not pagina_nueva and not p.is_closed()
+            ]
+            if otras_vivas:
                 pagina_nueva.close()
 
     with contextlib.suppress(Exception):
@@ -1897,8 +1990,77 @@ def _sanear_perfil_chrome(profile_dir: Path) -> None:
         pass
 
 
+def _pids_chrome_del_perfil(profile_dir: Path) -> list[int]:
+    """PIDs de los `chrome.exe` cuya línea de comando usa ESTE perfil (Windows).
+
+    Es quirúrgico: el `--user-data-dir` del scraper es un directorio propio,
+    fuera del perfil normal del usuario, así que nunca toca el Chrome personal
+    de quien atiende la caja. Chrome abre varios procesos por perfil (navegador,
+    renderers, GPU); se devuelven todos.
+    """
+    if sys.platform != "win32":
+        return []
+    ruta = str(profile_dir)
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -like '*{ruta}*' }} | "
+        "Select-Object -ExpandProperty ProcessId"
+    )
+    try:
+        salida = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout
+    except Exception:  # noqa: BLE001 - enumerar nunca debe tumbar el arranque
+        return []
+    return [int(x) for x in salida.split() if x.strip().isdigit()]
+
+
+def _matar_chrome_del_perfil(profile_dir: Path, log: logging.Logger) -> int:
+    """Cierra a la fuerza el Chrome huérfano de ESTE perfil. Devuelve cuántos."""
+    pids = _pids_chrome_del_perfil(profile_dir)
+    for pid in pids:
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    if pids:
+        log.warning(
+            "Cerrado Chrome huérfano del perfil (%d proceso[s]) antes del arranque: %s",
+            len(pids),
+            profile_dir,
+        )
+    return len(pids)
+
+
+def _limpiar_bloqueo_perfil(profile_dir: Path) -> None:
+    """Borra los locks de 'perfil en uso' que deja un Chrome muerto sin limpiar."""
+    for nombre in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+        with contextlib.suppress(Exception):
+            (profile_dir / nombre).unlink(missing_ok=True)
+
+
+def _preparar_lanzamiento_limpio(config: NodeConfig, log: logging.Logger) -> None:
+    """Antes de un arranque NUEVO: mata cualquier Chrome huérfano del perfil y
+    suelta su bloqueo, para que un login en frío no pelee contra un sobrante de
+    una caída anterior. Nunca levanta: la limpieza no debe tumbar el arranque."""
+    profile_dir = config.profile_dir.expanduser()
+    try:
+        if _matar_chrome_del_perfil(profile_dir, log):
+            time.sleep(0.5)
+        _limpiar_bloqueo_perfil(profile_dir)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Limpieza previa al arranque falló (ignorada): %s", exc)
+
+
 def _abrir_contexto(
-    gestor: Any, config: NodeConfig, *, motor: str = MOTOR_PLAYWRIGHT
+    gestor: Any, config: NodeConfig, *, motor: str = MOTOR_PLAYWRIGHT, puerto: int | None = None
 ) -> Any:
     """Abre el navegador persistente con la huella menos automatizable posible.
 
@@ -1928,6 +2090,7 @@ def _abrir_contexto(
             "--disable-blink-features=AutomationControlled",
             f"--window-position={VENTANA_FUERA_X},{VENTANA_FUERA_X}",
             f"--window-size={ancho},{alto}",
+            *([f"--remote-debugging-port={puerto}"] if puerto else []),
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-session-crashed-bubble",
@@ -1985,11 +2148,13 @@ class PlaywrightPortalSession:
         contrato: PortalContract,
         base_url: str,
         motor: str = MOTOR_PLAYWRIGHT,
+        puerto_cdp: int | None = None,
     ) -> None:
         self._gestor = gestor
         self.motor = motor
         self._contexto = contexto
         self._pagina = pagina
+        self._puerto_cdp = puerto_cdp
         self._contrato = contrato
         self._base_url = base_url.rstrip("/")
         self.ultima_estrategia: str | None = None
@@ -2590,6 +2755,89 @@ class PlaywrightPortalSession:
             return not bool(is_closed()) if callable(is_closed) else True
         except Exception:
             return False
+
+    def navegador_vivo(self) -> bool:
+        """¿El proceso del navegador sigue vivo, aunque la pestaña haya muerto?"""
+        try:
+            navegador = getattr(self._contexto, "browser", None)
+            conectado = getattr(navegador, "is_connected", None)
+            if callable(conectado):
+                return bool(conectado())
+        except Exception:
+            pass
+        return self._puerto_responde()
+
+    def _puerto_responde(self) -> bool:
+        """¿Responde el puerto de depuración? (señal de que Chrome sigue vivo)."""
+        if not self._puerto_cdp:
+            return False
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{self._puerto_cdp}/json/version", timeout=2
+            ):
+                return True
+        except Exception:
+            return False
+
+    def recuperar_pagina(self) -> bool:
+        """Recupera la sesión sin re-login cuando la pestaña murió pero Chrome
+        sigue vivo: abre una pestaña nueva en el mismo perfil (las cookies de la
+        sesión persisten, así que sigue logueado) y vuelve a `/home`.
+
+        Devuelve `True` sólo si quedó una página operativa y autenticada; nunca
+        envía credenciales. Si no se puede, `False` y el llamador re-autentica.
+        """
+        if self.esta_viva():
+            return True
+        pagina_nueva = self._abrir_pagina_de_recuperacion()
+        if pagina_nueva is None:
+            return False
+        self._pagina = pagina_nueva
+        with contextlib.suppress(Exception):
+            self.ocultar_ventana()
+        try:
+            self._ir(self._spec("path_home"))
+        except Exception:
+            return False
+        return self.sesion_autenticada_aparente(self._spec("path_auth"))
+
+    def _abrir_pagina_de_recuperacion(self) -> Any | None:
+        """Una página viva en el navegador aún abierto: reutiliza una pestaña ya
+        abierta del contexto, o abre una nueva; si el contexto murió, reconecta
+        por CDP al puerto."""
+        # 1) El contexto sigue vivo: reutiliza una pestaña viva si la hay (así el
+        #    cierra-pop-ups no cierra una pestaña nueva mientras otra sigue viva),
+        #    y si no queda ninguna, abre una nueva (mismo perfil: las cookies de la
+        #    sesión persisten -> sigue logueado).
+        with contextlib.suppress(Exception):
+            vivas = [
+                p for p in self._contexto.pages if p is not self._pagina and not p.is_closed()
+            ]
+            if vivas:
+                return vivas[0]
+        with contextlib.suppress(Exception):
+            return self._contexto.new_page()
+        # 2) El contexto murió: reconectar por CDP al navegador aún vivo.
+        if not self._puerto_cdp:
+            return None
+        try:
+            navegador = self._gestor.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{self._puerto_cdp}"
+            )
+        except Exception:
+            return None
+        for contexto in navegador.contexts:
+            self._contexto = contexto
+            with contextlib.suppress(Exception):
+                _proteger_contexto(contexto, self.motor)
+            vivas = [p for p in contexto.pages if not p.is_closed()]
+            if vivas:
+                return vivas[0]
+            with contextlib.suppress(Exception):
+                return contexto.new_page()
+        return None
 
     def sesion_autenticada_aparente(self, path_auth: str = "/autenticacion") -> bool:
         """Comprueba sin navegar si la sesión tibia sigue autenticada."""
