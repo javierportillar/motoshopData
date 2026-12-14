@@ -465,16 +465,20 @@ def _ventas_del_respaldo(tenant: Tenant, fecha: datetime.date, limit: int, motiv
 @router.get("/sales")
 def list_pos_sales(
     fecha: datetime.date = Query(...),
-    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    limit: Annotated[int, Query(ge=1, le=500)] = 300,
     tenant: Tenant = Depends(require_erp_tenant),
     user: User = Depends(get_current_user),
 ) -> dict:
-    """Ventas web/POS del día y documentos anulados en Hermes, con detalle.
+    """Todas las facturas del día (POS web y SgHermes) y las anuladas, con detalle.
 
-    Las ventas vigentes se identifican por el journal de escritura. Las
-    anuladas también se leen desde `facventas.estfven='A'` y su auditoría en
-    `motanudoc`, para incluir las anulaciones hechas directamente en SgHermes.
-    La fecha de consulta acepta tanto la fecha de venta como la de anulación.
+    Se listan las facturas vigentes del día (`estfven='B'`, sin las notas de
+    devolución S16, el mismo criterio que las ventas del día en métricas), más
+    las que creó el motor aunque tengan otro estado. El journal de escritura
+    marca el origen: ``"POS web"`` si la creó el motor, ``"SgHermes"`` si se
+    facturó en el escritorio. Las anuladas también se leen desde
+    `facventas.estfven='A'` y su auditoría en `motanudoc`, para incluir las
+    anulaciones hechas directamente en SgHermes. La fecha de consulta acepta
+    tanto la fecha de venta como la de anulación.
 
     Sin la MySQL del negocio (Render, o la PC con la base caída) responde con
     el respaldo de la nube: todas las facturas del día que la PC alcanzó a
@@ -524,7 +528,14 @@ def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
           ON m.codclas = f.codclas
          AND CAST(m.numnum AS CHAR) = CAST(f.numfven AS CHAR)
         WHERE (
-                j.id IS NOT NULL AND DATE(f.fecfven) = :fecha
+                DATE(f.fecfven) = :fecha
+                AND (
+                    j.id IS NOT NULL
+                    OR (
+                        UPPER(COALESCE(f.estfven, '')) = 'B'
+                        AND f.codclas <> 'S16'
+                    )
+                )
               )
            OR (
                 UPPER(COALESCE(f.estfven, '')) = 'A'
