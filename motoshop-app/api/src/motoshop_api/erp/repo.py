@@ -15,7 +15,7 @@ import logging
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from fastapi import HTTPException, status
@@ -614,7 +614,7 @@ class ERPRepository:
                             name=str(r._mapping["nomprod"] or "").strip(),
                             price=Decimal(str(r._mapping["price"] or 0)),
                             stock=Decimal(str(r._mapping["stock"] or 0)),
-                            tax_rate=Decimal(str(r._mapping["tax_rate"] or 19)),
+                            tax_rate=_tasa_iva(r._mapping["tax_rate"]),
                             category=str(r._mapping["codlin1"] or "GENERAL").strip(),
                             barcode=str(r._mapping["codbar"] or r._mapping["codprod"] or "").strip(),
                         )
@@ -796,6 +796,25 @@ _COLUMNAS_PRODUCTOS_POS = (
 _SELECT_PRODUCTOS_POS = f"SELECT {_COLUMNAS_PRODUCTOS_POS} FROM productos "
 
 
+def _tasa_iva(valor: Any) -> Decimal:
+    """``tax_rate`` del POS a partir de ``productos.impinvi``.
+
+    ``impinvi`` no es una tasa: en SgHermes es ``char(2)`` con ``'SI'``/``'NO'``.
+    ``Decimal('NO')`` lanzaba ``InvalidOperation``, el ``except`` de la lectura
+    lo tragaba y el POS caía al respaldo DuckDB, a ``producto: null`` o al
+    catálogo de muestra. Lo que no sea un número finito vale 19, igual que un
+    valor vacío antes. El navegador no usa este campo para el IVA de la venta
+    (``vatPct`` sale del carrito).
+    """
+    if not valor:
+        return Decimal("19")
+    try:
+        tasa = Decimal(str(valor).strip())
+    except (InvalidOperation, ValueError):
+        return Decimal("19")
+    return tasa if tasa.is_finite() else Decimal("19")
+
+
 def _producto_desde_mysql(r: Any) -> ProductSearchResult:
     """A MySQL row (or the dict of the padded fallback) as a POS product."""
     m = r if isinstance(r, dict) else r._mapping
@@ -804,7 +823,7 @@ def _producto_desde_mysql(r: Any) -> ProductSearchResult:
         name=str(m["nomprod"] or "").strip(),
         price=Decimal(str(m["price"] or 0)),
         stock=Decimal(str(m["stock"] or 0)),
-        tax_rate=Decimal(str(m["tax_rate"] or 19)),
+        tax_rate=_tasa_iva(m["tax_rate"]),
         category=str(m["codlin1"] or "GENERAL").strip(),
         barcode=str(m["codbar"] or m["codprod"] or "").strip(),
     )

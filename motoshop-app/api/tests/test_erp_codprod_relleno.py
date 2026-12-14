@@ -66,18 +66,19 @@ def mysql_falso(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
                 " venprod REAL, veniva REAL, porutil REAL, actupr TEXT)"
             )
         )
-        for codprod, nombre in (
-            (INICIO, "GUARDABARRO MONOBRAZO"),
-            (FINAL, "CEREAL PUFF NATURAL x 70g"),
-            (MEDIO, "LLANTA HD-576"),
-            ("SOFIA0016", "ROSQUITAS INTEGRALES 40 GR"),
+        # impinvi es char(2) 'SI'/'NO' en SgHermes, no una tasa.
+        for codprod, nombre, impinvi in (
+            (INICIO, "GUARDABARRO MONOBRAZO", "NO"),
+            (FINAL, "CEREAL PUFF NATURAL x 70g", "NO"),
+            (MEDIO, "LLANTA HD-576", "SI"),
+            ("SOFIA0016", "ROSQUITAS INTEGRALES 40 GR", ""),
         ):
             conn.execute(
                 text(
                     "INSERT INTO productos VALUES (:c, :n, '', '001', '1', 'L01', 'A',"
-                    " 0, 0, '', 14200, NULL, '1', 8, 0)"
+                    " 0, 0, '', 14200, NULL, '1', 8, :i)"
                 ),
-                {"c": codprod, "n": nombre},
+                {"c": codprod, "n": nombre, "i": impinvi},
             )
             conn.execute(
                 text("INSERT INTO produndmeds VALUES (:c, '001', 'M', 1, 14200, 'V')"),
@@ -132,6 +133,20 @@ def test_por_codigo_encuentra_el_salto_al_inicio_y_al_final(mysql_falso):
     assert inicio is not None and inicio.sku == "28GM003"
     assert inicio.name == "GUARDABARRO MONOBRAZO"
     assert final is not None and final.sku == "7707322030250"
+
+
+def test_impinvi_si_no_no_tumba_la_lectura_en_vivo_del_pos(mysql_falso):
+    """``Decimal('NO')`` hacía caer by-code a ``null`` y la búsqueda al catálogo de muestra."""
+    repo = ERPRepository()
+
+    exacto = repo.find_product_by_code("motoshop", MEDIO)
+    encontrados = repo.search_products(tenant_id="motoshop", q="GUARDABARRO", limit=10)
+
+    assert exacto is not None and exacto.tax_rate == 19
+    assert [p.sku for p in encontrados] == ["28GM003"], "MySQL en vivo, no la muestra"
+    assert all(p.sku != "CAS-ACT-20W50" for p in repo.search_products(
+        tenant_id="motoshop", q="", limit=50
+    ))
 
 
 def test_por_codigo_no_inventa_coincidencias(mysql_falso):
