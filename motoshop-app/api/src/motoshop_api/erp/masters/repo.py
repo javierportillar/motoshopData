@@ -685,10 +685,13 @@ class FakeProductosRepo:
 
     # ── read side ──
     def get(self, codprod: str) -> dict | None:
-        row = self.store.productos.get(codprod)
-        if row is None:
+        from motoshop_api.erp.common.codprod import clave_en_memoria
+
+        key = clave_en_memoria(self.store.productos, codprod)
+        if key is None:
             return None
-        view = dict(row)
+        codprod = key  # the real key: child rows are matched with it
+        view = dict(self.store.productos[key])
         view["units"] = [
             dict(u) for u in self.store.produktdmeds if u["codprod"] == codprod
         ]
@@ -723,7 +726,8 @@ class FakeProductosRepo:
         dump = body.model_dump()
         row = validate_product_create(dump)
         codprod = str(row["codprod"]).strip()
-        if codprod in self.store.productos:
+        # Same as the real repo: a padded twin ("\n28GM003") is a duplicate too.
+        if self.get(codprod) is not None:
             raise DuplicateMasterError("codprod", codprod)
 
         bars = [str(e.codbar) for e in body.barcodes]
@@ -789,9 +793,13 @@ class FakeProductosRepo:
         self, codprod: str, body: ProductUpdate, *, tenant: str, empresa: str,
         actor: str, request_id: str,
     ) -> dict:
-        existing = self.store.productos.get(codprod)
-        if existing is None:
+        from motoshop_api.erp.common.codprod import clave_en_memoria
+
+        key = clave_en_memoria(self.store.productos, codprod)
+        if key is None:
             raise LookupError(codprod)
+        codprod = key  # writes go to the real key, as in the real repo
+        existing = self.store.productos[key]
         changes = body.model_dump(exclude_none=True)
         validate_transaction_owned_fields(changes)  # MW-3s2, aggregate 422
 
@@ -916,60 +924,75 @@ class RealProductosRepo:
         self.engine_factory = get_erp_engine
 
     # ── read side ──
+    _GET_COLUMNS = (
+        "codprod, nomprod, codbar, codmed, valmed, codlin1, actprod, stockmin, "
+        "stockmax, desprod, pvsini, pvconi, pvtipo"
+    )
+
     def get(self, codprod: str) -> dict | None:
+        """One product with its units, barcodes and price levels.
+
+        Tolerates the invisible padding of some legacy codes (``"\\n28GM003"``
+        answers to ``28GM003``, see ``erp/common/codprod.py``); the child
+        tables are read with the REAL key, the one returned in ``codprod``.
+        Every query runs inside the open connection: after the ``with`` block
+        SQLAlchemy 2 raises ``ResourceClosedError``.
+        """
         from sqlalchemy import text
 
         from motoshop_api.db.engine import get_engine
+        from motoshop_api.erp.common.codprod import buscar_producto_con_relleno
 
         with get_engine().connect() as conn:
             row = conn.execute(
-                text(
-                    "SELECT codprod, nomprod, codbar, codmed, valmed, codlin1, "
-                    "actprod, stockmin, stockmax, desprod, pvsini, pvconi, "
-                    "pvtipo FROM productos WHERE codprod = :c"
-                ),
+                text(f"SELECT {self._GET_COLUMNS} FROM productos WHERE codprod = :c"),
                 {"c": codprod},
             ).fetchone()
-        if row is None:
-            return None
-        view = dict(row._mapping)
-        view["units"] = [
-            dict(zip(
-                ("codprod", "codmed", "divmul", "facumed", "pventa", "tipovc"),
-                r,
-                strict=False,
-            ))
-            for r in conn.execute(
-                text(
-                    "SELECT codprod, codmed, divmul, facumed, pventa, tipovc "
-                    "FROM produndmeds WHERE codprod = :c"
-                ),
-                {"c": codprod},
-            ).fetchall()
-        ]
-        view["barcodes"] = [
-            dict(zip(("codprod", "codbar"), r, strict=False))
-            for r in conn.execute(
-                text(
-                    "SELECT codprod, codbar FROM prodcodbars WHERE codprod = :c"
-                ),
-                {"c": codprod},
-            ).fetchall()
-        ]
-        view["prices"] = [
-            dict(zip(
-                ("codprod", "codlis", "pvtipo", "venprod", "veniva", "porutil", "actupr"),
-                r,
-                strict=False,
-            ))
-            for r in conn.execute(
-                text(
-                    "SELECT codprod, codlis, pvtipo, venprod, veniva, porutil, "
-                    "actupr FROM preciosxpro WHERE codprod = :c"
-                ),
-                {"c": codprod},
-            ).fetchall()
-        ]
+            if row is not None:
+                view = dict(row._mapping)
+            else:
+                found = buscar_producto_con_relleno(conn, codprod, self._GET_COLUMNS)
+                if found is None:
+                    return None
+                view = found
+            key = view["codprod"]
+            view["units"] = [
+                dict(zip(
+                    ("codprod", "codmed", "divmul", "facumed", "pventa", "tipovc"),
+                    r,
+                    strict=False,
+                ))
+                for r in conn.execute(
+                    text(
+                        "SELECT codprod, codmed, divmul, facumed, pventa, tipovc "
+                        "FROM produndmeds WHERE codprod = :c"
+                    ),
+                    {"c": key},
+                ).fetchall()
+            ]
+            view["barcodes"] = [
+                dict(zip(("codprod", "codbar"), r, strict=False))
+                for r in conn.execute(
+                    text(
+                        "SELECT codprod, codbar FROM prodcodbars WHERE codprod = :c"
+                    ),
+                    {"c": key},
+                ).fetchall()
+            ]
+            view["prices"] = [
+                dict(zip(
+                    ("codprod", "codlis", "pvtipo", "venprod", "veniva", "porutil", "actupr"),
+                    r,
+                    strict=False,
+                ))
+                for r in conn.execute(
+                    text(
+                        "SELECT codprod, codlis, pvtipo, venprod, veniva, porutil, "
+                        "actupr FROM preciosxpro WHERE codprod = :c"
+                    ),
+                    {"c": key},
+                ).fetchall()
+            ]
         return view
 
     def list(self, search: str = "", limit: int = 50, offset: int = 0) -> list[dict]:
@@ -1118,6 +1141,9 @@ class RealProductosRepo:
         current = self.get(codprod)
         if current is None:
             raise LookupError(codprod)
+        # The key as SgHermes stores it ("\n28GM003"), not the trimmed one the
+        # screen sent: every UPDATE/DELETE/INSERT below must hit the real rows.
+        codprod = str(current["codprod"])
         changes = body.model_dump(exclude_none=True)
         validate_transaction_owned_fields(changes)  # MW-3s2, aggregate 422
 

@@ -27,23 +27,6 @@ INVOICE_JOURNAL_TABLE = "detcuentas"
 _PRODUCTO_COLUMNS = "codprod, nomprod, actprod, exiprod, codmed, codbod, cosulc"
 
 
-def _unica_coincidencia(clean: str, rows: list[dict]) -> dict | None:
-    """The one product whose trimmed ``codprod`` is ``clean``, else ``None``.
-
-    Two padded variants of the same code (``"X\\n"`` and ``"X\\r\\n"``) are
-    ambiguous: the sale is rejected rather than guessing which stock to move.
-    """
-    matches = [row for row in rows if str(row.get("codprod") or "").strip() == clean]
-    if len(matches) > 1:
-        logger.warning(
-            "invoice.producto_ambiguo codigo=%r variantes=%r",
-            clean,
-            [row.get("codprod") for row in matches],
-        )
-        return None
-    return matches[0] if matches else None
-
-
 class _LazyMasterMap:
     """Read-through, per-instance cache over a legacy master table.
 
@@ -127,10 +110,13 @@ class RealInvoiceStore:
         shows, so the sale arrives with ``7707322030250``; MySQL's PAD SPACE
         ignores trailing spaces but not ``\\n``/``\\r``/``\\t``, and the exact
         match misses. When it does, the code is looked up again without that
-        padding. The caller must write the returned ``codprod`` (the real key),
-        never the trimmed one, or the stock and kardex would point nowhere.
+        padding (``erp/common/codprod.py``). The caller must write the returned
+        ``codprod`` (the real key), never the trimmed one, or the stock and
+        kardex would point nowhere.
         """
         from sqlalchemy import text
+
+        from motoshop_api.erp.common.codprod import buscar_producto_con_relleno
 
         code = str(codprod)
         with self._read_engine().connect() as conn:
@@ -140,19 +126,7 @@ class RealInvoiceStore:
             ).fetchone()
             if row is not None:
                 return dict(row._mapping)
-            clean = code.strip()
-            if not clean:
-                return None
-            # Only on a miss: a scan of ~8k rows, not the hot path.
-            rows = conn.execute(
-                text(
-                    f"SELECT {_PRODUCTO_COLUMNS} FROM productos "
-                    "WHERE TRIM(REPLACE(REPLACE(REPLACE(codprod, :cr, ''), :lf, ''), :tab, '')) "
-                    "= :c LIMIT 2"
-                ),
-                {"c": clean, "cr": "\r", "lf": "\n", "tab": "\t"},
-            ).fetchall()
-        return _unica_coincidencia(clean, [dict(r._mapping) for r in rows])
+            return buscar_producto_con_relleno(conn, code, _PRODUCTO_COLUMNS)
 
     def find_seller(self, nitvend: str) -> dict | None:
         """The seller third party (``facventas.nitvend``).

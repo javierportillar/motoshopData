@@ -39,10 +39,10 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from motoshop_api.erp.cash.repo import NUMPAG_MAX_LEN
+from motoshop_api.erp.common.codprod import clave_en_memoria
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.idempotency import IdempotencyRepo
 from motoshop_api.erp.invoicing.schemas import InvoiceCreate
-from motoshop_api.erp.invoicing.store import _unica_coincidencia
 from motoshop_api.erp.invoicing.totals import header_totals, line_totals
 from motoshop_api.erp.journal import JournalRepo
 from motoshop_api.erp.masters.validators import (
@@ -151,14 +151,8 @@ class _FakeProductMap(dict):
     """
 
     def get(self, key: Any, default: Any = None) -> Any:
-        code = str(key)
-        if dict.__contains__(self, code):
-            return dict.__getitem__(self, code)
-        clean = code.strip()
-        if not clean:
-            return default
-        row = _unica_coincidencia(clean, [r for r in self.values() if isinstance(r, dict)])
-        return default if row is None else row
+        stored = clave_en_memoria(self, key)
+        return default if stored is None else dict.__getitem__(self, stored)
 
 
 @dataclass
