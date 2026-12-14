@@ -213,6 +213,16 @@ def _sincronizar_dependencias(log: logging.Logger) -> None:
         log.exception("deps: no se pudo sincronizar; la API arranca igual")
 
 
+def _sincronizar_permisos(log: logging.Logger) -> None:
+    """Da a app_writer los permisos que declaran los archivos de grants (nunca frena)."""
+    try:
+        import sync_db_grants
+
+        sync_db_grants.sincronizar(log=log)
+    except Exception:
+        log.exception("permisos: no se pudieron revisar; la API arranca igual")
+
+
 def main() -> int:
     log = _configurar_logs()
     try:
@@ -228,6 +238,7 @@ def main() -> int:
         )
         _liberar_puerto(log)
         _sincronizar_dependencias(log)
+        _sincronizar_permisos(log)
         import uvicorn
 
         # log_config=None: sin dictConfig, los loggers de uvicorn propagan al
