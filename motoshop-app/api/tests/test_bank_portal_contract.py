@@ -350,6 +350,34 @@ class _PaginaLogin:
         return self._huella
 
 
+class _CampoLoginFalla(_CampoLogin):
+    """Campo cuyo `wait_for` falla: Angular no alcanzó a pintarlo."""
+
+    def wait_for(self, *, state: str, timeout: int) -> None:
+        self.waits.append((state, timeout))
+        raise RuntimeError("angular no pintó el campo")
+
+
+class _PaginaLoginConRecarga(_PaginaLogin):
+    """Login donde Angular no pinta el campo de usuario hasta recargar una vez."""
+
+    def __init__(self, huella: dict[str, object] | None = None) -> None:
+        super().__init__(huella)
+        self.recargas = 0
+        self._fallar_usuario = True
+
+    def goto(self, _url: str, *, wait_until: str | None = None) -> None:
+        self.recargas += 1
+
+    def locator(self, selector: str) -> _CampoLogin:
+        if self._fallar_usuario and "username" in selector:
+            self._fallar_usuario = False
+            campo = _CampoLoginFalla()
+            self.campos.append(campo)
+            return campo
+        return super().locator(selector)
+
+
 def _sesion_login(pagina: _PaginaLogin):
     from motoshop_api.erp.bankreconciliation.scraper import PlaywrightPortalSession
 
@@ -372,10 +400,61 @@ def test_escribir_credenciales_espera_angular_y_acota_clicks(
     _sesion_login(pagina).escribir_credenciales("usuario-de-prueba", "clave-de-prueba")
 
     assert [campo.waits for campo in pagina.campos] == [
-        [("visible", 20_000)],
-        [("visible", 20_000)],
+        [("visible", 45_000)],
+        [("visible", 45_000)],
     ]
     assert [campo.timeouts for campo in pagina.campos] == [[15_000], [15_000]]
+
+
+def test_login_recarga_una_vez_si_angular_no_pinta_el_campo_de_usuario(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Render a medias (RAM ajustada): recarga el login UNA vez y entra."""
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _s: None)
+    pagina = _PaginaLoginConRecarga()
+
+    _sesion_login(pagina).escribir_credenciales("usuario1", "4321")
+
+    assert pagina.recargas == 1, "recargó el login exactamente una vez"
+    tecleado = "".join(tecla for tecla, _ in pagina.keyboard.teclas)
+    assert tecleado == "usuario14321", "tecleó bien tras la recarga"
+
+
+def test_login_no_recarga_si_esta_desactivado_y_propaga_el_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Con `BANK_LOGIN_RECARGA_REINTENTO=0` no recarga: propaga el error claro."""
+    monkeypatch.setattr(scraper_module.time, "sleep", lambda _s: None)
+    monkeypatch.setenv("BANK_LOGIN_RECARGA_REINTENTO", "0")
+    pagina = _PaginaLoginConRecarga()
+
+    with pytest.raises(scraper_module.BankScrapeError) as exc:
+        _sesion_login(pagina).escribir_credenciales("usuario1", "4321")
+
+    assert exc.value.codigo == scraper_module.CODIGO_PORTAL_NO_DISPONIBLE
+    assert pagina.recargas == 0, "no recargó"
+
+
+def test_timeouts_de_login_configurables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Los timeouts del login se suben por entorno y validan mínimos."""
+    monkeypatch.setenv("BANK_LOGIN_CAMPO_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("BANK_LOGIN_BOTON_TIMEOUT_SECONDS", "30")
+    assert scraper_module._login_campo_timeout_ms() == 60_000
+    assert scraper_module._login_boton_timeout_s() == 30.0
+
+    # Valor inválido o por debajo del mínimo -> vuelve al valor por defecto.
+    monkeypatch.setenv("BANK_LOGIN_CAMPO_TIMEOUT_SECONDS", "no-numero")
+    assert scraper_module._login_campo_timeout_ms() == int(
+        scraper_module._DEFAULT_LOGIN_CAMPO_TIMEOUT_S * 1000
+    )
+    monkeypatch.setenv("BANK_LOGIN_BOTON_TIMEOUT_SECONDS", "0")
+    assert scraper_module._login_boton_timeout_s() == scraper_module._DEFAULT_LOGIN_BOTON_TIMEOUT_S
+
+
+def test_login_campo_timeout_por_defecto_es_45s() -> None:
+    """El default del campo subió de 20 s a 45 s para el render lento de Angular."""
+    assert scraper_module._DEFAULT_LOGIN_CAMPO_TIMEOUT_S == 45.0
+    assert scraper_module._login_campo_timeout_ms() == 45_000
 
 
 def test_login_teclea_y_mueve_el_mouse_a_ritmo_humano(

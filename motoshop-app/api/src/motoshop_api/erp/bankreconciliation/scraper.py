@@ -210,6 +210,16 @@ TECLA_CLAVE_MS = (110, 240)
 #: Tiempo que la tecla queda presionada (ms).
 TECLA_PRESIONADA_MS = (35, 90)
 
+#: Esperas del render del login (Angular) y su reintento. Configurables porque un
+#: nodo con poca RAM pinta lento: 20 s para el campo y 8 s para el botón se
+#: quedaban cortos y tumbaban el ingreso en frío ("campo de usuario no visible").
+#: Ver `_login_campo_timeout_ms` y afines.
+ENV_LOGIN_CAMPO_TIMEOUT_S = "BANK_LOGIN_CAMPO_TIMEOUT_SECONDS"
+ENV_LOGIN_BOTON_TIMEOUT_S = "BANK_LOGIN_BOTON_TIMEOUT_SECONDS"
+ENV_LOGIN_RECARGA_REINTENTO = "BANK_LOGIN_RECARGA_REINTENTO"
+_DEFAULT_LOGIN_CAMPO_TIMEOUT_S = 45.0
+_DEFAULT_LOGIN_BOTON_TIMEOUT_S = 20.0
+
 #: Lo que la página del banco ve del navegador al terminar de escribir (sin
 #: datos personales): permite comparar una corrida contra un ingreso manual.
 _SCRIPT_HUELLA_LOGIN = """() => ({
@@ -1744,6 +1754,37 @@ def _reconexion_habilitada() -> bool:
     return bruto not in {"0", "false", "no", "off"}
 
 
+def _segundos_env(nombre: str, por_defecto: float, *, minimo: float) -> float:
+    """Lee `nombre` como segundos; vuelve al valor por defecto si falta o es inválido."""
+    bruto = os.environ.get(nombre, "").strip()
+    if not bruto:
+        return por_defecto
+    try:
+        valor = float(bruto)
+    except ValueError:
+        return por_defecto
+    return valor if valor >= minimo else por_defecto
+
+
+def _login_campo_timeout_ms() -> int:
+    """Espera máxima (ms) a que Angular pinte un campo del login (configurable)."""
+    return int(
+        _segundos_env(ENV_LOGIN_CAMPO_TIMEOUT_S, _DEFAULT_LOGIN_CAMPO_TIMEOUT_S, minimo=5.0)
+        * 1000
+    )
+
+
+def _login_boton_timeout_s() -> float:
+    """Espera máxima (s) a que Angular habilite el botón de ingreso (configurable)."""
+    return _segundos_env(ENV_LOGIN_BOTON_TIMEOUT_S, _DEFAULT_LOGIN_BOTON_TIMEOUT_S, minimo=1.0)
+
+
+def _login_recarga_reintento_habilitado() -> bool:
+    """¿Recargar el login una vez si Angular no pintó el campo de usuario? (sí)."""
+    bruto = os.environ.get(ENV_LOGIN_RECARGA_REINTENTO, "true").strip().lower()
+    return bruto not in {"0", "false", "no", "off"}
+
+
 def _version_instalada(paquete: str) -> str | None:
     """Versión instalada de `paquete`, o `None` si no está (no lo importa)."""
     try:
@@ -2291,8 +2332,7 @@ class PlaywrightPortalSession:
         llenado a velocidad de robot es lo que el banco rechaza.
         """
         t0 = time.monotonic()
-        campo_usuario = self._localizar(self._spec("login_usuario"))
-        self._esperar_campo_login(campo_usuario, "usuario")
+        campo_usuario = self._esperar_campo_usuario_con_recarga()
         _pausa_humana(PAUSA_LECTURA_LOGIN_S)
         self._acercar_mouse(campo_usuario)
         self._click_acotado(campo_usuario, 15_000)
@@ -2377,10 +2417,33 @@ class PlaywrightPortalSession:
         )
         return {clave: datos.get(clave) for clave in claves}
 
+    def _esperar_campo_usuario_con_recarga(self) -> Any:
+        """Espera el campo de usuario; si Angular no lo pinta, recarga el login UNA vez.
+
+        En PC con RAM ajustada Angular a veces pinta el cascarón del login
+        (título, botón deshabilitado) pero no el campo de usuario. Recargar
+        `/autenticacion` es seguro —es pre-sesión, no es un intento de login y no
+        dispara el enfriamiento del banco— y reinicia el render. Si tras la
+        recarga sigue sin aparecer, se propaga el error claro de siempre.
+        """
+        campo = self._localizar(self._spec("login_usuario"))
+        try:
+            self._esperar_campo_login(campo, "usuario")
+            return campo
+        except BankScrapeError:
+            if not _login_recarga_reintento_habilitado():
+                raise
+        self.ir_a_autenticacion()
+        campo = self._localizar(self._spec("login_usuario"))
+        self._esperar_campo_login(campo, "usuario")
+        return campo
+
     def _esperar_campo_login(
-        self, campo: Any, nombre: str, timeout_ms: int = 20_000
+        self, campo: Any, nombre: str, timeout_ms: int | None = None
     ) -> None:
         """Espera el render visible de Angular antes de interactuar con el campo."""
+        if timeout_ms is None:
+            timeout_ms = _login_campo_timeout_ms()
         objetivo = getattr(campo, "first", campo)
         esperar = getattr(objetivo, "wait_for", None)
         if callable(esperar):
@@ -2414,8 +2477,10 @@ class PlaywrightPortalSession:
             ),
         )
 
-    def esperar_boton_login_habilitado(self, timeout_s: float = 8.0) -> bool:
+    def esperar_boton_login_habilitado(self, timeout_s: float | None = None) -> bool:
         """Da tiempo a Angular para validar y habilitar el formulario."""
+        if timeout_s is None:
+            timeout_s = _login_boton_timeout_s()
         boton = self._localizar(self._spec("login_enviar"))
         limite = time.monotonic() + timeout_s
         while time.monotonic() < limite:
