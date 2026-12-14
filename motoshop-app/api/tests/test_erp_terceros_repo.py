@@ -92,8 +92,14 @@ def test_create_tercero_writes_terceros_and_tercecorreo_committed():
 
     response = repo.create(_body(), **_save_kwargs())
 
-    assert store.terceros["900123456"]["nomcom"] == "Andrés Garcés"
-    assert store.terceros["900123456"]["tipnit"] == "N"
+    # SgHermes parity: names in upper case, DIAN document code (the old web
+    # letter "N" becomes "31"), jurídica "J", main e-mail in corele, cliente.
+    assert store.terceros["900123456"]["nomcom"] == "ANDRÉS GARCÉS"
+    assert store.terceros["900123456"]["nomter"] == "ANDRÉS"
+    assert store.terceros["900123456"]["tipnit"] == "31"
+    assert store.terceros["900123456"]["perjur"] == "J"
+    assert store.terceros["900123456"]["corele"] == "aj@example.com"
+    assert store.terceros["900123456"]["cliter"] == "SI"
     assert store.terceros["900123456"]["cupblo"] == "R"
     emails = [e for e in store.tercecorreo if e["nitter"] == "900123456"]
     assert emails == [{"nitter": "900123456", "corele": "aj@example.com"}]
@@ -119,7 +125,38 @@ def test_create_tercero_accepts_razsoc_juridica_and_dv_zero():
         nomcom=None, apeter=None, nomter=None,
     )
     repo.create(body, **_save_kwargs())
-    assert store.terceros[nit]["nomcom"] == "Distribuidora Andina SA"
+    assert store.terceros[nit]["nomcom"] == "DISTRIBUIDORA ANDINA SA"
+
+
+@pytest.mark.parametrize(
+    ("tipnit", "digter", "stored"),
+    [("13", "", "13"), ("C", "", "13"), ("31", "8", "31"), ("N", "8", "31")],
+)
+def test_create_tercero_stores_the_dian_document_code(tipnit, digter, stored):
+    """SgHermes keeps DIAN codes in tipnit (13 cédula, 31 NIT); a cédula has no
+    verification digit to check, the NIT does under both spellings."""
+    store = FakeMastersStore()
+    repo = _repo(store)
+    repo.create(_body(tipnit=tipnit, digter=digter, perjur="N"), **_save_kwargs())
+    assert store.terceros["900123456"]["tipnit"] == stored
+    assert store.terceros["900123456"]["perjur"] == "N"
+
+
+def test_create_tercero_nit_31_still_checks_the_verification_digit():
+    store = FakeMastersStore()
+    repo = _repo(store)
+    with pytest.raises(LegacyValidationError) as exc:
+        repo.create(_body(tipnit="31", digter="3"), **_save_kwargs())
+    assert "digter" in exc.value.fields
+    assert store.terceros == {}
+
+
+def test_create_tercero_without_email_leaves_corele_empty_and_cliter_no_is_kept():
+    store = FakeMastersStore()
+    repo = _repo(store)
+    repo.create(_body(emails=[], cliter="NO"), **_save_kwargs())
+    assert store.terceros["900123456"]["corele"] == ""
+    assert store.terceros["900123456"]["cliter"] == "NO"
 
 
 # ─── MW-1s2: duplicate identification ──────────────────────────
@@ -219,7 +256,7 @@ def test_edit_tercero_updates_fields_and_replaces_emails():
 
     assert store.terceros["900123456"]["dirter"] == "Av Siempre Viva 742"
     assert store.terceros["900123456"]["telter"] == "3199998888"
-    assert store.terceros["900123456"]["nomter"] == "Andrés"  # untouched fields kept
+    assert store.terceros["900123456"]["nomter"] == "ANDRÉS"  # untouched fields kept
     emails = [e for e in store.tercecorreo if e["nitter"] == "900123456"]
     assert emails == [{"nitter": "900123456", "corele": "nuevo@example.com"}]
     assert updated["emails"] == ["nuevo@example.com"]

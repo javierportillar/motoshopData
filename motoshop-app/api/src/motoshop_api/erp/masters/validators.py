@@ -115,6 +115,31 @@ def nit_verification_digit(nitter: str) -> str:
 
 # ═══ Tercero validation (BotGuarMa parity, MW-1) ═════════════════════════
 
+# SgHermes stores the DIAN document-type code in `terceros.tipnit` ("13"
+# cédula, "31" NIT: every row of both businesses' masters). The web form used
+# to send "C"/"N"; those letters are still accepted and translated.
+TIPNIT_CEDULA = "13"
+TIPNIT_NIT = "31"
+_LEGACY_TIPNIT = {"N": TIPNIT_NIT, "C": TIPNIT_CEDULA}
+
+# `terceros.perjur`: "N" natural, "J" jurídica in SgHermes. The web form sent
+# "S" for jurídica; it is still accepted and stored as "J".
+_LEGACY_PERJUR = {"S": "J"}
+
+# Text SgHermes keeps in upper case (its own screens type it that way).
+_UPPER_FIELDS = ("nomter", "nomter2", "apeter", "apeter2", "razsoc", "nomcom", "dirter")
+
+
+def normalize_tipnit(value: Any) -> str:
+    """DIAN code for `tipnit`; legacy web letters N/C become 31/13."""
+    text = str(value or "").strip().upper()
+    return _LEGACY_TIPNIT.get(text, text)
+
+
+def normalize_perjur(value: Any) -> str:
+    text = str(value or "N").strip().upper()
+    return _LEGACY_PERJUR.get(text, text)
+
 
 def _compose_nomcom(body: Mapping[str, Any]) -> str:
     razsoc = (body.get("razsoc") or "").strip()
@@ -134,10 +159,11 @@ def validate_tercero_create(row: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize + aggregate-validate a TerceroCreate dump; raises 422-fields."""
     errors: dict[str, str] = {}
 
+    tipnit = normalize_tipnit(row.get("tipnit"))
     nitter = str(row.get("nitter") or "").strip()
     if not nitter:
         errors["nitter"] = "Identificación (nitter) requerida"
-    elif (row.get("tipnit") or "").strip() == "N":
+    elif tipnit == TIPNIT_NIT:
         supplied = (row.get("digter") or "").strip()
         expected = nit_verification_digit(nitter)
         if supplied != expected:
@@ -155,9 +181,21 @@ def validate_tercero_create(row: Mapping[str, Any]) -> dict[str, Any]:
     if errors:
         raise LegacyValidationError(errors, "Tercero con datos no válidos")
 
+    normalized = dict(row)
+    for field in _UPPER_FIELDS:
+        if normalized.get(field):
+            normalized[field] = str(normalized[field]).strip().upper()
+    emails = [str(e).strip() for e in (row.get("emails") or []) if str(e).strip()]
     return {
-        **row,
-        "nomcom": (row.get("nomcom") or "").strip() or _compose_nomcom(row),
+        **normalized,
+        "tipnit": tipnit,
+        "perjur": normalize_perjur(row.get("perjur")),
+        "nomcom": (normalized.get("nomcom") or "").strip() or _compose_nomcom(normalized),
+        # SgHermes reads the main e-mail from `terceros.corele`; the full list
+        # stays in `tercecorreo`.
+        "corele": emails[0] if emails else "",
+        "cliter": "NO" if str(row.get("cliter") or "SI").strip().upper() == "NO" else "SI",
+        "emails": emails,
         "regven": "S",  # legacy default for active registrations
         "feccrea": row.get("feccrea", ""),  # real repo stamps the server date
     }

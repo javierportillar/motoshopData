@@ -144,7 +144,7 @@ def test_gerente_create_201_journaled_and_audited():
     assert log["action"] == "create"
     assert log["target_type"] == "tercero"
     assert log["target_id"] == "900123456"
-    assert log["payload"]["after"]["nomcom"] == "Andrés Garcés"
+    assert log["payload"]["after"]["nomcom"] == "ANDRÉS GARCÉS"
     assert log["status"] == "success"
 
 
@@ -173,7 +173,7 @@ def test_gerente_edit_records_before_after_snapshot():
     assert log["action"] == "update"
     assert log["target_type"] == "tercero"
     assert log["target_id"] == "900123456"
-    assert log["payload"]["before"]["dirter"] == "Cra 5 #20-10"
+    assert log["payload"]["before"]["dirter"] == "CRA 5 #20-10"
     assert log["payload"]["after"]["dirter"] == "Av Perú 555"
 
 

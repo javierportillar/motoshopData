@@ -32,7 +32,7 @@ import os
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import sqlalchemy.exc
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -40,10 +40,11 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import bindparam
 
+from motoshop_api.app_writes.repo import get_audit_repo
 from motoshop_api.auth.deps import get_current_user
 from motoshop_api.auth.users import User, cashier_label
 from motoshop_api.erp.engine import ErpSaveFailed
-from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant
+from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant, require_erp_write
 from motoshop_api.erp.invoicing.repo import (
     INVOICE_CODCON,
     LEGACY_CASH_REGISTER,
@@ -57,6 +58,7 @@ from motoshop_api.erp.invoicing.schemas import (
     InvoiceLineIn,
     InvoicePaymentIn,
 )
+from motoshop_api.erp.masters.repo import get_terceros_repo
 from motoshop_api.erp.masters.validators import (
     InactiveMasterError,
     LegacyValidationError,
@@ -726,3 +728,176 @@ def get_comprobante_foto(
         headers={"Cache-Control": "private, max-age=300"},
     )
 
+
+# ─── nuevo cliente desde la caja ─────────────────────────────────
+
+
+class PosCustomerCreate(BaseModel):
+    """Alta rápida de un cliente desde la caja (``POST /api/pos/customers``).
+
+    Sólo los datos que pide la caja; el resto lo completa el mismo camino de
+    escritura de Maestros → Terceros (``terceros`` + ``tercecorreo``, diario y
+    reversión), con los valores que usa SgHermes: tipo de documento DIAN,
+    marcado como cliente, activo y sin bloqueo de cartera.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    # 13 cédula · 31 NIT · 22 cédula de extranjería (códigos DIAN de SgHermes).
+    tipnit: Literal["13", "31", "22"] = "13"
+    nitter: str = Field(min_length=3, max_length=15, pattern=r"^\d+$")
+    nombres: str = Field(default="", max_length=61)
+    apellidos: str = Field(default="", max_length=61)
+    razsoc: str = Field(default="", max_length=100)
+    dirter: str = Field(default="", max_length=100)
+    telter: str = Field(default="", max_length=50)
+    email: str | None = Field(default=None, max_length=100)
+
+
+def _dos_partes(texto: str) -> tuple[str, str]:
+    """``"JUAN CARLOS"`` → (``JUAN``, ``CARLOS``); cada parte cabe en 30."""
+    palabras = texto.split()
+    if not palabras:
+        return "", ""
+    return palabras[0][:30], " ".join(palabras[1:])[:30]
+
+
+def pos_customer_to_tercero(body: PosCustomerCreate) -> Any:
+    """Traduce el alta de la caja al ``TerceroCreate`` de Maestros."""
+    from motoshop_api.erp.masters.schemas import TerceroCreate
+    from motoshop_api.erp.masters.validators import TIPNIT_NIT, nit_verification_digit
+
+    nitter = body.nitter.strip()
+    razsoc = body.razsoc.strip()
+    nomter, nomter2 = _dos_partes(body.nombres)
+    apeter, apeter2 = _dos_partes(body.apellidos)
+    email = (body.email or "").strip()
+    return TerceroCreate(
+        nitter=nitter,
+        tipnit=body.tipnit,
+        # SgHermes guarda el DV del NIT; en cédulas lo deja vacío o lo teclea.
+        digter=nit_verification_digit(nitter) if body.tipnit == TIPNIT_NIT else "",
+        perjur="J" if razsoc else "N",
+        nomter=nomter or None,
+        nomter2=nomter2 or None,
+        apeter=apeter or None,
+        apeter2=apeter2 or None,
+        razsoc=razsoc or None,
+        dirter=body.dirter.strip(),
+        telter=body.telter.strip(),
+        cliter="SI",
+        cupblo="R",
+        inater="NO",
+        emails=[email] if email else [],
+    )
+
+
+# Campos de Maestros → campos del formulario de la caja.
+_CAMPOS_CAJA = {"nomter": "nombres", "apeter": "apellidos", "emails": "email"}
+
+
+@router.post("/customers", status_code=201)
+def create_pos_customer(
+    body: PosCustomerCreate,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+    x_request_id: Annotated[str | None, Header(alias="X-Request-Id")] = None,
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(require_erp_write),
+    repo: Any = Depends(get_terceros_repo),
+    audit: Any = Depends(get_audit_repo),
+) -> dict:
+    """Crea el cliente en el maestro de terceros de SgHermes desde la caja.
+
+    Lo puede hacer quien vende (admin, gerente, vendedor); editar terceros
+    sigue reservado a Maestros (admin/gerente).
+    """
+    import uuid
+
+    from motoshop_api.erp.masters.router import _log_audit, _validate_idempotency_key
+    from motoshop_api.erp.masters.validators import DuplicateMasterError
+
+    _validate_idempotency_key(idempotency_key)
+    request_id = x_request_id or str(uuid.uuid4())
+    try:
+        tercero = pos_customer_to_tercero(body)
+        response = repo.create(
+            tercero,
+            tenant=tenant.id,
+            empresa=tenant.erp.empresa,
+            actor=user.username,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+        )
+    except LegacyValidationError as exc:
+        fields = {_CAMPOS_CAJA.get(k, k): v for k, v in exc.fields.items()}
+        raise HTTPException(
+            status_code=HTTP_422, detail={"message": exc.message, "fields": fields}
+        ) from exc
+    except DuplicateMasterError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": f"Ya existe un tercero con el documento {exc.value}",
+                "field": "nitter",
+                "code": "tercero_existe",
+            },
+        ) from exc
+    except ErpSaveFailed:
+        raise  # contrato 503 reintentable (handler en main.py)
+    _log_audit(
+        audit, user, "create", "tercero", response["nitter"], request_id,
+        payload={"before": None, "after": response, "origen": "pos"},
+    )
+    return response
+
+
+def _plano(texto: str) -> str:
+    """Minúsculas y sin tildes, para comparar como lo hace MySQL (latin1_ci)."""
+    import unicodedata
+
+    descompuesto = unicodedata.normalize("NFKD", texto.casefold())
+    return "".join(c for c in descompuesto if not unicodedata.combining(c))
+
+
+@router.get("/customers")
+def search_pos_customers(
+    search: str = "",
+    limit: int = Query(8, ge=1, le=20),
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    repo: Any = Depends(get_terceros_repo),
+) -> list[dict]:
+    """Busca clientes para la caja por documento o nombre.
+
+    Cada palabra debe aparecer (en cualquier orden: ``perez juan`` encuentra
+    ``JUAN CARLOS PEREZ``). El documento exacto va primero, luego los que
+    empiezan por lo escrito. Con el permiso de vender basta; Maestros no.
+    """
+    palabras = [_plano(p) for p in search.split() if p.strip()]
+    if not palabras:
+        return []
+    semilla = max(search.split(), key=len)
+    filas = repo.list(search=semilla, limit=60, offset=0)
+
+    buscado = _plano(search.strip())
+
+    def coincide(fila: dict) -> bool:
+        texto = _plano(f"{fila.get('nitter') or ''} {fila.get('nomcom') or ''}")
+        return all(p in texto for p in palabras)
+
+    def orden(fila: dict) -> tuple[int, str]:
+        nit = str(fila.get("nitter") or "")
+        nombre = _plano(str(fila.get("nomcom") or ""))
+        if nit == search.strip():
+            rango = 0
+        elif nit.startswith(search.strip()):
+            rango = 1
+        elif nombre.startswith(buscado):
+            rango = 2
+        else:
+            rango = 3
+        return rango, nombre
+
+    encontrados = sorted((f for f in filas if coincide(f)), key=orden)
+    campos = ("nitter", "tipnit", "nomcom", "dirter", "telter", "cupblo", "inater")
+    return [{c: f.get(c) for c in campos} for f in encontrados[:limit]]
