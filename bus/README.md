@@ -20,7 +20,7 @@ El reporte completo de cada PC se queda en esa PC, y el operador se lo lleva al 
 Un archivo nuevo por mensaje; nunca se edita uno enviado.
 
 - **Nombre:** `bus/<nodo>/outbox/NNNN-<nodo>-<AAAAMMDDTHHMMZ>.md`. El auditor escribe en `bus/<nodo>/inbox/`.
-- **Contenido:** el formato está en `infra/dev_env/fase0/AGENTE_PC_FASE0.md` §4 (rama `feat/dev-env-deployment`). Máximo 25 líneas.
+- **Contenido:** el formato está en `infra/dev_env/fase0/INSTRUCCIONES_PC_FASE0.md` §4 (rama `feat/dev-env-deployment`). Máximo 25 líneas.
 
 ## Montaje en una PC
 
