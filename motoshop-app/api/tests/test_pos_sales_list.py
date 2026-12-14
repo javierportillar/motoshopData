@@ -110,12 +110,48 @@ def test_lista_la_venta_del_pos_con_detalle(engine) -> None:
     assert venta["pagos"][0]["codpag"] == "F01"
 
 
-def test_no_lista_documentos_sin_journal(engine) -> None:
-    """Una factura hecha a mano en SgHermes no tiene fila en el journal."""
+def test_lista_tambien_las_facturas_hechas_en_sghermes(engine) -> None:
+    """Con la PC encendida se ven todas las facturas del día, no sólo las del POS.
+
+    El 2026-12-13 MasVital facturó 19 veces desde el escritorio y la página
+    salía vacía porque sólo listaba lo que tenía fila en el journal.
+    """
     with engine.begin() as conn:
         conn.execute(text(
             "INSERT INTO facventas VALUES ('9999','S15','FVP','2026-11-05 11:00:00',"
             "'222222222','MANUAL','1151970853','C1','F01',50,'B')"
+        ))
+        conn.execute(text(
+            "INSERT INTO detfventas VALUES ('9999','S15',1,'3003','Chia 500g',"
+            "1,50,50,'BD01','001')"
+        ))
+
+    resp = _cliente().get("/api/pos/sales?fecha=2026-11-05")
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["fuente"] == "en_vivo"
+    por_doc = {v["documento"]: v for v in data["ventas"]}
+    assert list(por_doc) == ["FVP9999", "FVP3782"]
+    assert por_doc["FVP9999"]["origen"] == "SgHermes"
+    assert por_doc["FVP9999"]["lineas"][0]["codprod"] == "3003"
+    assert por_doc["FVP3782"]["origen"] == "POS web"
+
+
+def test_no_lista_notas_de_devolucion_ni_otros_estados(engine) -> None:
+    """Mismo criterio que las ventas del día: vigentes (B) y sin notas S16."""
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO facventas VALUES ('120','S16','NC','2026-11-05 12:00:00',"
+            "'222222222','DEVOLUCION','1151970853','C1','F01',-50,'B')"
+        ))
+        conn.execute(text(
+            "INSERT INTO facventas VALUES ('9997','S15','FVP','2026-11-05 12:30:00',"
+            "'222222222','SIN TERMINAR','1151970853','C1','F01',70,'P')"
+        ))
+        conn.execute(text(
+            "INSERT INTO facventas VALUES ('9996','S15','FVP','2026-11-04 12:30:00',"
+            "'222222222','AYER','1151970853','C1','F01',70,'B')"
         ))
 
     resp = _cliente().get("/api/pos/sales?fecha=2026-11-05")
