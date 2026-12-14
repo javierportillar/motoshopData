@@ -756,6 +756,7 @@ class ERPRepository:
             from sqlalchemy import text
 
             from motoshop_api.db.engine import get_engine
+            from motoshop_api.erp.common.codprod import buscar_producto_con_relleno
 
             with get_engine().connect() as conn:
                 rows = conn.execute(
@@ -766,7 +767,12 @@ class ERPRepository:
                     ),
                     {"c": clean},
                 ).fetchall()
-            return _producto_desde_mysql(rows[0]) if rows else None
+                if rows:
+                    return _producto_desde_mysql(rows[0])
+                # Legacy keys with invisible padding ("\n28GM003" in MotoShop,
+                # "7707322030250\n" in MasVital) only answer without it.
+                padded = buscar_producto_con_relleno(conn, clean, _COLUMNAS_PRODUCTOS_POS)
+            return _producto_desde_mysql(padded) if padded is not None else None
         except Exception as e:
             logger.info("Producto por código sin MySQL para %s: %s", tenant_id, e)
 
@@ -781,17 +787,18 @@ class ERPRepository:
         return respaldo[0] if respaldo else None
 
 
-_SELECT_PRODUCTOS_POS = (
-    "SELECT codprod, nomprod, codbar, codmed, codlin1, "
+_COLUMNAS_PRODUCTOS_POS = (
+    "codprod, nomprod, codbar, codmed, codlin1, "
     "COALESCE(pvsini, pvconi, 0) as price, "
     "COALESCE(exiprod, 0) as stock, "
-    "COALESCE(impinvi, 19.0) as tax_rate "
-    "FROM productos "
+    "COALESCE(impinvi, 19.0) as tax_rate"
 )
+_SELECT_PRODUCTOS_POS = f"SELECT {_COLUMNAS_PRODUCTOS_POS} FROM productos "
 
 
 def _producto_desde_mysql(r: Any) -> ProductSearchResult:
-    m = r._mapping
+    """A MySQL row (or the dict of the padded fallback) as a POS product."""
+    m = r if isinstance(r, dict) else r._mapping
     return ProductSearchResult(
         sku=str(m["codprod"] or "").strip(),
         name=str(m["nomprod"] or "").strip(),
