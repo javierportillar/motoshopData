@@ -42,6 +42,7 @@ from motoshop_api.erp.cash.repo import NUMPAG_MAX_LEN
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.idempotency import IdempotencyRepo
 from motoshop_api.erp.invoicing.schemas import InvoiceCreate
+from motoshop_api.erp.invoicing.store import _unica_coincidencia
 from motoshop_api.erp.invoicing.totals import header_totals, line_totals
 from motoshop_api.erp.journal import JournalRepo
 from motoshop_api.erp.masters.validators import (
@@ -140,6 +141,26 @@ class InvoiceStore(Protocol):
     def commit(self) -> None: ...
 
 
+class _FakeProductMap(dict):
+    """Fake twin of ``RealInvoiceStore.find_producto``.
+
+    Exact key first; on a miss, the key without the invisible padding some
+    legacy codes carry (``"7707322030250\\n"`` in MasVital). Only ``get`` is
+    tolerant: indexing and ``in`` stay exact, as the tests that seed the
+    store expect.
+    """
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        code = str(key)
+        if dict.__contains__(self, code):
+            return dict.__getitem__(self, code)
+        clean = code.strip()
+        if not clean:
+            return default
+        row = _unica_coincidencia(clean, [r for r in self.values() if isinstance(r, dict)])
+        return default if row is None else row
+
+
 @dataclass
 class FakeInvoiceStore:
     """In-memory twin of the legacy invoice tables."""
@@ -168,7 +189,7 @@ class FakeInvoiceStore:
                 "emppro": "SI",
             },
         }
-        self.productos: dict[str, dict] = {
+        self.productos: dict[str, dict] = _FakeProductMap({
             "PROD1": {
                 "codprod": "PROD1",
                 "nomprod": "BUJA NGK",
@@ -184,7 +205,7 @@ class FakeInvoiceStore:
                 "actprod": "A",
                 "exiprod": Decimal("80"),
             },
-        }
+        })
         self.sellers: dict[str, dict] = {
             "VEN01": {"nitvend": "VEN01", "nombre": "MOTOSHOP CALI"},
             "900123456": {"nitvend": "900123456", "nombre": "MOTOSHOP CALI"},
@@ -458,11 +479,16 @@ class _BaseInvoicesRepo:
             fields["nitvend"] = "El vendedor está inactivo en SgHermes"
 
         lines: list[dict] = []
+        # The key as SgHermes stores it, per line: the lookup tolerates the
+        # invisible padding of some legacy codes ("7707322030250\n") that the
+        # POS trims, but detfventas and the stock UPDATE need the real key.
+        codprods: list[str] = []
         for index, line in enumerate(body.lines):
             product = self.store.productos.get(line.codprod)
             if product is None:
                 fields[f"lines[{index}].codprod"] = "El producto no existe"
                 continue
+            codprods.append(str(product.get("codprod") or line.codprod))
             try:
                 ensure_master_active(product, "producto")
             except InactiveMasterError:
@@ -507,6 +533,7 @@ class _BaseInvoicesRepo:
         return {
             "totals": totals,
             "lines": lines,
+            "codprods": codprods,
             "seller_name": seller_name(seller or {}),
         }
 
@@ -622,7 +649,7 @@ class _BaseInvoicesRepo:
                 "numfven": number,
                 "codclas": doc_class,
                 "numite": index + 1,
-                "codprod": line.codprod,
+                "codprod": computed["codprods"][index],
                 "nomdet": (line.nomdet or "")[:300],
                 "candet": line.candet,
                 "valuni": line.valuni,
@@ -739,7 +766,7 @@ class _BaseInvoicesRepo:
                         )
                     }
                 )
-            self.store.stage_stock_decrement(line.codprod, line.candet)
+            self.store.stage_stock_decrement(computed["codprods"][index], line.candet)
 
 
 class FakeInvoicesRepo(_BaseInvoicesRepo):
