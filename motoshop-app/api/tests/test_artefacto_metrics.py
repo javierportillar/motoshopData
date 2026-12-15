@@ -12,7 +12,12 @@ from pathlib import Path
 
 import duckdb
 
-from motoshop_api.metrics.artefacto import TABLAS_ARTEFACTO, VENTANA_POR_TABLA
+from motoshop_api.metrics.artefacto import (
+    TABLAS_ARTEFACTO,
+    TABLAS_FUERA_DEL_ARTEFACTO,
+    TABLAS_OPCIONALES,
+    VENTANA_POR_TABLA,
+)
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "motoshop_api"
 
@@ -27,13 +32,14 @@ def _tablas_en_sql() -> set[str]:
 
 def test_el_manifiesto_cubre_todas_las_tablas_del_codigo() -> None:
     en_codigo = _tablas_en_sql()
-    faltan = sorted(en_codigo - set(TABLAS_ARTEFACTO))
+    cubiertas = {*TABLAS_ARTEFACTO, *TABLAS_OPCIONALES, *TABLAS_FUERA_DEL_ARTEFACTO}
+    faltan = sorted(en_codigo - cubiertas)
     assert not faltan, f"tablas usadas y no incluidas en el artefacto: {faltan}"
 
 
 def test_el_manifiesto_no_tiene_tablas_de_mas() -> None:
     en_codigo = _tablas_en_sql()
-    sobran = sorted(set(TABLAS_ARTEFACTO) - en_codigo)
+    sobran = sorted((set(TABLAS_ARTEFACTO) | set(TABLAS_OPCIONALES)) - en_codigo)
     assert not sobran, f"tablas del artefacto que nadie lee: {sobran}"
 
 
@@ -69,6 +75,28 @@ def test_construir_deja_solo_las_tablas_del_manifiesto(tmp_path: Path) -> None:
     }
     verif.close()
     assert "tabla_que_nadie_usa" not in presentes
+
+
+def test_construir_copia_las_opcionales_que_existan(tmp_path: Path) -> None:
+    """Los egresos viajan al respaldo si el gold ya los tiene; si no, no se frena."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from build_metrics_duckdb import construir  # type: ignore[import-not-found]
+
+    origen = tmp_path / "gold.duckdb"
+    con = duckdb.connect(str(origen))
+    for tabla in TABLAS_ARTEFACTO:
+        con.execute(f"CREATE TABLE {tabla} (id INTEGER, business_date DATE)")
+    con.execute("CREATE TABLE silver_fact_egresos (id INTEGER)")
+    con.execute("INSERT INTO silver_fact_egresos VALUES (1), (2)")
+    con.close()
+
+    tamanos = construir(origen, tmp_path / "metrics.duckdb")
+
+    assert tamanos["silver_fact_egresos"] == 2
+    assert "silver_fact_egresos_detalle" not in tamanos
+    assert set(tamanos) == {*TABLAS_ARTEFACTO, "silver_fact_egresos"}
 
 
 def test_construir_falla_si_falta_una_tabla(tmp_path: Path) -> None:

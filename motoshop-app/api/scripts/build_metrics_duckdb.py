@@ -4,8 +4,9 @@ Uso:
     python scripts/build_metrics_duckdb.py <gold_completo.duckdb> <salida.duckdb>
 
 Se corre después de publicar el gold en R2. Abre el origen en sólo lectura,
-copia las 17 tablas del manifiesto y verifica que ninguna falte: si el pipeline
+copia las tablas del manifiesto y verifica que ninguna falte: si el pipeline
 renombró una tabla, este script falla en vez de publicar un archivo incompleto.
+Las tablas opcionales (egresos, pagos desglosados) se copian si el gold las trae.
 """
 
 from __future__ import annotations
@@ -23,7 +24,11 @@ _SRC_API = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC_API) not in sys.path:
     sys.path.insert(0, str(_SRC_API))
 
-from motoshop_api.metrics.artefacto import TABLAS_ARTEFACTO, VENTANA_POR_TABLA  # noqa: E402
+from motoshop_api.metrics.artefacto import (  # noqa: E402
+    TABLAS_ARTEFACTO,
+    TABLAS_OPCIONALES,
+    VENTANA_POR_TABLA,
+)
 
 
 def construir(origen: Path, destino: Path) -> dict[str, int]:
@@ -46,8 +51,9 @@ def construir(origen: Path, destino: Path) -> dict[str, int]:
             raise SystemExit(
                 "el gold no tiene estas tablas del manifiesto: " + ", ".join(faltantes)
             )
+        opcionales = [t for t in TABLAS_OPCIONALES if t in existentes]
         tamanos: dict[str, int] = {}
-        for tabla in TABLAS_ARTEFACTO:
+        for tabla in (*TABLAS_ARTEFACTO, *opcionales):
             fechas = VENTANA_POR_TABLA.get(tabla)
             if fechas:
                 # Historial largo que el backend no usa entero: se copian las

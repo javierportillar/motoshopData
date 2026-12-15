@@ -68,7 +68,15 @@ def _construir_artefacto_chico() -> Path | None:
 
 # ── Subir ───────────────────────────────────────────────────────────────
 
-def main():
+def main(solo_artefacto: bool = False):
+    """Publica el DuckDB en R2.
+
+    ``solo_artefacto=True`` (la captura incremental) sube sólo el artefacto
+    chico, que es lo que Render baja, y el gold completo únicamente si el
+    artefacto no se pudo construir. Render toma el artefacto mientras el gold
+    de R2 no sea más nuevo (ver ``_bootstrap_duckdb_from_r2``), así que no
+    hace falta resubir el gold en cada factura.
+    """
     if not R2_KEY or not R2_SECRET:
         print("ERROR: R2_ACCESS_KEY_ID y R2_SECRET_ACCESS_KEY requeridas en entorno.")
         print("Set eas from Render Dashboard > Environment Variables.")
@@ -94,13 +102,21 @@ def main():
         _upload_file(s3, PIPELINE_DB_PATH, "pipeline_runs.duckdb")
         return
 
-    _upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb")
+    if solo_artefacto:
+        metrics_path = _construir_artefacto_chico()
+        if metrics_path is not None:
+            _upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb")
+        else:
+            print("[WARN] sin artefacto chico: se sube el gold completo")
+            _upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb")
+    else:
+        _upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb")
 
-    # Artefacto chico para el backend (Render lo prefiere con
-    # R2_METRICS_ARTIFACT=1). Misma frescura, ~10x menos bytes y memoria.
-    metrics_path = _construir_artefacto_chico()
-    if metrics_path is not None:
-        _upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb")
+        # Artefacto chico para el backend (Render lo prefiere con
+        # R2_METRICS_ARTIFACT=1). Misma frescura, ~10x menos bytes y memoria.
+        metrics_path = _construir_artefacto_chico()
+        if metrics_path is not None:
+            _upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb")
     # Pipeline runs: subir como tenant-specific + legacy para transición
     _upload_file(s3, PIPELINE_DB_PATH, f"{TENANT}_pipeline_runs.duckdb")
     _upload_file(s3, PIPELINE_DB_PATH, "pipeline_runs.duckdb")
