@@ -30,6 +30,7 @@ import datetime
 import logging
 import os
 import re
+import sqlite3
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -68,6 +69,12 @@ from motoshop_api.erp.pos.comprobantes_foto import (
     ComprobanteFotoError,
     ComprobantesFotoRepo,
     get_comprobantes_foto_repo,
+)
+from motoshop_api.erp.pos.ventas_abiertas import (
+    AlmacenVentasAbiertas,
+    VentaNoValida,
+    VentaTomada,
+    get_almacen_ventas_abiertas,
 )
 from motoshop_api.erp.repo import ERPRepository, get_erp_repo
 from motoshop_api.tenants import Tenant
@@ -155,6 +162,9 @@ class PosSaleCreate(BaseModel):
     cashier: str | None = None
     notes: str | None = None
     tenant: str | None = None
+    #: Pestaña de la caja de donde sale la venta (ver `ventas_abiertas.py`):
+    #: si el admin se la llevó a su caja, aquí ya no se factura.
+    venta_abierta_id: str | None = None
 
 
 def _sku_of(item: PosSaleItem) -> str:
@@ -356,6 +366,7 @@ def create_pos_sale(
     tenant: Tenant = Depends(require_erp_tenant),
     user: User = Depends(get_current_user),
     repo: FakeInvoicesRepo | RealInvoicesRepo = Depends(get_invoices_repo),
+    ventas_abiertas: AlmacenVentasAbiertas | None = Depends(get_almacen_ventas_abiertas),
 ) -> dict:
     """Create a POS sale in the legacy ledger (the transactional engine).
 
@@ -388,16 +399,10 @@ def create_pos_sale(
         codcaj=codcaj,
         repo=repo,
     )
+    venta_abierta = _reservar_venta_abierta(ventas_abiertas, tenant, sale, user)
     try:
-        response = repo.create(
-            invoice,
-            tenant=tenant.id,
-            empresa=tenant.erp.empresa,
-            # Mantener el identificador de login para la auditoría; el endpoint
-            # de consulta lo transforma al nombre visible del perfil.
-            actor=user.username,
-            request_id=sale.id or "pos",
-            idempotency_key=key,
+        response = _crear_factura(
+            repo, invoice, tenant, user, sale, key, ventas_abiertas, venta_abierta
         )
     except LegacyValidationError as exc:
         raise HTTPException(status_code=HTTP_422, detail=exc.detail()) from exc
@@ -424,6 +429,69 @@ def create_pos_sale(
         "totals": response["totals"],
         "documentNumber": f"{response['prefven']}{response['numfven']}",
     }
+
+
+def _reservar_venta_abierta(
+    almacen: AlmacenVentasAbiertas | None, tenant: Tenant, sale: PosSaleCreate, user: User
+) -> str | None:
+    """Marca la pestaña "en cobro"; 409 si el admin ya se la llevó.
+
+    Un problema del archivo de ventas en espera nunca impide facturar.
+    """
+    if almacen is None or not sale.venta_abierta_id:
+        return None
+    try:
+        almacen.reservar_cobro(tenant.id, sale.venta_abierta_id, user.username)
+    except VentaTomada as exc:
+        raise HTTPException(
+            status_code=HTTP_409,
+            detail={
+                "message": f"{exc.por_nombre} se llevó esta venta a su caja; aquí no se facturó.",
+                "code": "venta_tomada",
+                "retryable": False,
+            },
+        ) from exc
+    except (VentaNoValida, sqlite3.Error):
+        logger.warning("ventas_abiertas: no se pudo reservar %s", sale.venta_abierta_id)
+        return None
+    return sale.venta_abierta_id
+
+
+def _crear_factura(
+    repo: Any,
+    invoice: Any,
+    tenant: Tenant,
+    user: User,
+    sale: PosSaleCreate,
+    key: str | None,
+    almacen: AlmacenVentasAbiertas | None,
+    venta_abierta: str | None,
+) -> dict:
+    """Factura y deja la pestaña cobrada (o libre si la factura no salió)."""
+    try:
+        response = repo.create(
+            invoice,
+            tenant=tenant.id,
+            empresa=tenant.erp.empresa,
+            # Mantener el identificador de login para la auditoría; el endpoint
+            # de consulta lo transforma al nombre visible del perfil.
+            actor=user.username,
+            request_id=sale.id or "pos",
+            idempotency_key=key,
+        )
+    except BaseException:
+        if almacen is not None and venta_abierta:
+            try:
+                almacen.liberar_cobro(tenant.id, venta_abierta)
+            except sqlite3.Error:
+                logger.warning("ventas_abiertas: no se pudo liberar %s", venta_abierta)
+        raise
+    if almacen is not None and venta_abierta:
+        try:
+            almacen.marcar_cobrada(tenant.id, venta_abierta)
+        except sqlite3.Error:
+            logger.warning("ventas_abiertas: no se pudo cerrar %s", venta_abierta)
+    return response
 
 
 def _consulta_del_respaldo(tenant_id: str):

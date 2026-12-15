@@ -40,3 +40,5 @@ class UserMeResponse(BaseModel):
     # Módulos efectivos = intersección de enabled_features (tenant) con allowed_modules.
     # El front usa esto para filtrar la navegación. Admin ve todo.
     effective_modules: list[str] = []
+    # Ve costo, ganancia y margen en Ventas (ajuste por rol; admin siempre).
+    ve_margen: bool = True
