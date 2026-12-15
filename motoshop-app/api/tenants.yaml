@@ -68,6 +68,7 @@ tenants:
       - sales
       - ventas-summary
       - ventas-daily
+      - vendedores
       - inventario
       - decisiones
       - analisis
