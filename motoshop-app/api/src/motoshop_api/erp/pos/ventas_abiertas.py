@@ -15,7 +15,9 @@ Por qué un SQLite en la PC (y no MySQL ni la nube):
 Reglas:
 
 - La caja manda la foto completa de sus ventas con productos o cliente
-  (``sincronizar``). Las que ya no manda se cobraron o se descartaron.
+  (``sincronizar``). Las que ya no manda se cobraron o se descartaron. La foto
+  es por navegador (``dispositivo``): el mismo usuario abierto en dos equipos
+  no borra las ventas del otro.
 - Una venta traída por el admin queda a su nombre y no vuelve a la cajera
   aunque su navegador la siga mandando; ella recibe el aviso en ``tomadas``.
 - Cobrar una venta que el admin se llevó se rechaza (``reservar_cobro``): así
@@ -58,6 +60,7 @@ CREATE TABLE IF NOT EXISTS ventas_abiertas (
   tenant          TEXT    NOT NULL,
   venta_id        TEXT    NOT NULL,
   usuario         TEXT    NOT NULL,
+  dispositivo     TEXT    NOT NULL DEFAULT '',
   nombre_usuario  TEXT    NOT NULL,
   activa          INTEGER NOT NULL DEFAULT 0,
   datos           TEXT    NOT NULL,
@@ -109,6 +112,14 @@ def _en_cobro(
     return bool(cobro_abierto) and ahora - reportada_en < COBRO_ABIERTO_S
 
 
+def _validar_dispositivo(dispositivo: str | None) -> str:
+    if not dispositivo:
+        return ""
+    if not isinstance(dispositivo, str) or not _ID_VALIDO.fullmatch(dispositivo):
+        raise VentaNoValida("dispositivo inválido")
+    return dispositivo
+
+
 def validar_id(venta_id: str) -> str:
     if not isinstance(venta_id, str) or not _ID_VALIDO.fullmatch(venta_id):
         raise VentaNoValida("id de venta inválido")
@@ -158,6 +169,7 @@ class AlmacenVentasAbiertas:
         activa_id: str | None = None,
         ahora: float | None = None,
         en_cobro: list[str] | None = None,
+        dispositivo: str = "",
     ) -> list[dict[str, Any]]:
         """Deja guardadas exactamente las ventas que manda esta caja.
 
@@ -166,6 +178,7 @@ class AlmacenVentasAbiertas:
         que su caja las quite de sus pestañas.
         """
         ahora = time.time() if ahora is None else ahora
+        dispositivo = _validar_dispositivo(dispositivo)
         if len(ventas) > MAX_VENTAS_POR_CAJA:
             raise VentaNoValida(f"más de {MAX_VENTAS_POR_CAJA} ventas abiertas")
         cobros = set(en_cobro or ())
@@ -195,10 +208,11 @@ class AlmacenVentasAbiertas:
                     continue
                 enviadas.append(venta_id)
                 con.execute(
-                    "INSERT INTO ventas_abiertas (tenant, venta_id, usuario, nombre_usuario, "
-                    "activa, datos, actualizada_en, reportada_en, cobro_abierto) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "INSERT INTO ventas_abiertas (tenant, venta_id, usuario, dispositivo, "
+                    "nombre_usuario, activa, datos, actualizada_en, reportada_en, cobro_abierto) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (tenant, venta_id) DO UPDATE SET usuario = excluded.usuario, "
+                    "dispositivo = excluded.dispositivo, "
                     "nombre_usuario = excluded.nombre_usuario, activa = excluded.activa, "
                     "datos = excluded.datos, reportada_en = excluded.reportada_en, "
                     "cobro_abierto = excluded.cobro_abierto, "
@@ -206,13 +220,14 @@ class AlmacenVentasAbiertas:
                     # sólo se mueve cuando la venta cambió de verdad.
                     "actualizada_en = CASE WHEN ventas_abiertas.datos = excluded.datos "
                     "THEN ventas_abiertas.actualizada_en ELSE excluded.actualizada_en END",
-                    (tenant, venta_id, usuario, nombre, activa, datos, ahora, ahora, cobro),
+                    (tenant, venta_id, usuario, dispositivo, nombre, activa, datos, ahora, ahora,
+                     cobro),
                 )
             marcadores = ",".join("?" for _ in enviadas)
             con.execute(
-                "DELETE FROM ventas_abiertas WHERE tenant = ? AND usuario = ?"
+                "DELETE FROM ventas_abiertas WHERE tenant = ? AND usuario = ? AND dispositivo = ?"
                 + (f" AND venta_id NOT IN ({marcadores})" if enviadas else ""),
-                (tenant, usuario, *enviadas),
+                (tenant, usuario, dispositivo, *enviadas),
             )
             tomadas = con.execute(
                 "SELECT venta_id, por_nombre, numero, tomada_en FROM ventas_tomadas "
@@ -255,9 +270,13 @@ class AlmacenVentasAbiertas:
         usuario: str,
         nombre: str,
         ahora: float | None = None,
+        dispositivo: str = "",
     ) -> dict[str, Any]:
-        """Pasa la venta a `usuario`. Devuelve la venta y quién la tenía."""
+        """Pasa la venta a `usuario` (en su navegador `dispositivo`).
+
+        Devuelve la venta y quién la tenía."""
         validar_id(venta_id)
+        dispositivo = _validar_dispositivo(dispositivo)
         ahora = time.time() if ahora is None else ahora
         with self._transaccion() as con:
             self._purgar(con, ahora)
@@ -281,10 +300,10 @@ class AlmacenVentasAbiertas:
                     (tenant, venta_id, dueno, usuario, nombre, numero, ahora),
                 )
                 con.execute(
-                    "UPDATE ventas_abiertas SET usuario = ?, nombre_usuario = ?, activa = 0, "
-                    "cobro_abierto = 0, actualizada_en = ?, reportada_en = ? "
+                    "UPDATE ventas_abiertas SET usuario = ?, dispositivo = ?, nombre_usuario = ?, "
+                    "activa = 0, cobro_abierto = 0, actualizada_en = ?, reportada_en = ? "
                     "WHERE tenant = ? AND venta_id = ?",
-                    (usuario, nombre, ahora, ahora, tenant, venta_id),
+                    (usuario, dispositivo, nombre, ahora, ahora, tenant, venta_id),
                 )
         return {"venta": venta, "de_usuario": dueno, "de_nombre": nombre_dueno}
 

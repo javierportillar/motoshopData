@@ -75,6 +75,18 @@ def test_la_caja_deja_guardadas_exactamente_sus_ventas(almacen: AlmacenVentasAbi
     assert almacen.listar("motoshop") == []
 
 
+def test_el_mismo_usuario_en_dos_equipos_no_borra_las_ventas_del_otro(
+    almacen: AlmacenVentasAbiertas,
+) -> None:
+    almacen.sincronizar("masvital", "karo", "Karo", [_venta("venta-pc")], dispositivo="pc")
+    almacen.sincronizar("masvital", "karo", "Karo", [_venta("venta-cel")], dispositivo="cel")
+
+    # El celular ya no tiene ventas: no borra la que está en la PC.
+    almacen.sincronizar("masvital", "karo", "Karo", [], dispositivo="cel")
+
+    assert [f["venta_id"] for f in almacen.listar("masvital")] == ["venta-pc"]
+
+
 def test_el_admin_trae_una_venta_y_no_vuelve_a_la_cajera(almacen: AlmacenVentasAbiertas) -> None:
     almacen.sincronizar("masvital", "karo", "Karo", [_venta("venta-a", 2)])
 
@@ -251,7 +263,9 @@ def test_admin_ve_y_trae_la_venta_de_otra_cajera(almacen: AlmacenVentasAbiertas)
         ("venta-a", "Karo", True, False)
     ]
 
-    traida = client.post("/api/pos/ventas-abiertas/venta-a/traer", headers=admin)
+    traida = client.post(
+        "/api/pos/ventas-abiertas/venta-a/traer", json={"dispositivo": "caja-admin"}, headers=admin
+    )
     assert traida.status_code == 200, traida.text
     assert traida.json()["de_nombre"] == "Karo"
     assert traida.json()["venta"]["id"] == "venta-a"

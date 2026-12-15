@@ -45,6 +45,15 @@ class VentasDeMiCaja(BaseModel):
     activa_id: str | None = None
     #: Ventas con el cobro abierto en esta caja: nadie se las puede llevar.
     en_cobro: list[str] = Field(default_factory=list, max_length=6)
+    #: Navegador de la caja: el mismo usuario en dos equipos no se pisa.
+    dispositivo: str = ""
+
+
+class TraerVenta(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    #: Navegador del admin que se la lleva.
+    dispositivo: str = ""
 
 
 def _almacen(
@@ -104,6 +113,7 @@ def guardar_mis_ventas(
             body.ventas,
             body.activa_id,
             en_cobro=body.en_cobro,
+            dispositivo=body.dispositivo,
         )
     except VentaNoValida as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
@@ -152,13 +162,20 @@ def listar_ventas_abiertas(
 @router.post("/{venta_id}/traer")
 def traer_venta(
     venta_id: str,
+    body: TraerVenta | None = None,
     tenant: Tenant = Depends(require_erp_tenant),
     user: User = Depends(get_current_user),
     almacen: AlmacenVentasAbiertas = Depends(_almacen),
 ) -> dict:
     _solo_admin(user)
     try:
-        resultado = almacen.tomar(tenant.id, venta_id, user.username, _nombre(user))
+        resultado = almacen.tomar(
+            tenant.id,
+            venta_id,
+            user.username,
+            _nombre(user),
+            dispositivo=body.dispositivo if body else "",
+        )
     except VentaNoValida as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
     except VentaNoDisponible as exc:
