@@ -40,6 +40,7 @@ from motoshop_api.metrics.mysql_live_sales import (
     fetch_mysql_daily_totals,
     fetch_mysql_day_bundle,
     hoy_bogota,
+    live_seller_totals,
     mysql_vivo_disponible,
 )
 from motoshop_api.metrics.repo import MetricsRepoProtocol
@@ -1221,6 +1222,9 @@ class DuckDBMetricsRepo:
     def _live_day_bundle(self, date_str: str) -> dict[str, Any] | None:
         if not self._mysql_vivo_para_tenant() or not self._es_fecha_abierta_mysql(date_str):
             return None
+        return self._fetch_live_day_bundle(date_str)
+
+    def _fetch_live_day_bundle(self, date_str: str) -> dict[str, Any] | None:
         try:
             with self._abrir_conexion_mysql() as conn:
                 return fetch_mysql_day_bundle(conn, date_str, tenant=self._tenant)
@@ -2111,6 +2115,79 @@ class DuckDBMetricsRepo:
             "porcentaje_sin_vendedor": round(pct_sin, 1),
         }
 
+    # ── Ventas por vendedor, por día y por mes ───────────────────────────
+
+    def _seller_day_rows(self, desde: date, hasta: date, *, hoy: date) -> list[dict[str, Any]]:
+        """Net sales per seller and day between ``desde`` and ``hasta``.
+
+        Same figures as "Vendedores del día" in Movimientos: days in the live
+        window come from the business' MySQL (a POS sale saved without seller
+        is named after its cashier); older days, or a live day MySQL could not
+        answer, from silver.
+        """
+        live_rows: list[dict[str, Any]] = []
+        live_dates: list[str] = []
+        if self._mysql_vivo_para_tenant():
+            day = max(desde, fecha_inicio_ventana_mysql(hoy=hoy))
+            while day <= min(hasta, hoy):
+                bundle = self._fetch_live_day_bundle(day.isoformat())
+                if bundle is not None:
+                    live_dates.append(day.isoformat())
+                    live_rows.extend(
+                        {"fecha": day.isoformat(), **row} for row in live_seller_totals(bundle)
+                    )
+                day += timedelta(days=1)
+
+        params: list[Any] = [desde.isoformat(), hasta.isoformat()]
+        skip_live = ""
+        if live_dates:
+            skip_live = "AND business_date NOT IN ({})".format(
+                ", ".join("CAST(? AS DATE)" for _ in live_dates)
+            )
+            params.extend(live_dates)
+        silver_rows = self._query(
+            f"""
+            WITH net_sales_headers AS ({self._net_sales_headers_cte()})
+            SELECT CAST(business_date AS VARCHAR) AS fecha,
+                   COALESCE(NULLIF(TRIM(nombre_vendedor), ''), '{SIN_ASIGNAR}') AS nombre_vendedor,
+                   MAX(NULLIF(TRIM(nit_vendedor), '')) AS nit_vendedor,
+                   ROUND(SUM(total_factura_neta), 2) AS total_ventas,
+                   COUNT(*) AS num_facturas
+            FROM net_sales_headers
+            WHERE business_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+              {skip_live}
+            GROUP BY 1, 2
+            """,
+            params,
+        )
+        return [*silver_rows, *live_rows]
+
+    def get_vendedores_ventas_diarias(self, month: str, *, hoy: date | None = None) -> dict:
+        """Ventas netas en $ por vendedor y por día de ``month`` (YYYY-MM)."""
+        hoy = hoy or hoy_bogota()
+        primero = datetime.strptime(month, "%Y-%m").date()
+        ultimo = _month_last_day(primero)
+        hasta = min(ultimo, hoy)
+        periodos = _days_between(primero, hasta)
+        rows = self._seller_day_rows(primero, hasta, hoy=hoy) if periodos else []
+        return {"mes": month, **seller_sales_matrix(rows, periodos, lambda fecha: fecha[:10])}
+
+    def get_vendedores_ventas_mensuales(self, meses: int = 12, *, hoy: date | None = None) -> dict:
+        """Ventas netas en $ por vendedor y por mes, los últimos ``meses`` meses."""
+        hoy = hoy or hoy_bogota()
+        primero = _shift_month(hoy.replace(day=1), -(max(1, meses) - 1))
+        periodos = []
+        mes = primero
+        while mes <= hoy:
+            periodos.append(mes.strftime("%Y-%m"))
+            mes = _shift_month(mes, 1)
+        rows = self._seller_day_rows(primero, hoy, hoy=hoy)
+        return {
+            "desde": periodos[0],
+            "hasta": periodos[-1],
+            **seller_sales_matrix(rows, periodos, lambda fecha: fecha[:7]),
+        }
+
     # ── Cohortes ─────────────────────────────────────────────────────────
 
     def get_cohortes(self) -> CohortesResponse:
@@ -2188,18 +2265,22 @@ class DuckDBMetricsRepo:
             "historical": "1 = 1",
             "6months": "business_date >= CURRENT_DATE - INTERVAL '180' DAY",
         }.get(period, f"STRFTIME(business_date, '%Y-%m') = {max_month_sql}")
+        # An invoice without seller name is unassigned even when it carries a
+        # NIT: POS sales saved before 2026-12-12 hold the company's NIT.
+        seller_nit = (
+            "CASE WHEN NULLIF(TRIM(nombre_vendedor), '') IS NULL THEN 'SIN_ASIGNAR' "
+            "ELSE COALESCE(NULLIF(TRIM(nit_vendedor), ''), 'SIN_ASIGNAR') END"
+        )
         rows = self._query(f"""
             SELECT
-                COALESCE(NULLIF(nit_vendedor, ''), 'SIN_ASIGNAR') AS nit_vendedor,
-                COALESCE(NULLIF(nombre_vendedor, ''), 'Sin asignar') AS nombre_vendedor,
+                {seller_nit} AS nit_vendedor,
+                COALESCE(NULLIF(TRIM(nombre_vendedor), ''), 'Sin asignar') AS nombre_vendedor,
                 COUNT(*) AS facturas,
                 ROUND(SUM(total_factura), 2) AS total_ventas,
                 ROUND(AVG(total_factura), 2) AS ticket_promedio
             FROM silver_fact_ventas
             WHERE {where}
-            GROUP BY
-                COALESCE(NULLIF(nit_vendedor, ''), 'SIN_ASIGNAR'),
-                COALESCE(NULLIF(nombre_vendedor, ''), 'Sin asignar')
+            GROUP BY 1, 2
             ORDER BY total_ventas DESC
             LIMIT 10
         """)
@@ -8000,6 +8081,96 @@ INVENTARIO_REAL_CTE = """
     ) v ON dp.cod_producto = v.cod_producto
     LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
 """
+
+
+#: Seller label for invoices without one (same text as Movimientos).
+SIN_ASIGNAR = "(sin asignar)"
+
+
+def _month_last_day(first: date) -> date:
+    return _shift_month(first, 1) - timedelta(days=1)
+
+
+def _shift_month(first: date, months: int) -> date:
+    index = first.year * 12 + (first.month - 1) + months
+    return date(index // 12, index % 12 + 1, 1)
+
+
+def _days_between(desde: date, hasta: date) -> list[str]:
+    days = []
+    day = desde
+    while day <= hasta:
+        days.append(day.isoformat())
+        day += timedelta(days=1)
+    return days
+
+
+def seller_sales_matrix(
+    rows: list[dict[str, Any]],
+    periodos: list[str],
+    period_of: Callable[[str], str],
+) -> dict[str, Any]:
+    """Seller × period table of net sales, plus the totals of each period.
+
+    Sellers go from the highest seller to the lowest, "(sin asignar)" last so
+    the real sellers lead; ``porcentaje`` is each seller's share of the range.
+    """
+    known = set(periodos)
+    sellers: dict[str, dict[str, Any]] = {}
+    por_periodo = {p: {"total_ventas": 0.0, "num_facturas": 0} for p in periodos}
+    for row in rows:
+        periodo = period_of(str(row.get("fecha") or ""))
+        if periodo not in known:
+            continue
+        nombre = str(row.get("nombre_vendedor") or "").strip() or SIN_ASIGNAR
+        total = float(row.get("total_ventas") or 0)
+        facturas = int(row.get("num_facturas") or 0)
+        seller = sellers.setdefault(
+            nombre,
+            {
+                "nombre_vendedor": nombre,
+                "nit_vendedor": None,
+                "total_ventas": 0.0,
+                "num_facturas": 0,
+                "por_periodo": {},
+            },
+        )
+        nit = str(row.get("nit_vendedor") or "").strip()
+        if nombre != SIN_ASIGNAR and nit and seller["nit_vendedor"] is None:
+            seller["nit_vendedor"] = nit
+        cell = seller["por_periodo"].setdefault(periodo, {"total_ventas": 0.0, "num_facturas": 0})
+        for target in (cell, seller, por_periodo[periodo]):
+            target["total_ventas"] += total
+            target["num_facturas"] += facturas
+
+    total_rango = sum(p["total_ventas"] for p in por_periodo.values())
+    vendedores = []
+    for seller in sellers.values():
+        seller["total_ventas"] = round(seller["total_ventas"], 2)
+        for cell in seller["por_periodo"].values():
+            cell["total_ventas"] = round(cell["total_ventas"], 2)
+        seller["porcentaje"] = (
+            round(seller["total_ventas"] / total_rango * 100, 2) if total_rango > 0 else None
+        )
+        vendedores.append(seller)
+    vendedores.sort(
+        key=lambda v: (
+            v["nombre_vendedor"] == SIN_ASIGNAR,
+            -v["total_ventas"],
+            v["nombre_vendedor"],
+        )
+    )
+    for cell in por_periodo.values():
+        cell["total_ventas"] = round(cell["total_ventas"], 2)
+    return {
+        "periodos": periodos,
+        "vendedores": vendedores,
+        "totales": {
+            "total_ventas": round(total_rango, 2),
+            "num_facturas": sum(p["num_facturas"] for p in por_periodo.values()),
+            "por_periodo": por_periodo,
+        },
+    }
 
 
 def _prev_month_str(month: str) -> str:

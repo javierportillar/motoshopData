@@ -219,7 +219,12 @@ ROUTE_MODULES: dict[RouteKey, tuple[str, ...]] = {
     ("PATCH", "/api/llm/chat/conversations/{conversation_id}"): ("chat-ia",),
     # Dedicated analysis surfaces
     **_routes("cohortes", "/api/metrics/cohortes", "/api/metrics/cohortes-detail"),
-    **_routes("vendedores", "/api/metrics/vendedores-summary"),
+    **_routes(
+        "vendedores",
+        "/api/metrics/vendedores-summary",
+        "/api/metrics/vendedores-ventas-diarias",
+        "/api/metrics/vendedores-ventas-mensuales",
+    ),
     **_routes("drift", "/api/metrics/drift-summary"),
     # Data catalog
     **_routes(

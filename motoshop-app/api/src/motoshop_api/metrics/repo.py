@@ -114,6 +114,8 @@ class MetricsRepoProtocol(Protocol):
     def get_sales_trend(self, periods: int, year: int | None = None) -> SalesTrendResponse: ...
     def get_vendedores_summary(self, period: str = "month") -> VendedoresSummaryResponse: ...
     def get_vendedor_detail(self, vendedor_id: str, period: str = "month") -> VendedorDetailResponse: ...
+    def get_vendedores_ventas_diarias(self, month: str) -> dict: ...  # $ por vendedor y día
+    def get_vendedores_ventas_mensuales(self, meses: int = 12) -> dict: ...  # $ por vendedor y mes
     def get_cohortes_detail(self) -> CohortesDetailResponse: ...
     def get_drift_summary(self) -> DriftSummaryResponse: ...
     def get_plan_compras(self) -> PlanComprasResponse: ...
@@ -190,6 +192,45 @@ def _sort_dormidos(items: list[DormidoItem], sort_by: str, sort_order: str) -> l
     }
     key_fn = key_map.get(sort_by, key_map["dias_sin_venta"])
     return sorted(items, key=key_fn, reverse=reverse)
+
+
+def _mock_seller_matrix(periodos: list[str]) -> dict:
+    """Two sellers and the unassigned row over two periods (FakeMetricsRepo)."""
+    filas = [
+        ("Carlos MotoPartes", "900123456", (1_250_000.0, 980_000.0), (14, 11)),
+        ("(sin asignar)", None, (320_000.0, 410_000.0), (6, 7)),
+    ]
+    total = sum(sum(totales) for _, _, totales, _ in filas)
+    vendedores = [
+        {
+            "nombre_vendedor": nombre,
+            "nit_vendedor": nit,
+            "total_ventas": sum(totales),
+            "num_facturas": sum(facturas),
+            "porcentaje": round(sum(totales) / total * 100, 2),
+            "por_periodo": {
+                p: {"total_ventas": t, "num_facturas": f}
+                for p, t, f in zip(periodos, totales, facturas, strict=True)
+            },
+        }
+        for nombre, nit, totales, facturas in filas
+    ]
+    por_periodo = {
+        p: {
+            "total_ventas": sum(v["por_periodo"][p]["total_ventas"] for v in vendedores),
+            "num_facturas": sum(v["por_periodo"][p]["num_facturas"] for v in vendedores),
+        }
+        for p in periodos
+    }
+    return {
+        "periodos": periodos,
+        "vendedores": vendedores,
+        "totales": {
+            "total_ventas": total,
+            "num_facturas": sum(v["num_facturas"] for v in vendedores),
+            "por_periodo": por_periodo,
+        },
+    }
 
 
 class FakeMetricsRepo:
@@ -340,6 +381,16 @@ class FakeMetricsRepo:
                 ticket_promedio=62_000.0 + growth_index * 150.0,
             ))
         return SalesTrendResponse(periods=periods, items=items)
+
+    def get_vendedores_ventas_diarias(self, month: str) -> dict:
+        """Ventas por vendedor y día con cifras mock (dos días del mes)."""
+        dias = [f"{month}-01", f"{month}-02"]
+        return {"mes": month, **_mock_seller_matrix(dias)}
+
+    def get_vendedores_ventas_mensuales(self, meses: int = 12) -> dict:
+        """Ventas por vendedor y mes con cifras mock (dos meses)."""
+        periodos = ["2026-05", "2026-06"]
+        return {"desde": periodos[0], "hasta": periodos[-1], **_mock_seller_matrix(periodos)}
 
     def get_vendedores_summary(self, period: str = "month") -> VendedoresSummaryResponse:
         """Top 10 vendedores con cifras mock. period: month | historical | 6months."""

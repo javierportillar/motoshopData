@@ -435,6 +435,79 @@ def _items_by_invoice(
     return grouped
 
 
+def _note_totals_by_invoice(
+    returns: list[dict[str, Any]],
+) -> dict[tuple[str, str], dict[tuple[str, str, str], float]]:
+    """Credit-note (S16) totals per invoice, each note counted once."""
+    totals: dict[tuple[str, str], dict[tuple[str, str, str], float]] = {}
+    for row in returns:
+        invoice_key = (
+            _texto(row.get("factura_numero")),
+            _texto(row.get("factura_clase")),
+        )
+        note_key = (
+            _texto(row.get("numfven")),
+            _texto(row.get("codclas")),
+            _texto(row.get("nota_prefijo") or row.get("prefven")),
+        )
+        totals.setdefault(invoice_key, {})[note_key] = abs(float(row.get("total_nota") or 0))
+    return totals
+
+
+def _invoice_net_total(
+    h: dict[str, Any],
+    items_map: dict[tuple[str, str], list[dict[str, Any]]],
+    note_totals: dict[tuple[str, str], dict[tuple[str, str, str], float]],
+) -> float:
+    """Invoice total (lines when the header has none) minus its credit notes."""
+    key = (_texto(h.get("numfven")), _texto(h.get("codclas")))
+    tv = round(float(h.get("totfven") or 0), 2)
+    if tv <= 0:
+        tv = round(sum(it["total_detalle"] for it in items_map.get(key, [])), 2)
+    return round(tv - sum(note_totals.get(key, {}).values()), 2)
+
+
+def _add_to_seller(
+    agg: dict[str, dict[str, Any]],
+    h: dict[str, Any],
+    cajeros: dict[tuple[str, str], str],
+    tv: float,
+) -> None:
+    """Add one invoice to its seller's row.
+
+    One row per name: the same cashier appears with the company NIT on the
+    POS sales saved before 2026-12-12 and with her own afterwards, and every
+    "(sin asignar)" belongs together. The row keeps the NIT of an invoice
+    that really carries the seller (venfven filled).
+    """
+    vend_nombre = _vendedor_de(h, cajeros)
+    vend_nit = _texto(h.get("nitvend")) or None
+    entry = agg.setdefault(
+        vend_nombre,
+        {
+            "nombre_vendedor": vend_nombre,
+            "nit_vendedor": vend_nit,
+            "total_ventas": 0.0,
+            "num_facturas": 0,
+        },
+    )
+    if vend_nit and (entry["nit_vendedor"] is None or _texto(h.get("venfven"))):
+        entry["nit_vendedor"] = vend_nit
+    entry["total_ventas"] += tv
+    entry["num_facturas"] += 1
+
+
+def live_seller_totals(bundle: dict[str, Any]) -> list[dict[str, Any]]:
+    """Net sales per seller for one live day, as "Vendedores del día" shows them."""
+    items_map = _items_by_invoice(bundle.get("details", []), {})
+    note_totals = _note_totals_by_invoice(bundle.get("returns", []))
+    cajeros = bundle.get("cajeros") or {}
+    agg: dict[str, dict[str, Any]] = {}
+    for h in bundle.get("headers", []):
+        _add_to_seller(agg, h, cajeros, _invoice_net_total(h, items_map, note_totals))
+    return [{**row, "total_ventas": round(row["total_ventas"], 2)} for row in agg.values()]
+
+
 def build_live_day_invoices(
     date_str: str,
     bundle: dict[str, Any],
@@ -583,35 +656,13 @@ def build_live_day_detail(
     returns = bundle.get("returns", [])
 
     items_map = _items_by_invoice(details, costo_ref_map)
-    returns_by_invoice: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    totals_by_invoice: dict[tuple[str, str], dict[tuple[str, str, str], float]] = {}
-    for row in returns:
-        invoice_key = (
-            _texto(row.get("factura_numero")),
-            _texto(row.get("factura_clase")),
-        )
-        returns_by_invoice.setdefault(invoice_key, []).append(row)
-        note_key = (
-            _texto(row.get("numfven")),
-            _texto(row.get("codclas")),
-            _texto(row.get("nota_prefijo") or row.get("prefven")),
-        )
-        totals_by_invoice.setdefault(invoice_key, {})[note_key] = abs(
-            float(row.get("total_nota") or 0)
-        )
+    note_totals = _note_totals_by_invoice(returns)
     totals_por_factura: list[float] = []
     por_hora: dict[int, list[float]] = {}
     vendedores_agg: dict[str, dict[str, Any]] = {}
 
     for h in headers:
-        num_doc = _texto(h.get("numfven"))
-        cod_cls = _texto(h.get("codclas"))
-        items = items_map.get((num_doc, cod_cls), [])
-        suma_det = sum(it["total_detalle"] for it in items)
-        tv = round(float(h.get("totfven") or 0), 2)
-        if tv <= 0:
-            tv = round(suma_det, 2)
-        tv = round(tv - sum(totals_by_invoice.get((num_doc, cod_cls), {}).values()), 2)
+        tv = _invoice_net_total(h, items_map, note_totals)
         totals_por_factura.append(tv)
 
         ts = h.get("fecfven")
@@ -623,25 +674,7 @@ def build_live_day_detail(
         if hora_int is not None:
             por_hora.setdefault(hora_int, []).append(tv)
 
-        # One row per name: the same cashier appears with the company NIT on
-        # the POS sales saved before 2026-12-12 and with her own afterwards,
-        # and every "(sin asignar)" belongs together. The row keeps the NIT
-        # of an invoice that really carries the seller (venfven filled).
-        vend_nombre = _vendedor_de(h, bundle.get("cajeros") or {})
-        vend_nit = _texto(h.get("nitvend")) or None
-        entry = vendedores_agg.setdefault(
-            vend_nombre,
-            {
-                "nombre_vendedor": vend_nombre,
-                "nit_vendedor": vend_nit,
-                "total_ventas": 0.0,
-                "num_facturas": 0,
-            },
-        )
-        if vend_nit and (entry["nit_vendedor"] is None or _texto(h.get("venfven"))):
-            entry["nit_vendedor"] = vend_nit
-        entry["total_ventas"] += tv
-        entry["num_facturas"] += 1
+        _add_to_seller(vendedores_agg, h, bundle.get("cajeros") or {}, tv)
 
     total_ventas = round(sum(totals_por_factura), 2)
     total_facturas = len(headers)

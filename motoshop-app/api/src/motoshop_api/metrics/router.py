@@ -34,6 +34,7 @@ from motoshop_api.metrics.forecast_vintages import (
     persist_backtest_samples,
     persist_current_vintage,
 )
+from motoshop_api.metrics.mysql_live_sales import hoy_bogota
 from motoshop_api.metrics.repo import (
     MetricsRepoProtocol,
     RealMetricsRepo,
@@ -909,6 +910,48 @@ def vendedores_summary(
         return _cached_or_fetch(cache_key, lambda: repo.get_vendedor_detail(vendedor_id, period))
     cache_key = f"{tenant}:vendedores-summary:{period}"
     return _cached_or_fetch(cache_key, lambda: repo.get_vendedores_summary(period))
+
+
+#: Live days change by the minute: seller tables refresh quickly.
+_VENDEDORES_VENTAS_TTL = 60
+
+
+@router.get("/metrics/vendedores-ventas-diarias")
+@limiter.limit("30/minute")
+def vendedores_ventas_diarias(
+    request: Request,
+    mes: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    repo: MetricsRepoProtocol = Depends(get_repo),
+    _user: User = Depends(get_current_user),
+    tenant: str = Depends(get_tenant),
+):
+    """Ventas netas en $ por vendedor y por día de un mes (YYYY-MM, por defecto el actual).
+
+    Mismas cifras que "Vendedores del día" en Movimientos.
+    """
+    month = mes or hoy_bogota().strftime("%Y-%m")
+    return _cached_or_fetch(
+        f"{tenant}:vendedores-ventas-diarias:{month}",
+        lambda: repo.get_vendedores_ventas_diarias(month),
+        ttl=_VENDEDORES_VENTAS_TTL,
+    )
+
+
+@router.get("/metrics/vendedores-ventas-mensuales")
+@limiter.limit("30/minute")
+def vendedores_ventas_mensuales(
+    request: Request,
+    meses: int = Query(default=12, ge=1, le=24),
+    repo: MetricsRepoProtocol = Depends(get_repo),
+    _user: User = Depends(get_current_user),
+    tenant: str = Depends(get_tenant),
+):
+    """Ventas netas en $ por vendedor y por mes, los últimos ``meses`` meses."""
+    return _cached_or_fetch(
+        f"{tenant}:vendedores-ventas-mensuales:{meses}",
+        lambda: repo.get_vendedores_ventas_mensuales(meses),
+        ttl=_VENDEDORES_VENTAS_TTL,
+    )
 
 
 @router.get("/metrics/cohortes-detail", response_model=CohortesDetailResponse)
