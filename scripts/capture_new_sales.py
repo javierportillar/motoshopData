@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Captura incremental de ventas nuevas desde MySQL.
 
-Cada ~2 minutos (17:50-23:59):
+En la PC de MotoShop la corren dos tareas: MotoShop_CaptureDia cada 5 min de
+07:00 a 17:45 (la registra ``infra/asegurar_captura_dia.ps1`` desde el
+auto-pull) y MotoShop_CaptureNewSales cada 2 min de 17:50 a 23:50. Sin la de
+día, el respaldo de la nube se quedaba con la foto de la mañana y, si la PC se
+apagaba antes de las 17:50, las facturas del día no se veían en ningún lado.
+
   1. Lee MAX(fecha_documento_ts) desde silver_fact_ventas
   2. Consulta MySQL por facventas + detfventas nuevas
   3. Si hay datos nuevos, los inserta en silver y rebuild gold
-  4. Sube DuckDB a R2
+  4. Sube a R2 el artefacto chico (lo que lee Render); el gold completo sólo
+     si el artefacto no se pudo construir
   5. Refresca API via REFRESH_TOKEN
+
+Si la base MySQL configurada no es la del negocio de ``TENANT``, no hace nada:
+así nunca publica las ventas de un negocio con el nombre del otro.
 
 Uso:
     python scripts/capture_new_sales.py
@@ -29,6 +38,26 @@ logger = logging.getLogger("capture")
 
 TENANT = os.environ.get("TENANT", "motoshop")
 DB_PATH = Path(os.environ.get("DUCKDB_PATH", f"out/{TENANT}_gold.duckdb"))
+
+#: Base de SgHermes de cada negocio (``tenants.yaml`` → ``erp.database``).
+BASE_POR_TENANT = {"motoshop": "motoshop2024", "masvital": "masvital"}
+
+#: Los egresos se releen completos: basta cada 30 min (y en cada build diario).
+MARCA_EGRESOS = Path("out/egresos_ultimo_refresco.txt")
+EGRESOS_CADA_MINUTOS = 30
+
+
+def base_del_tenant_coincide(tenant: str | None = None, base: str | None = None) -> bool:
+    """``False`` si ``MYSQL_DATABASE`` es la base de OTRO negocio.
+
+    Mismo valor por defecto que ``pipeline.mysql_source``. Un tenant sin base
+    conocida no se bloquea.
+    """
+    tenant = (tenant if tenant is not None else TENANT).strip().lower()
+    if base is None:
+        base = os.environ.get("MYSQL_DATABASE", "motoshop2024")
+    esperada = BASE_POR_TENANT.get(tenant)
+    return esperada is None or base.strip().lower() == esperada
 
 # ── Heler: comparar timestamps ───────────────────────────────────────────────
 
@@ -325,9 +354,14 @@ def _upload_pipeline_runs() -> None:
 
 
 def _upload_to_r2() -> None:
-    """Sube DuckDB a R2."""
+    """Sube a R2 el artefacto chico (el gold completo si no se pudo armar).
+
+    Corre cada pocos minutos con la tienda abierta: subir los ~116 MB del gold
+    en cada factura saturaba el internet del local. El gold completo lo publica
+    el refresh diario (``infra/refresh_v15.ps1``).
+    """
     from scripts.upload_duckdb_to_r2 import main as upload_main
-    upload_main()
+    upload_main(solo_artefacto=True)
 
 
 def _refresh_api() -> None:
@@ -365,6 +399,14 @@ def main() -> int:
     """Ejecuta captura incremental con tracking en pipeline_runs.duckdb.
     Retorna cantidad de facturas nuevas.
     """
+    if not base_del_tenant_coincide():
+        logger.error(
+            "MYSQL_DATABASE=%s no es la base de %s: no se captura ni se publica nada",
+            os.environ.get("MYSQL_DATABASE", ""),
+            TENANT,
+        )
+        return 0
+
     from scripts.pipeline_runs_db import (
         capture_layer_stats,
         complete_stats_run,
@@ -454,11 +496,14 @@ def main() -> int:
                         count = len(headers)
 
                 # ── 6b. Comprobantes de egreso (S02) ──────────────────────
-                # Pocas filas: se reemplazan completas en cada ciclo para que
-                # el respaldo de la nube los tenga al día. Nunca lanza.
+                # Se releen completos, así que no en cada ciclo: cada 30 min
+                # alcanza para el respaldo (hoy y dos días atrás se leen en
+                # vivo de la PC). Nunca lanza.
                 from pipeline import egresos
 
-                egresos_cambiaron = egresos.refrescar(con)
+                if egresos.toca_refrescar(MARCA_EGRESOS, cada_minutos=EGRESOS_CADA_MINUTOS):
+                    egresos_cambiaron = egresos.refrescar(con)
+                    egresos.marcar_refresco(MARCA_EGRESOS)
 
             finally:
                 con.close()

@@ -202,3 +202,14 @@ def test_la_api_lee_el_silver_que_escribe_el_pipeline(con):
     assert por_numero["2"]["cuenta"] == "519525"
     assert por_numero["2"]["origen_tipo"] == "caja"
     assert por_numero["1"]["hora"] == "12:19"
+
+
+def test_toca_refrescar_la_primera_vez_y_despues_del_intervalo(tmp_path: Path) -> None:
+    marca = tmp_path / "out" / "egresos_ultimo_refresco.txt"
+    assert egresos.toca_refrescar(marca, cada_minutos=30)
+
+    egresos.marcar_refresco(marca)
+
+    hecho = marca.stat().st_mtime
+    assert not egresos.toca_refrescar(marca, cada_minutos=30, ahora=hecho + 29 * 60)
+    assert egresos.toca_refrescar(marca, cada_minutos=30, ahora=hecho + 30 * 60)

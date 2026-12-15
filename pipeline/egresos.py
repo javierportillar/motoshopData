@@ -15,14 +15,18 @@ después queda al día en el siguiente ciclo. Si MySQL no responde, las tablas
 que ya existen no se tocan.
 
 Lo usan ``pipeline.run_all`` (corrida diaria) y ``scripts/capture_new_sales.py``
-(cada pocos minutos), y lo lee ``motoshop_api.erp.cash.egresos_lectura``.
+(cada 30 min como mucho, ver ``toca_refrescar``), y lo lee
+``motoshop_api.erp.cash.egresos_lectura``. El artefacto chico que baja Render
+los incluye (``TABLAS_OPCIONALES`` en ``motoshop_api.metrics.artefacto``).
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -308,3 +312,26 @@ def refrescar(con: duckdb.DuckDBPyConnection, mysql_conn: Any | None = None) -> 
                 mysql_conn.close()
             except Exception:  # noqa: BLE001
                 pass
+
+
+def toca_refrescar(marca: Path, *, cada_minutos: int, ahora: float | None = None) -> bool:
+    """``True`` si nunca se refrescó o pasaron ``cada_minutos`` desde la marca.
+
+    La captura de ventas corre cada pocos minutos; releer todos los egresos en
+    cada ciclo sería consultar ``detcuentas`` entera sin necesidad.
+    """
+    try:
+        ultima = marca.stat().st_mtime
+    except OSError:
+        return True
+    referencia = time.time() if ahora is None else ahora
+    return referencia - ultima >= cada_minutos * 60
+
+
+def marcar_refresco(marca: Path) -> None:
+    """Deja la marca de la última lectura de egresos (nunca lanza)."""
+    try:
+        marca.parent.mkdir(parents=True, exist_ok=True)
+        marca.write_text(datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("egresos: no se pudo guardar la marca %s: %s", marca, exc)

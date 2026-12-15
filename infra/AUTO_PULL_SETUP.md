@@ -188,6 +188,19 @@ Si falla, publica solo el estado de la corrida, nunca un snapshot parcial. Los
 cambios de notebooks y Jobs siguen sincronizándose con Databricks. El resultado
 queda en `infra/logs/refresh_v15.log`.
 
+### Captura de ventas de día (MotoShop)
+
+En cada ciclo el auto-pull llama `infra/asegurar_captura_dia.ps1`, que registra
+(una sola vez por versión) la tarea `MotoShop_CaptureDia`: corre
+`infra/capture_new_sales.ps1` cada 5 min de 07:00 a 17:45, como el usuario de la
+PC, sin elevar y sin ventana. La de la noche, `MotoShop_CaptureNewSales`, sigue de
+17:50 a 23:50. Sin la de día, el respaldo de la nube se quedaba con la foto de la
+mañana (2026-12-15: Render sólo tenía una factura del día). La captura sube a R2
+sólo el artefacto chico; el gold completo lo publica `refresh_v15.ps1`. En otra
+PC (`MYSQL_DATABASE` distinto de `motoshop2024`) el script no registra nada.
+Verificar en la PC: `Get-ScheduledTaskInfo -TaskName MotoShop_CaptureDia` y
+`infra\logs\capture_new_sales.log`.
+
 ---
 
 ## V1.5 Refresh — DuckDB Data Refresh (NEW)

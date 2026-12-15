@@ -116,6 +116,21 @@ New-Item -ItemType File -Path $LockFile | Out-Null
 try {
     Set-Location $RepoRoot
 
+    # ─── Captura de ventas de día (sólo PC MotoShop) ─────────
+    # Sin ella el respaldo de la nube se queda con la foto de la mañana hasta
+    # las 17:50. Idempotente; nunca frena el auto-pull. Ver el script.
+    $capturaDia = "$RepoRoot\infra\asegurar_captura_dia.ps1"
+    if (Test-Path $capturaDia) {
+        try {
+            $resultadoCaptura = (& $capturaDia -RepoRoot $RepoRoot | Out-String).Trim()
+            if ($resultadoCaptura -and $resultadoCaptura -ne "sin cambios" -and $resultadoCaptura -notlike "omitida:*") {
+                Log "INFO" "Captura de día: $resultadoCaptura"
+            }
+        } catch {
+            Log "WARN" "Captura de día: $($_.Exception.Message)"
+        }
+    }
+
     # ─── Fetch origin ────────────────────────────────────────
 
     Log "INFO" "Fetching origin..."

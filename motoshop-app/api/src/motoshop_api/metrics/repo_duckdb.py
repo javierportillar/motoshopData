@@ -2145,7 +2145,7 @@ class DuckDBMetricsRepo:
                 ", ".join("CAST(? AS DATE)" for _ in live_dates)
             )
             params.extend(live_dates)
-        silver_rows = self._query(
+        filas_silver = self._query(
             f"""
             WITH net_sales_headers AS ({self._net_sales_headers_cte()})
             SELECT CAST(business_date AS VARCHAR) AS fecha,
@@ -2160,7 +2160,7 @@ class DuckDBMetricsRepo:
             """,
             params,
         )
-        return [*silver_rows, *live_rows]
+        return [*filas_silver, *live_rows]
 
     def get_vendedores_ventas_diarias(self, month: str, *, hoy: date | None = None) -> dict:
         """Ventas netas en $ por vendedor y por día de ``month`` (YYYY-MM)."""

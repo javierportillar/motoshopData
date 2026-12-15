@@ -45,3 +45,19 @@ TABLAS_ARTEFACTO: tuple[str, ...] = (
     "gold_alertas_drift",
     "gold_forecast_categoria",
 )
+
+#: Tablas que el backend lee pero que no todo gold trae todavía: se copian si
+#: existen y, si no, el artefacto se publica igual (el backend avisa que el
+#: respaldo no las tiene). Las crea ``pipeline/egresos.py`` en cada build o
+#: captura.
+TABLAS_OPCIONALES: tuple[str, ...] = (
+    "silver_fact_egresos",
+    "silver_fact_egresos_detalle",
+)
+
+#: Tablas que el backend menciona pero que NO viajan a la nube a propósito.
+#: ``silver_fact_ventas_pagos`` sólo tiene lo que capturó la captura
+#: incremental (no la historia) y el backend la lee con try/except y respaldo
+#: en ``detapago`` de MySQL; publicarla cambiaría las formas de pago que muestra
+#: Render sin haberlo validado.
+TABLAS_FUERA_DEL_ARTEFACTO: tuple[str, ...] = ("silver_fact_ventas_pagos",)
