@@ -41,6 +41,7 @@ __all__ = [
     "require_erp_annul",
     "require_erp_bank_verification",
     "require_erp_collections_write",
+    "require_erp_egresos_read",
     "require_erp_masters_write",
     "require_erp_tenant",
     "require_erp_write",
@@ -89,6 +90,10 @@ ERP_ROUTE_MODULES: dict[tuple[str, str], tuple[str, ...]] = {
     ("POST", "/api/erp/receipts"): ("erp-cash",),
     ("POST", "/api/erp/cash/movements"): ("erp-cash",),
     ("POST", "/api/erp/cash/egresos"): ("erp-cash",),
+    # Consulta de comprobantes de egreso (Movimientos → Egresos); el rol lo
+    # acota require_erp_egresos_read.
+    ("GET", "/api/erp/cash/egresos"): ("erp-cash",),
+    ("GET", "/api/erp/cash/egresos/resumen"): ("erp-cash",),
     ("POST", "/api/erp/cash/arqueo"): ("erp-cash",),
     ("POST", "/api/erp/bank/consignments"): ("erp-cash",),
     ("POST", "/api/erp/bank/verificaciones"): ("erp-cash",),
@@ -321,6 +326,21 @@ async def require_erp_collections_write(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Rol '{user.role}' no tiene permiso de escribir recaudos/cargos",
+        )
+    return user
+
+
+async def require_erp_egresos_read(user: User = Depends(get_current_user)) -> User:
+    """Consulta de comprobantes de egreso: sólo admin/gerente.
+
+    Los cajeros también tienen ``erp-cash`` (verifican transferencias desde el
+    POS), y los egresos traen pagos a la familia, nómina y proveedores. La
+    matriz exige el módulo; este guard acota el rol.
+    """
+    if user.role not in ERP_ERP_MANAGEMENT_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Rol '{user.role}' no puede ver los comprobantes de egreso",
         )
     return user
 

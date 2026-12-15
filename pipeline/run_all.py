@@ -26,7 +26,7 @@ from pathlib import Path
 
 import duckdb
 
-from pipeline import gold, silver
+from pipeline import egresos, gold, silver
 from pipeline.mysql_source import get_mysql_connection
 from scripts.pipeline_runs_db import (
     capture_layer_stats,
@@ -428,6 +428,9 @@ def run_all(enable_stats: bool = True) -> str:
     silver.fact_compras_detalle(con)
     silver.fact_inventario(con)
     logger.info("Silver: 8/8 transformations complete")
+    # Comprobantes de egreso (S02): se leen directo de MySQL, sin bronze. Si
+    # MySQL no responde se conserva el silver que ya había.
+    egresos.refrescar(con)
 
     # ── Stats: Silver ──────────────────────────────────────────────────
     if stats_run_id is not None:

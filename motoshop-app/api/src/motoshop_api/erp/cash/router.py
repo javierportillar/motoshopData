@@ -24,7 +24,7 @@ from decimal import Decimal
 from typing import Annotated
 
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 
 from motoshop_api.app_writes.repo import AuditRepo, FakeAuditRepo, get_audit_repo
 from motoshop_api.auth.users import User
@@ -50,10 +50,19 @@ from motoshop_api.erp.cash.schemas import (
     EgressCreate,
     ReceiptCreate,
 )
+from motoshop_api.erp.cash.egresos_lectura import (
+    MAX_DIAS_RANGO,
+    LectorEgresos,
+    cargar_egresos,
+    egreso_a_json,
+    get_lector_egresos,
+    resumir,
+)
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import (
     PeriodLockedError,
     require_erp_collections_write,
+    require_erp_egresos_read,
     require_erp_tenant,
 )
 from motoshop_api.erp.masters.validators import InactiveMasterError, LegacyValidationError
@@ -251,6 +260,100 @@ def create_egress(
         payload={"before": None, "after": response},
     )
     return response
+
+
+# ─── Consulta de comprobantes de egreso (Movimientos → Egresos) ──────
+
+
+def lector_egresos(tenant: Tenant = Depends(require_erp_tenant)) -> LectorEgresos:
+    """Punto de inyección (las pruebas lo reemplazan por un lector falso)."""
+    return get_lector_egresos(tenant.id)
+
+
+def _rango_egresos(
+    desde: date | None, hasta: date | None, *, hoy: date, meses: int
+) -> tuple[date, date]:
+    """Rango pedido, o los últimos ``meses`` meses calendario hasta hoy."""
+    fin = hasta or hoy
+    if desde is None:
+        año, mes = fin.year, fin.month - (meses - 1)
+        while mes < 1:
+            año, mes = año - 1, mes + 12
+        desde = date(año, mes, 1)
+    if desde > fin:
+        raise HTTPException(
+            status_code=HTTP_422, detail="'desde' no puede ser posterior a 'hasta'"
+        )
+    if (fin - desde).days > MAX_DIAS_RANGO:
+        raise HTTPException(
+            status_code=HTTP_422,
+            detail=f"El rango no puede pasar de {MAX_DIAS_RANGO} días",
+        )
+    return desde, fin
+
+
+def _cargar(lector: LectorEgresos, desde: date | None, hasta: date | None, meses: int):
+    from motoshop_api.metrics.mysql_live_sales import (
+        fecha_inicio_ventana_mysql,
+        hoy_bogota,
+    )
+
+    hoy = hoy_bogota()
+    inicio, fin = _rango_egresos(desde, hasta, hoy=hoy, meses=meses)
+    carga = cargar_egresos(
+        lector, inicio, fin, inicio_ventana=fecha_inicio_ventana_mysql(hoy=hoy)
+    )
+    return inicio, fin, carga
+
+
+@router.get("/cash/egresos")
+def list_egresos(
+    desde: date | None = Query(None, description="YYYY-MM-DD; por defecto el 1 del mes"),
+    hasta: date | None = Query(None, description="YYYY-MM-DD; por defecto hoy"),
+    limit: Annotated[int, Query(ge=1, le=2000)] = 500,
+    _user: User = Depends(require_erp_egresos_read),
+    lector: LectorEgresos = Depends(lector_egresos),
+) -> dict:
+    """Comprobantes de egreso de SgHermes (S02 / CE) del rango, con su causación.
+
+    Hoy y los dos días anteriores salen de la MySQL del negocio; lo más viejo,
+    del respaldo (silver). ``fuente`` dice de dónde salieron y ``aviso`` explica
+    si falta algo. Los anulados se listan con ``anulado = true`` y no suman en
+    ``resumen``, que se calcula sobre todo el rango aunque la lista se corte en
+    ``limit``.
+    """
+    inicio, fin, carga = _cargar(lector, desde, hasta, meses=1)
+    return {
+        "desde": inicio.isoformat(),
+        "hasta": fin.isoformat(),
+        "fuente": carga.fuente,
+        "aviso": carga.aviso,
+        "total_documentos": len(carga.egresos),
+        "truncado": len(carga.egresos) > limit,
+        "egresos": [egreso_a_json(egreso) for egreso in carga.egresos[:limit]],
+        "resumen": resumir(carga.egresos, inicio, fin),
+    }
+
+
+@router.get("/cash/egresos/resumen")
+def resumen_egresos(
+    desde: date | None = Query(None, description="YYYY-MM-DD; por defecto 11 meses atrás"),
+    hasta: date | None = Query(None, description="YYYY-MM-DD; por defecto hoy"),
+    _user: User = Depends(require_erp_egresos_read),
+    lector: LectorEgresos = Depends(lector_egresos),
+) -> dict:
+    """Egresos mes a mes y por tipo (grupo PUC), cuenta, origen y tercero.
+
+    Por defecto cubre los últimos 12 meses calendario, el mes en curso incluido.
+    """
+    inicio, fin, carga = _cargar(lector, desde, hasta, meses=12)
+    return {
+        "desde": inicio.isoformat(),
+        "hasta": fin.isoformat(),
+        "fuente": carga.fuente,
+        "aviso": carga.aviso,
+        **resumir(carga.egresos, inicio, fin),
+    }
 
 
 @router.post("/cash/arqueo", status_code=201)
