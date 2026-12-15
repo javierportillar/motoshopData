@@ -264,6 +264,8 @@ ROUTE_MODULE_EXCEPTIONS: Mapping[RouteKey, str] = {
     ("POST", "/api/admin/users"): "admin-only RBAC administration",
     ("PATCH", "/api/admin/users/{username}"): "admin-only RBAC administration",
     ("DELETE", "/api/admin/users/{username}"): "admin-only RBAC administration",
+    ("GET", "/api/admin/ajustes-roles"): "admin-only RBAC administration",
+    ("PUT", "/api/admin/ajustes-roles"): "admin-only RBAC administration",
     # POS & ERP transactional core (handles cashier authentication & idempotency internally)
     ("POST", "/api/erp/pos/sales"): "pos sales transactional core with idempotency key",
     ("GET", "/api/erp/pos/sales/{id}"): "pos sales query",

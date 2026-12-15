@@ -45,6 +45,7 @@ from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.invoicing.router import router as erp_invoicing_router
 from motoshop_api.erp.masters.router import router as erp_masters_router
 from motoshop_api.erp.pos.router import router as erp_pos_router
+from motoshop_api.erp.pos.ventas_abiertas_router import router as erp_pos_ventas_abiertas_router
 from motoshop_api.erp.router import router as erp_router
 from motoshop_api.expiry.router import router as expiry_router
 from motoshop_api.forecast.router import router as forecast_router
@@ -66,6 +67,8 @@ from motoshop_api.reports.router import router as reports_router
 from motoshop_api.sales.router import router as sales_router
 from motoshop_api.stock.router import router as stock_router
 from motoshop_api.tenants import load_tenants as load_tenants
+from motoshop_api.users.ajustes_roles import MargenPorRolMiddleware
+from motoshop_api.users.ajustes_roles import router as ajustes_roles_router
 from motoshop_api.users.router import router as users_router
 
 
@@ -317,6 +320,10 @@ async def mysql_offline_handler(
         },
     )
 
+# Costo y ganancia de Ventas sólo a los roles que los ven. Por dentro de
+# ETagMiddleware: el ETag se calcula sobre el cuerpo ya recortado.
+app.add_middleware(MargenPorRolMiddleware)
+
 # ETag / Conditional Requests (304 Not Modified)
 app.add_middleware(ETagMiddleware)
 
@@ -357,6 +364,7 @@ app.include_router(purchase_assessments_router, prefix="/api", dependencies=modu
 app.include_router(gastos_router, dependencies=module_access)  # ya tiene prefix=/api/gastos
 app.include_router(expiry_router, prefix="/api", dependencies=module_access)
 app.include_router(users_router)  # ya tiene prefix=/api/admin/users
+app.include_router(ajustes_roles_router)  # /api/admin/ajustes-roles (sólo admin)
 app.include_router(reports_router, prefix="/api")
 app.include_router(erp_router, prefix="/api/erp")
 app.include_router(erp_masters_router, prefix="/api", dependencies=module_access)
@@ -365,6 +373,7 @@ app.include_router(erp_invoicing_router, prefix="/api", dependencies=module_acce
 app.include_router(erp_annulment_router, prefix="/api", dependencies=module_access)
 app.include_router(erp_bank_router, prefix="/api", dependencies=module_access)
 app.include_router(erp_pos_router, dependencies=module_access)
+app.include_router(erp_pos_ventas_abiertas_router, dependencies=module_access)
 app.include_router(dian_router, prefix="/api/erp/dian")
 
 # Plano de control del nodo de verificacion bancaria (F0/F1). No lleva
