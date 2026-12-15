@@ -382,6 +382,7 @@ def main() -> int:
         logger.warning("Pipeline run init falló: %s — continuando sin tracking", exc)
 
     count = 0
+    egresos_cambiaron = False
 
     try:
         # ── 1. Conectar DuckDB ───────────────────────────────────────────
@@ -452,6 +453,13 @@ def main() -> int:
                         _rebuild_gold(con)
                         count = len(headers)
 
+                # ── 6b. Comprobantes de egreso (S02) ──────────────────────
+                # Pocas filas: se reemplazan completas en cada ciclo para que
+                # el respaldo de la nube los tenga al día. Nunca lanza.
+                from pipeline import egresos
+
+                egresos_cambiaron = egresos.refrescar(con)
+
             finally:
                 con.close()
 
@@ -471,7 +479,7 @@ def main() -> int:
             _upload_pipeline_runs()
 
         # ── 8. Upload gold + Refresh (solo si hay datos nuevos) ────────────
-        if count > 0:
+        if count > 0 or egresos_cambiaron:
             import shutil
             for cand_dir in [Path("motoshop-app/api/out"), Path("../motoshop-app/api/out")]:
                 if cand_dir.exists():
