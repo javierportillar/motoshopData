@@ -14,7 +14,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from datetime import date, datetime
 from time import time
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
@@ -1136,25 +1136,49 @@ def analisis_balance(
     """Balance financiero día a día: ventas, costo mercancía, gastos operativos,
     ganancia bruta/neta y balance acumulado.
 
-    Los gastos operativos vienen de Supabase y se prorratean entre los días
-    calendario del mes correspondiente.
+    Los gastos operativos salen de los egresos de SgHermes (clasificados por
+    la cuenta debitada) y de lo cargado a mano en Supabase: cada mes y
+    categoría usa una sola fuente (ver ``gastos/fuentes.py``). El total del
+    mes se prorratea entre sus días calendario.
     """
     _validate_date_range(fecha_inicio, fecha_fin)
 
-    # Gastos operativos prorrateados por día desde Supabase.
-    # Si Supabase no está configurado, el helper devuelve {} y el balance
-    # se calcula sin gastos operativos (queda ganancia_bruta == ganancia_neta).
-    from motoshop_api.gastos.supabase_client import gastos_prorrateados_por_dia
-    gastos_diarios = gastos_prorrateados_por_dia(tenant, fecha_inicio, fecha_fin)
+    # Si no hay egresos ni Supabase, los gastos quedan en cero y el balance
+    # se calcula igual (ganancia_bruta == ganancia_neta).
+    from motoshop_api.gastos.fuentes import gastos_del_balance
+    gastos_diarios, info_gastos = gastos_del_balance(tenant, fecha_inicio, fecha_fin)
 
     # Cache key incluye un hash de gastos para invalidar al modificarlos
     gastos_signature = hash(tuple(sorted(gastos_diarios.items())))
     cache_key = f"{tenant}:analisis-balance:{fecha_inicio}:{fecha_fin}:{gastos_signature}"
-    return _cached_or_fetch(
+    resultado = _cached_or_fetch(
         cache_key,
         lambda: repo.get_analisis_balance(fecha_inicio, fecha_fin, gastos_diarios),
         ttl=60,  # TTL bajo: si el user carga un gasto, lo ve casi al instante
     )
+    return _con_fuentes_de_gastos(resultado, info_gastos)
+
+
+def _con_fuentes_de_gastos(resultado: Any, info: dict[str, Any]) -> Any:
+    """Agrega al balance cuánto de los gastos vino de cada fuente.
+
+    Suma cada fuente sólo sobre los días que trae el balance (el repo corta en
+    el último día con ventas), así cuadra con ``total_gastos_operativos``.
+    """
+    if not isinstance(resultado, dict):
+        return resultado
+    dias = {str(item.get("date")) for item in resultado.get("items", [])}
+    por_sg, por_manual = info.get("por_dia_sghermes", {}), info.get("por_dia_manual", {})
+    return {
+        **resultado,
+        "gastos_fuentes": {
+            "sghermes": round(sum(v for d, v in por_sg.items() if d in dias), 2),
+            "manual": round(sum(v for d, v in por_manual.items() if d in dias), 2),
+            "por_clasificar": info.get("por_clasificar", 0.0),
+            "fuente_egresos": info.get("fuente_egresos"),
+            "aviso": info.get("aviso"),
+        },
+    }
 
 
 # ── V1.16: catálogo zombie, salud, heatmap, vendor flag (derivados del EDA) ──

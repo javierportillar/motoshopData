@@ -824,6 +824,16 @@ class BalanceDiaItem(BaseModel):
     balance_acumulado: float    # acumulado de ganancia_neta
 
 
+class BalanceGastosFuentes(BaseModel):
+    """De dónde salieron los gastos operativos del balance (ver gastos/fuentes)."""
+
+    sghermes: float = 0.0
+    manual: float = 0.0
+    por_clasificar: float = 0.0
+    fuente_egresos: str | None = None
+    aviso: str | None = None
+
+
 class BalanceResponse(BaseModel):
     fecha_inicio: str
     fecha_fin: str
@@ -835,6 +845,7 @@ class BalanceResponse(BaseModel):
     total_ganancia_neta: float
     margen_bruto_pct: float | None = None
     margen_neto_pct: float | None = None
+    gastos_fuentes: BalanceGastosFuentes | None = None
 
 # ── Customer directory and profiles (V1.22) ──────────────────────────────
 #

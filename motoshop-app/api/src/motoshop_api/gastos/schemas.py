@@ -113,3 +113,24 @@ class GastosListResponse(BaseModel):
 class CategoriasResponse(BaseModel):
     """Catálogo de categorías predefinidas."""
     categorias: list[str]
+
+
+class ReglaGasto(BaseModel):
+    """Regla del negocio para los gastos que salen de SgHermes.
+
+    - ``tipo="cuenta"``: ``clave`` es una cuenta (o su prefijo) del PUC y
+      ``valor`` una categoría o ``"no_gasto"``.
+    - ``tipo="categoria"``: ``clave`` es una categoría y ``valor`` la fuente:
+      ``"auto"``, ``"sghermes"`` o ``"manual"``.
+
+    ``valor=None`` borra la regla (vuelve al comportamiento por defecto).
+    """
+
+    tipo: str = Field(..., pattern="^(cuenta|categoria)$")
+    clave: str = Field(..., min_length=1, max_length=20)
+    valor: str | None = None
+
+    @field_validator("clave")
+    @classmethod
+    def limpiar_clave(cls, v: str) -> str:
+        return v.strip().lower()

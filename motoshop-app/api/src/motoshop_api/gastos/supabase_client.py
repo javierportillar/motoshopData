@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from calendar import monthrange
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -232,3 +233,64 @@ def gastos_prorrateados_por_dia(
                 out[fecha] = round(out.get(fecha, 0.0) + diario, 2)
 
     return out
+
+
+# ── Reglas: cuenta de SgHermes → categoría, y fuente de cada categoría ───────
+
+_TABLE_REGLAS = "gastos_reglas"
+
+
+def list_reglas(tenant: str) -> dict[str, dict[str, str]]:
+    """Reglas del negocio: {"cuenta": {prefijo: valor}, "categoria": {cat: fuente}}.
+
+    Nunca rompe el balance: sin Supabase, sin la tabla todavía (antes de la
+    migración) o con un error, devuelve reglas vacías (todo por defecto).
+    """
+    vacias: dict[str, dict[str, str]] = {"cuenta": {}, "categoria": {}}
+    if not settings.supabase_url or not settings.supabase_service_key:
+        return vacias
+    try:
+        with _client() as c:
+            r = c.get(
+                f"/{_TABLE_REGLAS}",
+                params={"tenant": f"eq.{tenant}", "select": "tipo,clave,valor"},
+            )
+    except (httpx.HTTPError, HTTPException) as exc:
+        logger.warning("No se pudieron leer las reglas de gastos: %s", type(exc).__name__)
+        return vacias
+    if r.status_code >= 400:
+        logger.warning("Reglas de gastos no disponibles: %s", r.status_code)
+        return vacias
+    for fila in r.json() or []:
+        tipo = fila.get("tipo")
+        if tipo in vacias and fila.get("clave") and fila.get("valor"):
+            vacias[tipo][str(fila["clave"])] = str(fila["valor"])
+    return vacias
+
+
+def guardar_regla(
+    tenant: str, tipo: str, clave: str, valor: str | None, updated_by: str | None
+) -> None:
+    """Crea o cambia una regla; ``valor=None`` la borra (vuelve al defecto)."""
+    with _client() as c:
+        if valor is None:
+            r = c.delete(
+                f"/{_TABLE_REGLAS}",
+                params={"tenant": f"eq.{tenant}", "tipo": f"eq.{tipo}", "clave": f"eq.{clave}"},
+            )
+            _handle_response(r, "borrar_regla")
+            return
+        r = c.post(
+            f"/{_TABLE_REGLAS}",
+            params={"on_conflict": "tenant,tipo,clave"},
+            json={
+                "tenant": tenant,
+                "tipo": tipo,
+                "clave": clave,
+                "valor": valor,
+                "updated_by": updated_by,
+                "updated_at": datetime.now(UTC).isoformat(),
+            },
+            headers={"Prefer": "resolution=merge-duplicates,return=minimal"},
+        )
+        _handle_response(r, "guardar_regla")
