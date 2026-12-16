@@ -197,6 +197,15 @@ def _parse_planned_purchase_lines(message: str) -> list[dict] | None:
     return parsed or None
 
 
+_FULL_LIST_REQUEST = re.compile(
+    r"\b(?:lista|listado|todos los|todas las|cada uno|cada una|cada proveedor|cada producto)\b"
+)
+_UNPARSED_ANALYSIS_PERIOD = re.compile(
+    r"\b(?:este ano|del ano|en el ano|ano pasado|anual|trimestre|semestre"
+    r"|ultimos? \d+ (?:meses|dias|semanas)|esta semana|semana pasada)\b"
+)
+
+
 def _analysis_module_request(
     message: str,
     latest_date: str | None = None,
@@ -206,6 +215,14 @@ def _analysis_module_request(
 ) -> dict | None:
     """Recognize dashboard-analysis questions that can use a deterministic fallback."""
     normalized = unicodedata.normalize("NFKD", message).encode("ascii", "ignore").decode("ascii").lower()
+    # El resumen del módulo trae un top corto de un rango de días. Las listas
+    # completas («todos los productos con el proveedor», «la lista de todos los
+    # proveedores») y los períodos que esta regla no lee («este año») quedan
+    # para el modelo, que tiene get_listado_productos y get_proveedores_resumen.
+    if "analisis" not in normalized and _FULL_LIST_REQUEST.search(normalized):
+        return None
+    if _UNPARSED_ANALYSIS_PERIOD.search(normalized):
+        return None
     if any(marker in normalized for marker in (
         "sin stock", "no tenemos en stock", "no hay stock", "stock en 0", "stock cero",
         "agotado", "agotada", "agotados", "agotadas", "acabado", "acabada", "acabados", "acabadas",

@@ -264,7 +264,8 @@ live:
   - id: l16
     tenant: motoshop
     q: "pasame un excel con todos mis productos en inventario"
-    expect_tools: [get_productos_catalogo, get_inventario_overview, get_inventario_por_bodega, generate_report]
+    # 2026-12-16: get_listado_productos no se podía llamar cuando se escribió el caso.
+    expect_tools: [get_productos_catalogo, get_inventario_overview, get_inventario_por_bodega, generate_report, get_listado_productos]
     max_tool_calls: 3
     expect_file: true
     baseline: {n: 3, status: complete, ms: null, tools: [generate_report, get_inventario_por_bodega, get_inventory_value]}

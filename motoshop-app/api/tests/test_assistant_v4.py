@@ -163,3 +163,57 @@ def test_chat_without_switch_keeps_v2_behavior():
     # v2: el error sube y el endpoint responde «no disponible».
     with pytest.raises(client_module.TransientLLMError):
         _chat_failing_after_tool("none").chat("¿Qué productos se vendieron más?")
+
+
+def test_sales_invoices_are_not_a_purchase_listing():
+    from motoshop_api.llm.purchase_queries import parse_purchase_period_request
+
+    sales = "cómo nos fue en noviembre? cuánto vendimos, cuántas facturas y el ticket promedio"
+    assert parse_purchase_period_request(sales, purchase_cutoff="2026-12-14") is None
+    assert parse_purchase_period_request(
+        "¿Cuáles son las compras realizadas en agosto?", purchase_cutoff="2026-12-14"
+    ) is not None
+    assert parse_purchase_period_request(
+        "facturas de compra de noviembre y cuánto se vendió", purchase_cutoff="2026-12-14"
+    ) is not None
+
+
+@pytest.mark.parametrize("question", [
+    "dame la lista de todos los proveedores a los que les hemos comprado este año y cuánto"
+    " a cada uno",
+    "necesito todos los productos con el proveedor y cuánto hay de cada uno, todos todos",
+    "cuánto le compramos a cada proveedor en el último trimestre",
+])
+def test_module_summary_leaves_full_lists_and_other_periods_to_the_model(question):
+    from motoshop_api.llm.qa_chat import _analysis_module_request
+
+    assert _analysis_module_request(
+        question, "2026-12-16", purchase_cutoff="2026-12-14", sales_cutoff="2026-12-16"
+    ) is None
+
+
+def test_module_summary_still_answers_its_own_questions():
+    from motoshop_api.llm.qa_chat import _analysis_module_request
+
+    assert _analysis_module_request(
+        "conglomerado de ventas en cantidades y valor en precio por proveedor"
+    ) == {"sections": ["proveedores"]}
+    assert _analysis_module_request(
+        "Analiza proveedores de agosto", "2026-09-26",
+        purchase_cutoff="2026-09-10", sales_cutoff="2026-09-26",
+    )["sections"] == ["proveedores"]
+
+
+def test_families_offer_the_supplier_search_for_a_purchase_question():
+    from motoshop_api.llm.tool_selector import select_tools
+    from motoshop_api.llm.tools import TOOL_DEFINITIONS
+
+    question = "Hice una compra a SUBLIME, dime cómo van esos productos, se han vendido?"
+    plain = select_tools(question, TOOL_DEFINITIONS, tenant_id="masvital")
+    family = select_tools(question, TOOL_DEFINITIONS, tenant_id="masvital", families=True)
+    assert "buscar_compras_por_proveedor" not in plain.names
+    assert "buscar_compras_por_proveedor" in family.names
+    assert len(family.names) <= 18
+    # Mismo orden que las definiciones: el prefijo sigue siendo cacheable.
+    order = [d["function"]["name"] for d in TOOL_DEFINITIONS]
+    assert family.names == [n for n in order if n in set(family.names)]
