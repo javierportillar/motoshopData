@@ -118,7 +118,9 @@ def test_chat_stops_after_five_tool_iterations() -> None:
     result = _chat(llm, executor=executor).chat("consultá ventas")
 
     assert llm.calls == 8
-    assert executor.calls == 8
+    # El modelo repite la misma llamada en cada iteración: el código la ejecuta
+    # una sola vez y a las siguientes les responde `llamada_repetida`.
+    assert executor.calls == 1
     assert result["turn_count"] == 1
     assert "respuesta concreta" in result["text"]
 
@@ -240,7 +242,9 @@ def test_tool_iterations_stop_when_the_shared_deadline_is_consumed(monkeypatch) 
             clock[0] += 19
             return {
                 "text": "",
-                "tool_calls": [{"id": str(self.calls), "function": {"name": "sales", "arguments": "{}"}}],  # noqa: E501
+                # Argumentos distintos por llamada: si fueran idénticos, el guard
+                # no ejecutaría la segunda y el reloj no avanzaría igual.
+                "tool_calls": [{"id": str(self.calls), "function": {"name": "sales", "arguments": f'{{"n": {self.calls}}}'}}],  # noqa: E501
             }
 
     class _SlowExecutor(_Executor):

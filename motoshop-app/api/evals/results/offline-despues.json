@@ -1,0 +1,628 @@
+{
+  "generado": "2026-12-16 09:27:30",
+  "contexto_fijo": {
+    "masvital": {
+      "prompt_chars": 16174,
+      "schema_chars": 22491,
+      "tools": 28,
+      "tokens_fijos_estimados": 10740,
+      "tools_nombradas_no_habilitadas": [],
+      "descripciones_sobre_600": [],
+      "descripcion_mas_larga": 584,
+      "posicion_fechas": 0.99
+    },
+    "motoshop": {
+      "prompt_chars": 16030,
+      "schema_chars": 24154,
+      "tools": 34,
+      "tokens_fijos_estimados": 11162,
+      "tools_nombradas_no_habilitadas": [],
+      "descripciones_sobre_600": [],
+      "descripcion_mas_larga": 584,
+      "posicion_fechas": 0.99
+    }
+  },
+  "router": {
+    "casos": 33,
+    "aciertos": 33,
+    "exactitud": 1.0,
+    "fallos": [],
+    "detalle": [
+      {
+        "id": "r01",
+        "tenant": "masvital",
+        "got": "analizar_compras_periodo",
+        "expect": [
+          "analizar_compras_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r02",
+        "tenant": "motoshop",
+        "got": "analizar_compras_periodo",
+        "expect": [
+          "analizar_compras_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r03",
+        "tenant": "masvital",
+        "got": "evaluar_compra_planeada",
+        "expect": [
+          "evaluar_compra_planeada"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r04",
+        "tenant": "motoshop",
+        "got": "evaluar_compra_planeada",
+        "expect": [
+          "evaluar_compra_planeada"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r05",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r06",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r07",
+        "tenant": "masvital",
+        "got": "get_compras_periodo",
+        "expect": [
+          "get_compras_periodo",
+          "get_top_compras_periodos",
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r08",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r09",
+        "tenant": "motoshop",
+        "got": "get_compras_periodo",
+        "expect": [
+          "get_analisis_modulo",
+          "get_compras_periodo",
+          "get_top_compras_periodos",
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r10",
+        "tenant": "masvital",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r11",
+        "tenant": "motoshop",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r12",
+        "tenant": "masvital",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r13",
+        "tenant": "masvital",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r14",
+        "tenant": "motoshop",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r15",
+        "tenant": "motoshop",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r16",
+        "tenant": "masvital",
+        "got": "get_top_productos_periodo",
+        "expect": [
+          "get_top_productos_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r17",
+        "tenant": "motoshop",
+        "got": "get_top_productos_periodo",
+        "expect": [
+          "get_top_productos_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r18",
+        "tenant": "motoshop",
+        "got": "get_top_productos_periodo",
+        "expect": [
+          "get_top_productos_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r19",
+        "tenant": "masvital",
+        "got": "get_top_productos_periodo",
+        "expect": [
+          "get_top_productos_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r20",
+        "tenant": "motoshop",
+        "got": "get_top_productos_periodo",
+        "expect": [
+          "get_top_productos_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r21",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r22",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r23",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r24",
+        "tenant": "motoshop",
+        "got": "get_analisis_modulo",
+        "expect": [
+          "get_analisis_modulo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r25",
+        "tenant": "motoshop",
+        "got": "get_cash_closure",
+        "expect": [
+          "get_cash_closure"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r26",
+        "tenant": "motoshop",
+        "got": "get_cash_closure",
+        "expect": [
+          "get_cash_closure"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r27",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r28",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r29",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r30",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r31",
+        "tenant": "masvital",
+        "got": "get_expiry_alerts",
+        "expect": [
+          "get_expiry_alerts"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r32",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "get_inventario_overview",
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "r33",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "get_inventario_overview",
+          "llm"
+        ],
+        "ok": true
+      }
+    ]
+  },
+  "router_control": {
+    "casos": 19,
+    "aciertos": 19,
+    "exactitud": 1.0,
+    "fallos": [],
+    "detalle": [
+      {
+        "id": "h01",
+        "tenant": "masvital",
+        "got": "get_top_compras_periodos",
+        "expect": [
+          "get_top_compras_periodos"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h02",
+        "tenant": "masvital",
+        "got": "get_top_compras_periodos",
+        "expect": [
+          "get_top_compras_periodos"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h03",
+        "tenant": "masvital",
+        "got": "get_compras_periodo",
+        "expect": [
+          "get_compras_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h04",
+        "tenant": "masvital",
+        "got": "get_compras_periodo",
+        "expect": [
+          "get_compras_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h05",
+        "tenant": "masvital",
+        "got": "get_top_productos_periodo",
+        "expect": [
+          "get_top_productos_periodo"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h06",
+        "tenant": "masvital",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h07",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h08",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h09",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h10",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h11",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "get_top_productos_periodo",
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h12",
+        "tenant": "motoshop",
+        "got": "get_productos_para_reponer",
+        "expect": [
+          "get_productos_para_reponer"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h13",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "get_top_productos_periodo",
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h14",
+        "tenant": "motoshop",
+        "got": "llm",
+        "expect": [
+          "get_analisis_modulo",
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h15",
+        "tenant": "masvital",
+        "got": "llm",
+        "expect": [
+          "llm"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h16",
+        "tenant": "motoshop",
+        "got": "get_cash_closure",
+        "expect": [
+          "get_cash_closure"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h17",
+        "tenant": "masvital",
+        "got": "get_top_compras_periodos",
+        "expect": [
+          "get_top_compras_periodos"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h18",
+        "tenant": "motoshop",
+        "got": "get_top_compras_periodos",
+        "expect": [
+          "get_top_compras_periodos"
+        ],
+        "ok": true
+      },
+      {
+        "id": "h19",
+        "tenant": "motoshop",
+        "got": "get_compras_periodo",
+        "expect": [
+          "get_compras_periodo"
+        ],
+        "ok": true
+      }
+    ]
+  },
+  "escenarios": [
+    {
+      "id": "fichas_en_serie",
+      "llm_calls": 6,
+      "tool_ejecutadas": 4,
+      "tool_repetidas_identicas": 0,
+      "por_tool": {
+        "get_producto_detalle": 3,
+        "get_productos_comportamiento": 1
+      },
+      "chars_al_modelo_total": 287944,
+      "chars_ultima_llamada": 53499,
+      "status": "complete",
+      "error_code": null,
+      "excepcion": null,
+      "cifras_sin_respaldo": 0,
+      "tiene_traza": true,
+      "answer_id": "f6a26797-c432-475b-9b12-9a3e5a5c07d6",
+      "ms": 14
+    },
+    {
+      "id": "llamada_repetida",
+      "llm_calls": 3,
+      "tool_ejecutadas": 1,
+      "tool_repetidas_identicas": 0,
+      "por_tool": {
+        "search_products": 1
+      },
+      "chars_al_modelo_total": 122688,
+      "chars_ultima_llamada": 41322,
+      "status": "complete",
+      "error_code": null,
+      "excepcion": null,
+      "cifras_sin_respaldo": 0,
+      "tiene_traza": true,
+      "answer_id": "b0319319-ff7b-43f3-bcc0-2dece9491057",
+      "ms": 0
+    },
+    {
+      "id": "resultado_grande",
+      "llm_calls": 2,
+      "tool_ejecutadas": 1,
+      "tool_repetidas_identicas": 0,
+      "por_tool": {
+        "get_inventario_overview": 1
+      },
+      "chars_al_modelo_total": 91775,
+      "chars_ultima_llamada": 51310,
+      "status": "complete",
+      "error_code": null,
+      "excepcion": null,
+      "cifras_sin_respaldo": 0,
+      "tiene_traza": true,
+      "answer_id": "2eec6edb-264e-4262-9644-c822e11d1aa8",
+      "ms": 78
+    },
+    {
+      "id": "argumento_invalido",
+      "llm_calls": 3,
+      "tool_ejecutadas": 1,
+      "tool_repetidas_identicas": 0,
+      "por_tool": {
+        "get_kpis_month": 1
+      },
+      "chars_al_modelo_total": 122687,
+      "chars_ultima_llamada": 41321,
+      "status": "complete",
+      "error_code": null,
+      "excepcion": null,
+      "cifras_sin_respaldo": 0,
+      "tiene_traza": true,
+      "answer_id": "110dbdb6-d7e8-41cd-bc9e-f75c16c1d977",
+      "ms": 16
+    },
+    {
+      "id": "proveedor_sin_configurar",
+      "llm_calls": 1,
+      "tool_ejecutadas": 0,
+      "tool_repetidas_identicas": 0,
+      "por_tool": {},
+      "chars_al_modelo_total": 0,
+      "chars_ultima_llamada": 0,
+      "status": "unavailable",
+      "error_code": "PermanentLLMError:sin_proveedor",
+      "excepcion": "PermanentLLMError",
+      "cifras_sin_respaldo": 0,
+      "tiene_traza": true,
+      "answer_id": null,
+      "ms": 15
+    },
+    {
+      "id": "cifras_sin_respaldo",
+      "llm_calls": 2,
+      "tool_ejecutadas": 1,
+      "tool_repetidas_identicas": 0,
+      "por_tool": {
+        "get_kpis_month": 1
+      },
+      "chars_al_modelo_total": 81264,
+      "chars_ultima_llamada": 40797,
+      "status": "complete",
+      "error_code": null,
+      "excepcion": null,
+      "cifras_sin_respaldo": 2,
+      "tiene_traza": true,
+      "answer_id": "eee62c9a-a91c-40d1-a8c6-9004bc79eb6a",
+      "ms": 14
+    }
+  ]
+}

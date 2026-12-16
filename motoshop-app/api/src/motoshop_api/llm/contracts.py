@@ -71,6 +71,8 @@ class AssistantEnvelope(_Contract):
     freshness: list[Freshness] = Field(default_factory=list)
     entity_refs: list[EntityRef] = Field(default_factory=list)
     attachments: list[Attachment] = Field(default_factory=list)
+    #: Identificador de la respuesta (el request_id con que se guardó el turno).
+    answer_id: str | None = None
 def problem_response(status: int, error_type: str, detail: str, request_id: str) -> JSONResponse:
     """Return RFC 7807-compatible JSON without provider details."""
     titles = {401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 422: "Unprocessable Entity",

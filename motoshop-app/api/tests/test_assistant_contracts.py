@@ -18,8 +18,9 @@ def test_envelope_has_exact_fields_and_empty_arrays() -> None:
                                conversation_id="c", turn_count=1, tools_used=[])
     assert set(result.model_dump()) == {
         "status", "tenant_id", "text", "conversation_id", "turn_count", "tools_used",
-        "sources", "freshness", "entity_refs", "attachments",
+        "sources", "freshness", "entity_refs", "attachments", "answer_id",
     }
+    assert result.answer_id is None
     assert result.sources == result.freshness == result.entity_refs == result.attachments == []
     with pytest.raises(ValueError):
         AssistantEnvelope(status="complete", tenant_id="m", text="x", conversation_id="c",

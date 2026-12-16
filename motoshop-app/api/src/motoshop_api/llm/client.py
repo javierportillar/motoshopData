@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
+from datetime import UTC, datetime
+from typing import Any
 
 import httpx
 
@@ -35,6 +38,19 @@ LLM_REQUEST_DEADLINE_SECONDS = 60
 TIMEOUT = min(settings.llm_timeout, LLM_REQUEST_DEADLINE_SECONDS)
 
 _client_singleton: LLMClient | None = None
+# Últimos backends con credenciales válidas. Tras una falla el cliente vuelve a
+# leer las credenciales; si esa lectura falla (Supabase lento o caído), usar
+# los últimos buenos evita el "No LLM providers are configured" instantáneo.
+_LAST_GOOD_BACKENDS: list[dict] = []
+_STATE_LOCK = threading.Lock()
+_PROVIDER_STATE: dict[str, Any] = {
+    "ultimo_ok": None,
+    "ultima_falla": None,
+    "ultima_causa": None,
+    "fallas_seguidas": 0,
+    "fallas_permanentes_seguidas": 0,
+}
+PROVIDER_DOWN_THRESHOLD = 3
 
 
 class LLMDependencyError(RuntimeError):
@@ -47,6 +63,98 @@ class TransientLLMError(LLMDependencyError):
 
 class PermanentLLMError(LLMDependencyError):
     """A non-retryable provider configuration, request, or response failure."""
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def _record_success() -> None:
+    with _STATE_LOCK:
+        _PROVIDER_STATE.update(
+            ultimo_ok=_now_iso(), fallas_seguidas=0, fallas_permanentes_seguidas=0
+        )
+
+
+def _record_failure(cause: str, *, permanent: bool) -> None:
+    with _STATE_LOCK:
+        _PROVIDER_STATE["ultima_falla"] = _now_iso()
+        _PROVIDER_STATE["ultima_causa"] = cause
+        _PROVIDER_STATE["fallas_seguidas"] += 1
+        if permanent:
+            _PROVIDER_STATE["fallas_permanentes_seguidas"] += 1
+        streak = _PROVIDER_STATE["fallas_seguidas"]
+    if streak == PROVIDER_DOWN_THRESHOLD:
+        logger.error("llm_provider_down fallas_seguidas=%d causa=%s", streak, cause)
+
+
+_STATUS_CAUSES = {
+    "401": "clave_invalida",
+    "403": "clave_sin_permiso",
+    "402": "cuota_o_pago",
+    "429": "limite_de_uso",
+    "404": "modelo_o_url_inexistente",
+    "400": "peticion_invalida",
+    "422": "peticion_invalida",
+    "408": "timeout",
+}
+
+
+def provider_failure_code(exc: BaseException) -> str:
+    """Código corto y estable para `agent_messages.error_code`.
+
+    Conserva la clase al inicio (las consultas viejas usan LIKE 'Permanent%')
+    y agrega la causa por backend: `PermanentLLMError:go:401,zen:404`.
+    """
+    name = type(exc).__name__
+    text = str(exc)
+    if "No LLM providers are configured" in text or "no_providers_configured" in text:
+        return f"{name}:sin_proveedor"
+    if "deadline exceeded" in text:
+        return f"{name}:plazo_agotado"
+    detail = text.split(":", 1)[1] if "backends:" in text else ""
+    parts = [item.strip() for item in detail.split(",") if item.strip()]
+    if not parts:
+        return name
+    return f"{name}:{','.join(parts)}"[:120]
+
+
+def describe_failure(code: str | None) -> str | None:
+    """Traduce `go:401` a `clave_invalida`; sirve para /health y para el doc."""
+    if not code:
+        return None
+    causes = []
+    for part in code.split(":", 1)[-1].split(","):
+        status = part.rsplit(":", 1)[-1]
+        causes.append(_STATUS_CAUSES.get(status, status))
+    return ",".join(dict.fromkeys(causes))
+
+
+def provider_health() -> dict[str, Any]:
+    """Estado del proveedor según las llamadas reales desde el arranque.
+
+    No llama al proveedor ni a Supabase: /health es público y debe ser barato.
+    """
+    with _STATE_LOCK:
+        state = dict(_PROVIDER_STATE)
+    if state["ultimo_ok"] is None and state["ultima_falla"] is None:
+        estado = "sin_datos"
+    elif state["fallas_seguidas"] >= PROVIDER_DOWN_THRESHOLD:
+        estado = "caido"
+    elif state["fallas_seguidas"] > 0:
+        estado = "degradado"
+    else:
+        estado = "ok"
+    configured = _client_singleton.configured_backends if _client_singleton else ()
+    return {
+        "estado": estado,
+        "backends": list(configured or [b["name"] for b in _LAST_GOOD_BACKENDS]),
+        "ultimo_ok": state["ultimo_ok"],
+        "ultima_falla": state["ultima_falla"],
+        "ultima_causa": state["ultima_causa"],
+        "ultima_causa_legible": describe_failure(state["ultima_causa"]),
+        "fallas_seguidas": state["fallas_seguidas"],
+    }
 
 
 def get_llm_client() -> LLMClient:
@@ -134,7 +242,13 @@ class LLMClient:
                 }
             )
 
-        if not self._backends:
+        global _LAST_GOOD_BACKENDS
+        if self._backends:
+            _LAST_GOOD_BACKENDS = [dict(item) for item in self._backends]
+        elif _LAST_GOOD_BACKENDS:
+            logger.warning("llm_credentials_reload_failed using_last_good_backends")
+            self._backends = [dict(item) for item in _LAST_GOOD_BACKENDS]
+        else:
             logger.warning("No API keys configured — LLM calls will fail")
 
     @property
@@ -186,6 +300,7 @@ class LLMClient:
         if not self._backends:
             self._init_backends()
             if not self._backends:
+                _record_failure("sin_proveedor", permanent=True)
                 raise PermanentLLMError("No LLM providers are configured")
 
         failures: list[str] = []
@@ -316,6 +431,7 @@ class LLMClient:
                     failures.append(f"{backend['name']}:empty_completion")
                     continue
 
+                _record_success()
                 logger.info(
                     "llm_ok: backend=%s model=%s tokens_in=%d tokens_out=%d cost=$0",
                     backend["name"],
@@ -360,6 +476,7 @@ class LLMClient:
 
         summary = ", ".join(failures)
         message = f"LLM call failed after trying {len(self._backends)} backends: {summary}"
+        _record_failure(",".join(failures)[:120], permanent=not saw_transient_failure)
         # Reset backends cache so next call re-hydrates fresh credentials from Supabase
         self._backends = []
         if saw_transient_failure:

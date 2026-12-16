@@ -369,21 +369,23 @@ async def qa_chat(
             404, "https://api.motoshop/errors/conversation-not-found",
             "Conversación no encontrada", body.request_id or request.headers.get("X-Request-ID", "unknown"),
         )
-    except TransientLLMError:
+    except TransientLLMError as exc:
         response = problem_response(
             503,
             "https://api.motoshop/errors/provider-unavailable",
-            "El proveedor de inteligencia no está disponible temporalmente.",
-            body.request_id or request.headers.get("X-Request-ID", "unknown"),
+            "El proveedor de inteligencia no está disponible temporalmente. " + _WITHOUT_MODEL,
+            getattr(exc, "answer_id", None)
+            or body.request_id or request.headers.get("X-Request-ID", "unknown"),
         )
         response.headers["Retry-After"] = "30"
         return response
-    except PermanentLLMError:
+    except PermanentLLMError as exc:
         return problem_response(
             502,
             "https://api.motoshop/errors/provider-rejected",
-            "El proveedor de inteligencia rechazó la consulta.",
-            body.request_id or request.headers.get("X-Request-ID", "unknown"),
+            "El proveedor de inteligencia rechazó la consulta. " + _WITHOUT_MODEL,
+            getattr(exc, "answer_id", None)
+            or body.request_id or request.headers.get("X-Request-ID", "unknown"),
         )
     return AssistantEnvelope(
         status=result.get("status", "complete"),
@@ -396,7 +398,16 @@ async def qa_chat(
         freshness=result.get("freshness", []),
         entity_refs=result.get("entity_refs", []),
         attachments=result.get("attachments", []),
+        answer_id=result.get("answer_id"),
     )
+
+
+# Lo que el router responde sin el modelo: se ofrece cuando el proveedor cae.
+_WITHOUT_MODEL = (
+    "Mientras tanto puedo responder sin el modelo: cierre de caja, productos para "
+    "reponer, compras de un mes, ranking de compras o de productos vendidos de un "
+    "período y análisis de compras de un mes."
+)
 
 
 @router.post("/chat/conversations", response_model=ConversationResponse)

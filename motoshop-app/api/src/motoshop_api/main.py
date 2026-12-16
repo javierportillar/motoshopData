@@ -419,6 +419,9 @@ class HealthResponse(BaseModel):
     node_tenant: str | None = None
     #: Permisos MySQL de app_writer según el último arranque (None = sin dato).
     permisos_bd: PermisosBd | None = None
+    #: Estado del proveedor del modelo según las llamadas reales desde el
+    #: arranque (ok | degradado | caido | sin_datos). Sin secretos.
+    llm: dict | None = None
 
 
 def _permisos_bd() -> PermisosBd | None:
@@ -460,7 +463,18 @@ def health() -> HealthResponse:
         deployed_commit=_deployed_commit(),
         node_tenant=_node_tenant(),
         permisos_bd=_permisos_bd(),
+        llm=_llm_health(),
     )
+
+
+def _llm_health() -> dict | None:
+    """Nunca rompe el /health ni llama al proveedor."""
+    try:
+        from motoshop_api.llm.client import provider_health
+
+        return provider_health()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @app.head("/health", tags=["meta"])
