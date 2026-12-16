@@ -217,3 +217,100 @@ def test_families_offer_the_supplier_search_for_a_purchase_question():
     # Mismo orden que las definiciones: el prefijo sigue siendo cacheable.
     order = [d["function"]["name"] for d in TOOL_DEFINITIONS]
     assert family.names == [n for n in order if n in set(family.names)]
+
+
+KPIS = [{"meses": [
+    {"month": "2026-11", "ventas": 28665600, "facturas": 238},
+    {"month": "2026-12", "ventas": 15110700, "facturas": 118},
+]}]
+KPI_ANSWER = (
+    "| Ventas | $28.665.600 | $15.110.700 | -47,3% |\n| Facturas | 238 | 118 | -50,4% |\n"
+    "| Ticket promedio | $120.444 | $128.057 | +6,3% |\nEn total unos $43,8 millones."
+)
+
+
+def test_v4_check_accepts_calculations_roundings_and_previous_answer():
+    from motoshop_api.llm.grounding import check_figures_v4
+
+    result = check_figures_v4(
+        KPI_ANSWER + " Ayer fueron $623.200.", KPIS, "compara", ["Ayer vendimos $623.200"]
+    )
+    assert result["cifras_sin_respaldo"] >= 6  # la medida original las marca
+    assert result["cifras_sin_respaldo_tras_calculo"] == 0
+    assert result["cifras_derivadas"] >= 6
+
+
+def test_v4_check_still_flags_invented_figures():
+    from motoshop_api.llm.grounding import check_figures_v4
+
+    result = check_figures_v4(KPI_ANSWER + " Inventado: $77.777 y 12,9%.", KPIS, "compara")
+    assert result["ejemplos_tras_calculo"] == ["$77.777", "12,9%"]
+
+
+def test_v4_check_does_not_let_invented_figures_back_each_other():
+    from motoshop_api.llm.grounding import check_figures_v4
+
+    # 900.000 / 300 = 3.000: coherentes entre sí, pero ninguna sale de los datos.
+    answer = "Ventas $900.000, 300 facturas, ticket $3.000."
+    result = check_figures_v4(answer, KPIS, "ventas")
+    assert result["cifras_sin_respaldo_tras_calculo"] == 3
+
+
+def _chat_with_answers(features, answers):
+    from motoshop_api.llm.qa_chat import ConversationManager, QAChat
+
+    replies = iter(answers)
+    seen: list[list[dict]] = []
+
+    class FakeLLM:
+        def complete_with_tools(self, messages, tools, *, max_tokens, **_kwargs):
+            seen.append(messages)
+            text = next(replies)
+            if text == "TOOL":
+                return {"text": "", "tool_calls": [{
+                    "id": "c1", "function": {"name": "get_kpis_month", "arguments": "{}"},
+                }], "model": "test", "backend": "fake"}
+            return {"text": text, "tool_calls": [], "model": "test", "backend": "fake",
+                    "tokens_input": 100, "tokens_output": 20}
+
+    class FakeExecutor:
+        def run(self, name, args):
+            return KPIS[0]
+
+    tool_defs = [{"type": "function", "function": {
+        "name": "get_kpis_month", "description": "KPIs del mes", "parameters": {"type": "object"},
+    }}]
+    repo = InMemoryConversationRepository()
+    chat = QAChat(FakeLLM(), ConversationManager(), FakeExecutor(), tool_defs,
+                  tenant_id="motoshop", user_id="ana", repository=repo, features=features)
+    return chat, repo, seen
+
+
+def _last_trace(repo):
+    rows = [m for msgs in repo._messages.values() for m in msgs if m.get("role") == "assistant"]
+    return next(e for e in rows[-1].get("evidence") or [] if e.get("kind") == "agent_trace")
+
+
+def test_figure_check_revises_invented_figures_once():
+    invented = KPI_ANSWER + " Y el margen fue de 12,9%."
+    chat, repo, seen = _chat_with_answers("verificar_cifras", ["TOOL", invented, KPI_ANSWER])
+    result = chat.chat("compara noviembre con diciembre")
+    assert "12,9%" not in result["text"] and "$28.665.600" in result["text"]
+    trace = _last_trace(repo)
+    assert trace["verificacion_cifras"]["aceptada"] is True
+    check = trace["verificacion_cifras"]
+    assert check["antes"] == 1 and check["despues"] == 0
+    assert "12,9%" in seen[-1][-1]["content"]  # la revisión nombra la cifra
+
+
+def test_figure_check_keeps_original_when_revision_is_worse_or_off():
+    invented = KPI_ANSWER + " Y el margen fue de 12,9%."
+    chat, repo, _ = _chat_with_answers("verificar_cifras", ["TOOL", invented, "Ok."])
+    assert "12,9%" in chat.chat("compara noviembre con diciembre")["text"]
+    assert _last_trace(repo)["verificacion_cifras"]["aceptada"] is False
+
+    chat, repo, seen = _chat_with_answers("none", ["TOOL", invented])
+    assert "12,9%" in chat.chat("compara noviembre con diciembre")["text"]
+    trace = _last_trace(repo)
+    assert "verificacion_cifras" not in trace and len(seen) == 2
+    assert trace["cifras_sin_respaldo_tras_calculo"] == 1  # la medida sí queda para todos
