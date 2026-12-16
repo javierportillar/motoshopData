@@ -31,7 +31,7 @@ jobs:
       - name: Instalar dependencias
         run: |
           pip install --no-cache-dir uv
-          uv sync --frozen
+          uv sync --frozen --extra dev
       - name: Pruebas del asistente v3
         run: uv run pytest -q tests/test_assistant_v3.py tests/test_assistant_tool_registry_complete.py tests/test_expiry_alerts_columns.py
       - name: Barrera (falla si una métrica empeora contra evals/results/gate-baseline.json)
