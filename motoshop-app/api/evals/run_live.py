@@ -65,12 +65,14 @@ class _CountingLLM:
         self.calls = 0
         self.tokens_in = 0
         self.tokens_out = 0
+        self.tokens_cached = 0
 
     def complete_with_tools(self, messages, tools, **kwargs):
         self.calls += 1
         result = self.inner.complete_with_tools(messages, tools, **kwargs)
         self.tokens_in += int(result.get("tokens_input") or 0)
         self.tokens_out += int(result.get("tokens_output") or 0)
+        self.tokens_cached += int(result.get("tokens_cached") or 0)
         return result
 
 
@@ -130,7 +132,7 @@ def run_case(case: dict, duckdb_path: Path, features: str = "none") -> dict[str,
         except Exception:  # noqa: BLE001 - se mide la segunda pregunta
             conversation_id = None
         executor.calls.clear()
-        llm.calls = llm.tokens_in = llm.tokens_out = 0
+        llm.calls = llm.tokens_in = llm.tokens_out = llm.tokens_cached = 0
     started = time.monotonic()
     error = None
     try:
@@ -179,6 +181,7 @@ def run_case(case: dict, duckdb_path: Path, features: str = "none") -> dict[str,
         "llm_calls": llm.calls,
         "tokens_in": llm.tokens_in,
         "tokens_out": llm.tokens_out,
+        "tokens_cached": llm.tokens_cached,
         "ms": ms,
         "cifras_sin_respaldo": (trace or {}).get("cifras_sin_respaldo"),
         "checks": checks,
@@ -193,6 +196,9 @@ def _case_means(results: list[dict], key: str) -> dict[str, float]:
     for item in results:
         if key == "tokens_total":
             value = (item.get("tokens_in") or 0) + (item.get("tokens_out") or 0)
+        elif key == "tokens_sin_cache":
+            value = ((item.get("tokens_in") or 0) - (item.get("tokens_cached") or 0)
+                     + (item.get("tokens_out") or 0))
         else:
             value = item.get(key)
         if isinstance(value, int | float):
@@ -252,6 +258,15 @@ def summarize(results: list[dict]) -> dict[str, Any]:
             sum(1 for item in results if item.get("status") == "unavailable") / len(results), 3),
         "tokens_total_por_caso": round(statistics.mean(
             (item.get("tokens_in") or 0) + (item.get("tokens_out") or 0) for item in results), 1),
+        # Lo que se paga entero: entrada no servida desde la caché + salida.
+        # v3 cambia las tools por pregunta, así que puede cachear menos que v2.
+        "tokens_sin_cache_por_caso": round(statistics.mean(
+            (item.get("tokens_in") or 0) - (item.get("tokens_cached") or 0)
+            + (item.get("tokens_out") or 0) for item in results), 1),
+        "pct_entrada_en_cache": (
+            round(sum(item.get("tokens_cached") or 0 for item in results)
+                  / max(1, sum(item.get("tokens_in") or 0 for item in results)), 3)
+        ),
         "ms_p95": p95,
         "puntaje_promedio": mean("puntaje"),
         "pct_respondio": checks["respondio"],
@@ -319,7 +334,8 @@ def main() -> int:
                 print(f"  {key:<30} {previous.get(key)!s:>10} -> {value}")
         before_all = json.loads(args.compare.read_text(encoding="utf-8"))["resultados"]
         print("\nComparación pareada por caso (ahora - antes, IC 95 % bootstrap):")
-        for key, better in (("puntaje", "mayor"), ("tokens_total", "menor"), ("ms", "menor")):
+        for key, better in (("puntaje", "mayor"), ("tokens_total", "menor"),
+                            ("tokens_sin_cache", "menor"), ("ms", "menor")):
             stats = paired_comparison(before_all, results, key)
             if stats:
                 print(f"  {key:<14} n={stats['casos']:<3} diferencia={stats['diferencia']:<10} "
