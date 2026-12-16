@@ -48,6 +48,9 @@ tenants:
       currency: "COP"
       enabled_tools: [get_kpis_today, get_kpis_month, get_top_skus, get_top_productos_periodo, get_productos_para_reponer, get_productos_catalogo, get_dormidos, get_alerts_by_urgency, get_vendedor_performance, get_inventory_value, compare_periods, get_abc_distribution, get_forecast_summary, get_data_freshness, get_ultima_compra, get_compras_recientes, get_top_compras_periodos, get_compras_periodo, buscar_compras_por_proveedor, get_producto_detalle, get_detalle_compra, search_products, get_productos_comportamiento, analizar_compras_periodo, evaluar_compra_planeada, get_analisis_modulo, get_top_clientes, get_inventario_por_bodega, get_abc_xyz_distribution, get_cohortes_clientes, get_drift_alerts, generate_report, get_cash_closure, get_inventario_overview, get_listado_productos, get_proveedores_resumen, get_clientes_recurrentes, get_estado_pipeline]
       knowledge_namespace: "motoshop"
+      # Asistente: primera ola v3 + v4 (docs/asistente-v4-2026-12-16.md).
+      # verificar_cifras queda apagado: costó tiempo y tokens sin bajar las cifras sin explicar.
+      v3: [seleccion_tools, seguimientos, reintento_modelo, respaldo_datos, familias_tools]
 
   - id: masvital
     nombre: "MasVital"
@@ -87,3 +90,6 @@ tenants:
       currency: "COP"
       enabled_tools: [get_kpis_today, get_kpis_month, get_top_skus, get_top_productos_periodo, get_productos_para_reponer, get_productos_catalogo, get_dormidos, get_inventory_value, get_data_freshness, get_ultima_compra, get_compras_recientes, get_top_compras_periodos, get_compras_periodo, buscar_compras_por_proveedor, get_producto_detalle, get_detalle_compra, search_products, get_productos_comportamiento, analizar_compras_periodo, evaluar_compra_planeada, get_analisis_modulo, get_top_clientes, get_inventario_por_bodega, get_drift_alerts, generate_report, get_cash_closure, get_expiry_alerts, get_inventario_overview, get_listado_productos, get_proveedores_resumen, get_clientes_recurrentes, get_estado_pipeline]
       knowledge_namespace: "masvital"
+      # Asistente: primera ola v3 + v4 (docs/asistente-v4-2026-12-16.md).
+      # verificar_cifras queda apagado: costó tiempo y tokens sin bajar las cifras sin explicar.
+      v3: [seleccion_tools, seguimientos, reintento_modelo, respaldo_datos, familias_tools]
