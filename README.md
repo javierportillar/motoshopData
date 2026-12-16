@@ -26,6 +26,14 @@ La transferencia usa la forma de pago activa etiquetada `CONSIGNACION BANCO`; no
 
 El usuario `api_read` del pipeline es solo de lectura. El POS escribe por una ruta ERP separada. Render usa el artefacto `metrics` para las consultas habituales cuando está habilitado y conserva `gold` como respaldo.
 
+### Asistente y RAG v4
+
+![Flujo del asistente v4 y fuentes de información](docs/diagrams/assistant-flow.svg)
+
+El asistente consulta cifras y listados en DuckDB por empresa. La primera ola de v4 está habilitada para MotoShop y MasVital. Selecciona herramientas relevantes, entiende preguntas de seguimiento, amplía la búsqueda a herramientas relacionadas y reintenta fallos recuperables del modelo. Si el modelo falla después de consultar datos, muestra los resultados disponibles.
+
+La revisión automática de cifras con el modelo permanece apagada. La traza registra cifras sin respaldo después de cálculos. La búsqueda documental híbrida de texto y vectores está implementada y deshabilitada en ambos negocios. Consulta las [decisiones y mediciones de v4](docs/asistente-v4-2026-12-16.md) y la [configuración de herramientas](motoshop-app/api/tenants.yaml).
+
 ## Qué está disponible
 
 | Área | Estado |
