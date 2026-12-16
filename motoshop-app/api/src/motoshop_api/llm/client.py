@@ -36,6 +36,12 @@ ZEN_MAX_TOKENS = settings.zen_max_tokens
 
 LLM_REQUEST_DEADLINE_SECONDS = 60
 TIMEOUT = min(settings.llm_timeout, LLM_REQUEST_DEADLINE_SECONDS)
+# Asistente v4 (`reintento_modelo`): una caída rápida del proveedor (conexión
+# cortada, 429/5xx, respuesta vacía) se reintenta una vez en el mismo backend
+# antes del respaldo, si queda tiempo suficiente para una respuesta completa.
+# Los timeouts no se reintentan: ya gastaron el presupuesto.
+RETRY_MIN_REMAINING_SECONDS = 20.0
+RETRY_BACKOFF_SECONDS = 1.0
 
 _client_singleton: LLMClient | None = None
 # Últimos backends con credenciales válidas. Tras una falla el cliente vuelve a
@@ -291,11 +297,13 @@ class LLMClient:
         session_id: str | None = None,
         deadline: float | None = None,
         model: str | None = None,
+        retry_transient: bool = False,
     ) -> dict:
         """Complete a chat request that may return tool calls.
 
         `model` (asistente v3, enrutamiento a modelo de análisis) se intenta
         primero en el backend principal; si falla, sigue la cadena normal.
+        `retry_transient` (asistente v4) reintenta una vez una caída rápida.
         """
         return self._call(
             messages,
@@ -304,6 +312,7 @@ class LLMClient:
             session_id=session_id,
             deadline=deadline,
             model=model,
+            retry_transient=retry_transient,
         )
 
     def _call(
@@ -314,6 +323,7 @@ class LLMClient:
         session_id: str | None = None,
         deadline: float | None = None,
         model: str | None = None,
+        retry_transient: bool = False,
     ) -> dict:
         if not self._backends:
             self._init_backends()
@@ -333,13 +343,17 @@ class LLMClient:
         backends = list(self._backends)
         if model and backends and model != backends[0]["model"]:
             backends.insert(0, {**backends[0], "model": model})
-        for backend_index, backend in enumerate(backends):
+        queue = list(backends)
+        retried: set[int] = set()
+        while queue:
+            backend = queue.pop(0)
+            retryable = False
             remaining = request_deadline - time.monotonic()
             if remaining <= 0:
                 saw_transient_failure = True
                 failures.append("deadline_exceeded")
                 break
-            backends_left = len(backends) - backend_index
+            backends_left = len(queue) + 1
             # A slow primary must not consume the whole chat deadline and starve
             # the fallback. Fast failures still pass all remaining time onward.
             if tools is not None and backends_left > 1:
@@ -381,6 +395,8 @@ class LLMClient:
                     )
                     failures.append(f"{backend['name']}:{resp.status_code}")
                     saw_transient_failure = True
+                    # 402/403 son de cuenta o saldo: reintentar no cambia nada.
+                    retryable = resp.status_code not in (402, 403)
                     continue
                 if not 200 <= resp.status_code < 300:
                     logger.warning(
@@ -450,6 +466,7 @@ class LLMClient:
                         token_details.get("reasoning_tokens"),
                     )
                     failures.append(f"{backend['name']}:empty_completion")
+                    retryable = True
                     continue
 
                 _record_success()
@@ -474,6 +491,7 @@ class LLMClient:
                     "model": backend["model"],
                     "backend": backend["name"],
                     "cost_usd": 0.0,
+                    "reintentado": bool(retried),
                 }
 
             except httpx.TimeoutException as exc:
@@ -494,10 +512,25 @@ class LLMClient:
                 failures.append(f"{backend['name']}:network_error")
                 saw_transient_failure = True
                 last_cause = exc
+                retryable = True
             except Exception as exc:
                 logger.warning("LLM invalid response %s/%s", backend["name"], backend["model"])
                 failures.append(f"{backend['name']}:invalid_response")
                 last_cause = exc
+            finally:
+                if (
+                    retryable
+                    and retry_transient
+                    and id(backend) not in retried
+                    and request_deadline - time.monotonic()
+                    >= RETRY_MIN_REMAINING_SECONDS + RETRY_BACKOFF_SECONDS
+                ):
+                    retried.add(id(backend))
+                    queue.insert(0, backend)
+                    logger.info(
+                        "llm_retry: backend=%s model=%s", backend["name"], backend["model"]
+                    )
+                    time.sleep(RETRY_BACKOFF_SECONDS)
 
         summary = ", ".join(failures)
         message = f"LLM call failed after trying {len(self._backends)} backends: {summary}"
