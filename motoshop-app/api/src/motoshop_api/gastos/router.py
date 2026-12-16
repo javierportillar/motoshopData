@@ -10,6 +10,8 @@ filtran por tenant tanto en lectura como en escritura.
 
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from motoshop_api.auth.deps import get_current_user, require_role
@@ -21,8 +23,9 @@ from motoshop_api.gastos.schemas import (
     CopiarGastosRequest,
     GastoCreate,
     GastoResponse,
-    GastoUpdate,
     GastosListResponse,
+    GastoUpdate,
+    ReglaGasto,
 )
 from motoshop_api.gastos.supabase_client import (
     copy_gastos,
@@ -41,6 +44,86 @@ def get_categorias(
 ) -> CategoriasResponse:
     """Catálogo de categorías de gastos predefinidas."""
     return CategoriasResponse(categorias=sorted(CATEGORIAS_VALIDAS))
+
+
+@router.get("/fuentes")
+def get_fuentes(
+    desde: str | None = Query(default=None, description="YYYY-MM; por defecto 5 meses atrás"),
+    hasta: str | None = Query(default=None, description="YYYY-MM; por defecto este mes"),
+    _user: User = Depends(get_current_user),
+    tenant: str = Depends(get_tenant),
+) -> dict:
+    """Gastos por mes y categoría: SgHermes, manual y la fuente que usa el balance.
+
+    También lista las cuentas debitadas en los egresos de SgHermes con su
+    clasificación (gasto y categoría, no es gasto, o por clasificar).
+    """
+    from motoshop_api.gastos import fuentes
+
+    hasta = hasta or fuentes.mes_actual_menos(0)
+    desde = desde or fuentes.mes_actual_menos(5)
+    for valor in (desde, hasta):
+        if not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", valor):
+            raise HTTPException(status_code=422, detail="Los meses van como YYYY-MM")
+    meses = fuentes.meses_entre(desde, hasta)
+    if not meses:
+        raise HTTPException(status_code=422, detail="'desde' no puede ser posterior a 'hasta'")
+    if len(meses) > 24:
+        raise HTTPException(status_code=422, detail="El rango no puede pasar de 24 meses")
+
+    combinados = fuentes.calcular(tenant, desde, hasta)
+    orden = {"por_clasificar": 0, "gasto": 1, "no_gasto": 2}
+    cuentas = sorted(
+        combinados.sghermes.cuentas.values(),
+        key=lambda c: (orden[c.clasificacion.tipo], -c.total),
+    )
+    fuentes_guardadas = combinados.reglas.get("categoria", {})
+    return {
+        "desde": desde,
+        "hasta": hasta,
+        "fuente_egresos": combinados.fuente_egresos,
+        "aviso": " ".join(combinados.avisos) or None,
+        "meses": combinados.meses,
+        "cuentas": [fuentes.cuenta_a_json(c) for c in cuentas],
+        "fuentes_categoria": {
+            categoria: fuentes_guardadas.get(categoria, fuentes.FUENTE_POR_DEFECTO)
+            for categoria in fuentes.CATEGORIAS
+        },
+    }
+
+
+@router.put("/reglas", status_code=204)
+def put_regla(
+    payload: ReglaGasto,
+    user: User = Depends(require_role("admin", "gerente")),
+    tenant: str = Depends(get_tenant),
+) -> None:
+    """Cambia cómo cuenta el balance una cuenta de SgHermes o una categoría.
+
+    Solo admin/gerente. ``valor=null`` vuelve al comportamiento por defecto.
+    """
+    from motoshop_api.gastos.clasificacion import valor_de_regla_valido
+    from motoshop_api.gastos.fuentes import FUENTE_POR_DEFECTO, FUENTES_CATEGORIA
+    from motoshop_api.gastos.supabase_client import guardar_regla
+
+    valor = payload.valor.strip().lower() if payload.valor else None
+    if payload.tipo == "cuenta":
+        if not payload.clave.isdigit():
+            raise HTTPException(status_code=422, detail="La cuenta va con sus dígitos del PUC")
+        if valor is not None and not valor_de_regla_valido(valor):
+            validos = ", ".join(sorted(CATEGORIAS_VALIDAS))
+            raise HTTPException(
+                status_code=422, detail=f"Valor inválido. Válidos: no_gasto, {validos}"
+            )
+    else:
+        if payload.clave not in CATEGORIAS_VALIDAS:
+            raise HTTPException(status_code=422, detail="Categoría inválida")
+        if valor is not None and valor not in FUENTES_CATEGORIA:
+            raise HTTPException(status_code=422, detail="Fuente inválida: auto, sghermes o manual")
+        if valor == FUENTE_POR_DEFECTO:
+            valor = None
+    guardar_regla(tenant, payload.tipo, payload.clave, valor, user.username)
+    return None
 
 
 @router.get("", response_model=GastosListResponse)
