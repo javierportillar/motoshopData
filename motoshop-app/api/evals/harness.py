@@ -132,11 +132,15 @@ class _RouterProbeLLM:
         return {"text": "respuesta del modelo", "tool_calls": [], "model": "probe"}
 
 
+# Interruptores v3 de la corrida: "none" = v2. Lo fija offline_report().
+EVAL_FEATURES: str = "none"
+
+
 def _chat(tenant: str, llm, executor) -> tuple[QAChat, InMemoryConversationRepository]:
     repo = InMemoryConversationRepository()
     chat = QAChat(
         llm, ConversationManager(), executor, tenant_tool_defs(tenant),
-        tenant_id=tenant, user_id="eval", repository=repo,
+        tenant_id=tenant, user_id="eval", repository=repo, features=EVAL_FEATURES,
     )
     return chat, repo
 
@@ -508,13 +512,21 @@ def scenarios_eval() -> list[dict[str, Any]]:
     return [run_scenario(item) for item in _scenarios()]
 
 
-def offline_report() -> dict[str, Any]:
+def offline_report(features: str = "none") -> dict[str, Any]:
+    """Reporte offline. features="all" corre router, archivos y escenarios con v3."""
+    global EVAL_FEATURES
+    EVAL_FEATURES = features
     golden = load_golden()
-    return {
+    report = {
         "generado": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "interruptores": features,
         "contexto_fijo": {tenant: static_metrics(tenant) for tenant in ("masvital", "motoshop")},
         "router": router_eval(golden["router"]),
         "router_control": router_eval(golden.get("router_holdout", [])),
         "archivos": export_eval(golden.get("export", [])),
         "escenarios": scenarios_eval(),
     }
+    from v3_eval import v3_report
+
+    report["v3"] = v3_report(tenant_tool_defs)
+    return report
