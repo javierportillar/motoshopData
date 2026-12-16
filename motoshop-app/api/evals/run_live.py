@@ -24,6 +24,12 @@ A/B del asistente v3 (misma DuckDB, mismo modelo, solo cambian los interruptores
 - Los puntajes son deterministas (sin juez LLM): estado, tool esperada, tools
   prohibidas, tope de llamadas, llamadas repetidas, archivo, latencia, tokens
   y cifras sin respaldo.
+- Evaluación por capas (guía de agentes del curso): además del resultado,
+  la trayectoria: si la primera tool fue la esperada, en qué posición llegó
+  la esperada (MRR) y qué parte de las tools usadas eran necesarias.
+- `--compare` empareja caso por caso (promedio de las repeticiones) y da un
+  intervalo de confianza del 95 % por bootstrap: si cruza cero, la
+  diferencia no está demostrada.
 - Cada caso trae `baseline`: lo que pasó con esa misma pregunta en producción
   antes de los cambios. La comparación más justa es `--compare` contra otra
   corrida de este script, porque los datos cambian con los días.
@@ -78,8 +84,8 @@ class _RecordingToolExecutor(ToolExecutor):
         return super().run(name, args)
 
 
-def _copy_duckdb(tenant: str, workdir: Path) -> Path:
-    source = Path(_make_db_path(tenant))
+def _copy_duckdb(tenant: str, workdir: Path, source: Path | None = None) -> Path:
+    source = Path(source or _make_db_path(tenant))
     if not source.exists():
         raise SystemExit(f"No existe la DuckDB de {tenant} en {source}")
     target = workdir / source.name
@@ -143,6 +149,19 @@ def run_case(case: dict, duckdb_path: Path, features: str = "none") -> dict[str,
     ]
     expected = set(case.get("expect_tools") or [])
     forbidden = set(case.get("forbid_tools") or [])
+    # Capa de trayectoria. search_products y get_data_freshness son de apoyo:
+    # no cuentan como tools sobrantes.
+    helpers = {"search_products", "get_data_freshness"}
+    first_hit = next((i for i, name in enumerate(names) if name in expected), None)
+    working = [name for name in names if name not in helpers]
+    trajectory = {
+        "primera_correcta": (bool(names) and names[0] in expected) if expected else None,
+        "rr": (1 / (first_hit + 1) if first_hit is not None else 0.0) if expected else None,
+        "precision_tools": (
+            round(sum(1 for n in working if n in expected) / len(working), 3)
+            if expected and working else None
+        ),
+    }
     checks = {
         "respondio": reply.get("status") in {"complete", "partial", "needs_clarification", "empty"},
         "tool_esperada": bool(expected & set(names)) if expected else True,
@@ -163,9 +182,51 @@ def run_case(case: dict, duckdb_path: Path, features: str = "none") -> dict[str,
         "ms": ms,
         "cifras_sin_respaldo": (trace or {}).get("cifras_sin_respaldo"),
         "checks": checks,
+        "trayectoria": trajectory,
         "puntaje": round(sum(checks.values()) / len(checks), 3),
         "texto": (reply.get("text") or "")[:400],
     }
+
+
+def _case_means(results: list[dict], key: str) -> dict[str, float]:
+    by_case: dict[str, list[float]] = {}
+    for item in results:
+        if key == "tokens_total":
+            value = (item.get("tokens_in") or 0) + (item.get("tokens_out") or 0)
+        else:
+            value = item.get(key)
+        if isinstance(value, int | float):
+            by_case.setdefault(item["id"], []).append(float(value))
+    return {case: statistics.mean(values) for case, values in by_case.items()}
+
+
+def paired_comparison(before: list[dict], after: list[dict], key: str,
+                      resamples: int = 2000, seed: int = 7) -> dict[str, Any] | None:
+    """Diferencia media (después - antes) por caso, con IC 95 % por bootstrap."""
+    import random
+
+    old, new = _case_means(before, key), _case_means(after, key)
+    common = sorted(set(old) & set(new))
+    if len(common) < 2:
+        return None
+    diffs = [new[case] - old[case] for case in common]
+    rng = random.Random(seed)
+    means = sorted(
+        statistics.mean(rng.choice(diffs) for _ in diffs) for _ in range(resamples)
+    )
+    return {
+        "casos": len(common),
+        "diferencia": round(statistics.mean(diffs), 3),
+        "ic_bajo": round(means[int(0.025 * resamples)], 3),
+        "ic_alto": round(means[int(0.975 * resamples) - 1], 3),
+    }
+
+
+def _verdict(stats: dict[str, Any], better: str) -> str:
+    if stats["ic_bajo"] <= 0 <= stats["ic_alto"]:
+        return "sin diferencia demostrable"
+    improved = stats["ic_bajo"] > 0 if better == "mayor" else stats["ic_alto"] < 0
+    return "MEJOR" if improved else "PEOR"
 
 
 def summarize(results: list[dict]) -> dict[str, Any]:
@@ -176,8 +237,22 @@ def summarize(results: list[dict]) -> dict[str, Any]:
         return round(statistics.mean(values), 2) if values else None
     checks = {name: round(sum(item["checks"][name] for item in results) / len(results), 3)
               for name in results[0]["checks"]}
+    def traj_mean(key):
+        values = [item["trayectoria"][key] for item in results
+                  if item.get("trayectoria", {}).get(key) is not None]
+        return round(statistics.mean(float(v) for v in values), 3) if values else None
+    ms_sorted = sorted(item["ms"] for item in results)
+    p95 = ms_sorted[min(len(ms_sorted) - 1, int(round(0.95 * (len(ms_sorted) - 1))))]
     return {
         "corridas": len(results),
+        "pct_primera_tool_correcta": traj_mean("primera_correcta"),
+        "mrr_tool_esperada": traj_mean("rr"),
+        "precision_tools": traj_mean("precision_tools"),
+        "pct_no_disponible": round(
+            sum(1 for item in results if item.get("status") == "unavailable") / len(results), 3),
+        "tokens_total_por_caso": round(statistics.mean(
+            (item.get("tokens_in") or 0) + (item.get("tokens_out") or 0) for item in results), 1),
+        "ms_p95": p95,
         "puntaje_promedio": mean("puntaje"),
         "pct_respondio": checks["respondio"],
         "checks": checks,
@@ -201,6 +276,8 @@ def main() -> int:
                         help="Interruptores v3: none (v2), all, o lista separada por comas")
     parser.add_argument("--conjunto", choices=["live", "ciego", "todo"], default="live",
                         help="live = casos de golden_v0; ciego = holdout_v3; todo = ambos")
+    parser.add_argument("--duckdb", type=Path, default=None,
+                        help="DuckDB del negocio (se copia antes de usarla); por defecto la del nodo")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
@@ -211,7 +288,7 @@ def main() -> int:
         pool += _holdout_cases(args.tenant)
     cases = [case for case in pool if not args.case or case["id"] in args.case]
     with tempfile.TemporaryDirectory(prefix="eval-live-") as workdir:
-        duckdb_path = _copy_duckdb(args.tenant, Path(workdir))
+        duckdb_path = _copy_duckdb(args.tenant, Path(workdir), args.duckdb)
         results = []
         for rep in range(args.reps):
             for case in cases:
@@ -240,9 +317,16 @@ def main() -> int:
         for key, value in report["resumen"].items():
             if key != "checks":
                 print(f"  {key:<30} {previous.get(key)!s:>10} -> {value}")
+        before_all = json.loads(args.compare.read_text(encoding="utf-8"))["resultados"]
+        print("\nComparación pareada por caso (ahora - antes, IC 95 % bootstrap):")
+        for key, better in (("puntaje", "mayor"), ("tokens_total", "menor"), ("ms", "menor")):
+            stats = paired_comparison(before_all, results, key)
+            if stats:
+                print(f"  {key:<14} n={stats['casos']:<3} diferencia={stats['diferencia']:<10} "
+                      f"IC95=[{stats['ic_bajo']}, {stats['ic_alto']}]  "
+                      f"{_verdict(stats, better)}")
         # Casos que cambiaron: lo que hay que mirar, no el promedio.
-        before = {item["id"]: item for item in json.loads(
-            args.compare.read_text(encoding="utf-8"))["resultados"] if item.get("rep") == 0}
+        before = {item["id"]: item for item in before_all if item.get("rep") == 0}
         for item in (r for r in results if r["rep"] == 0):
             old = before.get(item["id"])
             if old and old["puntaje"] != item["puntaje"]:
