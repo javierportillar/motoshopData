@@ -164,6 +164,17 @@ def get_llm_client() -> LLMClient:
     return _client_singleton
 
 
+def _cached_prompt_tokens(usage: dict) -> int:
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = usage.get("prompt_cache_hit_tokens")
+    try:
+        return int(cached or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class LLMClient:
     """Cliente HTTP dual-API: GO primario, Zen fallback."""
 
@@ -456,6 +467,10 @@ class LLMClient:
                     "tokens_used": usage.get("total_tokens", 0),
                     "tokens_input": usage.get("prompt_tokens", 0),
                     "tokens_output": usage.get("completion_tokens", 0),
+                    # Prefijo servido desde la caché del proveedor (OpenAI:
+                    # prompt_tokens_details.cached_tokens; DeepSeek:
+                    # prompt_cache_hit_tokens). 0 si no lo informa.
+                    "tokens_cached": _cached_prompt_tokens(usage),
                     "model": backend["model"],
                     "backend": backend["name"],
                     "cost_usd": 0.0,
