@@ -43,7 +43,7 @@ from sqlalchemy import bindparam
 
 from motoshop_api.app_writes.repo import get_audit_repo
 from motoshop_api.auth.deps import get_current_user
-from motoshop_api.auth.users import User, cashier_label
+from motoshop_api.auth.users import User, cashier_label, get_user_by_username
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant, require_erp_write
 from motoshop_api.erp.invoicing.repo import (
@@ -160,6 +160,9 @@ class PosSaleCreate(BaseModel):
     payments: list[PosSalePayment] = Field(default_factory=list)
     sessionId: str | None = None
     cashier: str | None = None
+    #: NIT de SgHermes del cajero elegido en la caja (ver ``GET /api/pos/cajeros``).
+    #: Vacío: el cajero es el usuario con sesión, como siempre.
+    cajero_nit: str | None = Field(default=None, max_length=20)
     notes: str | None = None
     tenant: str | None = None
     #: Pestaña de la caja de donde sale la venta (ver `ventas_abiertas.py`):
@@ -311,6 +314,8 @@ class PosSeller:
     nitvend: str
     venfven: str | None = None
     codemp: str | None = None
+    #: True cuando la caja eligió otro cajero distinto del usuario con sesión.
+    elegido: bool = False
 
 
 def _seller_error(code: str, message: str) -> HTTPException:
@@ -320,16 +325,74 @@ def _seller_error(code: str, message: str) -> HTTPException:
     )
 
 
-def _resolve_pos_seller(repo: Any, user: User, tenant: Tenant) -> PosSeller:
-    """The seller of a POS sale, taken from the signed-in user, never the body.
+def _nombre_visible(nombre: str | None) -> str:
+    """El nombre de SgHermes sin los espacios dobles de ``nomcom``."""
+    return " ".join(str(nombre or "").split())
+
+
+def _puede_ser_cajero(vista: dict) -> bool:
+    """Vendedor o empleado de SgHermes (``venter``/``empter``) y activo."""
+    return bool(vista.get("activo")) and bool(vista.get("vendedor") or vista.get("empleado"))
+
+
+def _tercero_de_sghermes(terceros: Any, nit: str) -> dict | None:
+    """El tercero ``nit`` como lo ve la administración de usuarios, o ``None``."""
+    if terceros is None or not nit:
+        return None
+    for vista in terceros.sellers(search=nit, limit=5):
+        if vista.get("nitter") == nit:
+            return vista
+    return None
+
+
+def _cajero_de_sghermes(terceros: Any, nit: str) -> dict | None:
+    """El tercero ``nit`` si puede ser cajero en este negocio, si no ``None``."""
+    vista = _tercero_de_sghermes(terceros, nit)
+    return vista if vista is not None and _puede_ser_cajero(vista) else None
+
+
+def _resolve_pos_seller(
+    repo: Any,
+    user: User,
+    tenant: Tenant,
+    cajero_nit: str | None = None,
+    terceros: Any = None,
+) -> PosSeller:
+    """The seller of a POS sale: the signed-in user, or the cashier picked at the till.
 
     SgHermes writes the seller's NIT in ``nitvend``, the seller's ``nomcom`` in
     ``venfven`` and the operator's NIT in ``codemp``. With the user's SgHermes
     NIT for this business, all three are that third party. Without it, a
     business that always invoices with a seller (``vendedor_obligatorio``)
     rejects the sale; the others keep the company as the seller.
+
+    ``cajero_nit`` is the cashier picked in the POS (2026-12-16): any active
+    SgHermes seller or employee of the business. All three columns then carry
+    that person; the signed-in user stays in ``app_doc_journal.actor``.
     """
     linked = user.hermes_nit(tenant.id)
+    elegido = str(cajero_nit or "").strip()
+    if elegido and elegido != linked:
+        vista = _cajero_de_sghermes(terceros, elegido)
+        if vista is None:
+            mensaje = (
+                f"El cajero elegido (NIT {elegido}) no es vendedor ni empleado activo "
+                f"en SgHermes de {tenant.nombre}. Elige otro cajero en la caja."
+            )
+            raise HTTPException(
+                status_code=HTTP_422,
+                detail={
+                    "message": mensaje,
+                    "code": "pos_cajero_invalido",
+                    "fields": {"cajero_nit": "no es cajero activo"},
+                },
+            )
+        return PosSeller(
+            nitvend=elegido,
+            venfven=str(vista.get("nombre") or "").strip() or None,
+            codemp=elegido,
+            elegido=True,
+        )
     if not linked:
         if tenant.erp.vendedor_obligatorio:
             raise _seller_error(
@@ -367,11 +430,13 @@ def create_pos_sale(
     user: User = Depends(get_current_user),
     repo: FakeInvoicesRepo | RealInvoicesRepo = Depends(get_invoices_repo),
     ventas_abiertas: AlmacenVentasAbiertas | None = Depends(get_almacen_ventas_abiertas),
+    terceros: Any = Depends(get_terceros_repo),
 ) -> dict:
     """Create a POS sale in the legacy ledger (the transactional engine).
 
     The POS screen sends its own idempotency id in ``X-Idempotency-Key``;
-    both header names are accepted.
+    both header names are accepted. The response's ``cajero`` is who the
+    invoice carries, so the receipt prints the same name.
     """
     key = idempotency_key or x_idempotency_key or sale.id
     if key and not UUID_V4_RE.match(key):
@@ -389,8 +454,11 @@ def create_pos_sale(
     raw_caja = str(getattr(tenant.erp, "caja", "01") or "01").strip()
     codcaj = LEGACY_CASH_REGISTER if raw_caja in ("", "01") else raw_caja[:4]
     # The body's `cashier` is display text only: the seller comes from the
-    # authenticated user so a client cannot sell on someone else's name.
-    seller = _resolve_pos_seller(repo, user, tenant)
+    # authenticated user, or from `cajero_nit` once the server checks that
+    # NIT is an active seller or employee of this business in SgHermes.
+    seller = _resolve_pos_seller(
+        repo, user, tenant, cajero_nit=sale.cajero_nit, terceros=terceros
+    )
     invoice = _to_invoice(
         sale,
         nitvend=seller.nitvend,
@@ -428,7 +496,77 @@ def create_pos_sale(
         "codcaj": codcaj,
         "totals": response["totals"],
         "documentNumber": f"{response['prefven']}{response['numfven']}",
+        "cajero": {
+            "nit": seller.nitvend,
+            "nombre": (
+                _nombre_visible(seller.venfven)
+                if seller.elegido
+                else _cashier_label(user.username)
+            ),
+            "elegido": seller.elegido,
+        },
     }
+
+
+@router.get("/cajeros")
+def list_pos_cajeros(
+    tenant: Tenant = Depends(require_erp_tenant),
+    user: User = Depends(get_current_user),
+    terceros: Any = Depends(get_terceros_repo),
+) -> dict:
+    """Quién puede ser cajero de una venta en la caja de este negocio.
+
+    Son los vendedores y empleados activos de SgHermes (``venter``/``empter``),
+    como en el escritorio, donde cada factura elige su vendedor. ``propio`` es
+    el NIT vinculado al usuario con sesión: el cajero cuando no se elige otro.
+    Lo lee la PC del negocio; sin su MySQL responde 503 y la caja no ofrece
+    cambiar de cajero.
+    """
+    from sqlalchemy.exc import DBAPIError
+
+    from motoshop_api.erp.masters.repo import SELLERS_MAX_LIMIT
+
+    if os.environ.get("RENDER"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "message": "La lista de cajeros sale de la PC del negocio.",
+                "code": "cajeros_sin_nodo",
+                "retryable": True,
+            },
+        )
+    propio = user.hermes_nit(tenant.id)
+    try:
+        vistas = [
+            v for v in terceros.sellers(search="", limit=SELLERS_MAX_LIMIT)
+            if _puede_ser_cajero(v)
+        ]
+        if propio and not any(v.get("nitter") == propio for v in vistas):
+            # El NIT vinculado al usuario sirve aunque SgHermes no lo marque
+            # como vendedor ni empleado: es con el que ya factura.
+            vista_propia = _tercero_de_sghermes(terceros, propio)
+            if vista_propia is not None and vista_propia.get("activo"):
+                vistas.append(vista_propia)
+    except DBAPIError as exc:
+        logger.warning(
+            "pos.cajeros_no_disponibles tenant=%s error=%s", tenant.id, type(exc).__name__
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "message": "No se pudo leer la lista de cajeros de SgHermes.",
+                "code": "cajeros_no_disponibles",
+                "retryable": True,
+            },
+        ) from exc
+    cajeros = sorted(
+        (
+            {"nit": str(v.get("nitter") or "").strip(), "nombre": _nombre_visible(v.get("nombre"))}
+            for v in vistas
+        ),
+        key=lambda c: c["nombre"],
+    )
+    return {"cajeros": [c for c in cajeros if c["nit"]], "propio": propio or None}
 
 
 def _reservar_venta_abierta(
@@ -570,6 +708,27 @@ def list_pos_sales(
     return respuesta
 
 
+def _cajero_de_la_venta(doc: dict, tenant_id: str) -> tuple[str, str | None]:
+    """El cajero de una factura y, si la caja eligió otro, quién la registró.
+
+    El journal guarda el login que registró la venta. Cuando la caja eligió
+    otro cajero, ese cajero es el vendedor y el operador de la factura
+    (``nitvend`` = ``codemp``) y su NIT no es el vinculado a ese login: el
+    cajero es entonces ``venfven`` y el login queda como quien la registró.
+    """
+    etiqueta = _cashier_label(doc.get("actor"))
+    if doc.get("journal_id") is None:
+        return etiqueta, None
+    nit = str(doc.get("nitvend") or "").strip()
+    nombre = _nombre_visible(doc.get("venfven"))
+    if not nit or not nombre or nit != str(doc.get("codemp") or "").strip():
+        return etiqueta, None
+    usuario = get_user_by_username(str(doc.get("actor") or "").strip())
+    if usuario is not None and usuario.hermes_nit(tenant_id) == nit:
+        return etiqueta, None
+    return nombre, etiqueta
+
+
 def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
     from sqlalchemy import text
 
@@ -578,7 +737,8 @@ def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
     sql_docs = text(
         """
         SELECT f.numfven, f.codclas, f.prefven, f.fecfven, f.nitter, f.clifven,
-               f.nitvend, f.codcaj, f.codpag, fp.forpag AS nombre_formapago,
+               f.nitvend, f.venfven, f.codemp,
+               f.codcaj, f.codpag, fp.forpag AS nombre_formapago,
                f.totfven, f.estfven,
                j.id AS journal_id, j.actor, j.status, j.idempotency_key,
                m.fecha_anulacion
@@ -681,6 +841,7 @@ def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
     for doc in docs:
         numero = str(doc["numfven"])
         fec = doc["fecfven"]
+        cajero, registro = _cajero_de_la_venta(doc, tenant.id)
         ventas.append({
             "numfven": numero,
             "codclase": doc["codclas"],
@@ -695,7 +856,9 @@ def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
             "formapago": doc["nombre_formapago"] or doc["codpag"],
             "total": str(doc["totfven"]),
             "estado": doc["estfven"],
-            "cajero": _cashier_label(doc["actor"]),
+            "cajero": cajero,
+            # Usuario con sesión que registró la venta, sólo si eligió otro cajero.
+            "registro": registro,
             "anulada": (
                 str(doc["status"] or "").upper() == "ANNULLED"
                 or str(doc["estfven"] or "").upper() == "A"
