@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
 
-from motoshop_api.metrics.repo_duckdb import get_shared_connection
+from motoshop_api.metrics.repo_duckdb import get_shared_connection, net_sales_headers_sql
 
 try:
     from motoshop_api.metrics.repo_duckdb import _identified_customer_sql
@@ -245,6 +245,17 @@ class ToolExecutor:
         except Exception:
             return None
 
+    def _net_sales_headers(self) -> str:
+        """Misma base de ventas que el tablero: válidas, sin S16, devoluciones restadas."""
+        try:
+            returns = bool(self._con.execute(
+                "SELECT 1 FROM information_schema.tables "
+                "WHERE table_name = 'silver_fact_ventas_devoluciones' LIMIT 1"
+            ).fetchone())
+        except Exception:
+            returns = False
+        return net_sales_headers_sql(returns)
+
     # ── Tool implementations ──────────────────────────────────────────────
 
     def get_kpis_today(self) -> dict:
@@ -254,12 +265,14 @@ class ToolExecutor:
             return {"mensaje": "No hay datos de ventas disponibles.", "fecha": None, "ventas": 0, "facturas": 0, "ticket_promedio": 0}
         try:
             r = self._con.execute(
-                """
-                SELECT ROUND(COALESCE(SUM(total_factura), 0), 2) AS ventas,
+                f"""
+                WITH netas AS ({self._net_sales_headers()})
+                SELECT ROUND(COALESCE(SUM(total_factura_neta), 0), 2) AS ventas,
                        COUNT(*) AS facturas,
-                       ROUND(COALESCE(SUM(total_factura), 0) / NULLIF(COUNT(*), 0), 2) AS ticket
-                FROM silver_fact_ventas
-                WHERE business_date = ? AND COALESCE(estado_documento, '') != 'A'
+                       ROUND(COALESCE(SUM(total_factura_neta), 0) / NULLIF(COUNT(*), 0), 2)
+                           AS ticket
+                FROM netas
+                WHERE business_date = ?
                 """,
                 [d.isoformat()],
             ).fetchone()
@@ -295,12 +308,14 @@ class ToolExecutor:
             month = d.strftime("%Y-%m") if d else date.today().strftime("%Y-%m")
         try:
             r = self._con.execute(
-                """
-                SELECT ROUND(COALESCE(SUM(total_factura), 0), 2) AS ventas,
+                f"""
+                WITH netas AS ({self._net_sales_headers()})
+                SELECT ROUND(COALESCE(SUM(total_factura_neta), 0), 2) AS ventas,
                        COUNT(*) AS facturas,
-                       ROUND(COALESCE(SUM(total_factura), 0) / NULLIF(COUNT(*), 0), 2) AS ticket
-                FROM silver_fact_ventas
-                WHERE STRFTIME(business_date, '%Y-%m') = ? AND COALESCE(estado_documento, '') != 'A'
+                       ROUND(COALESCE(SUM(total_factura_neta), 0) / NULLIF(COUNT(*), 0), 2)
+                           AS ticket
+                FROM netas
+                WHERE STRFTIME(business_date, '%Y-%m') = ?
                 """,
                 [month],
             ).fetchone()

@@ -314,3 +314,41 @@ def test_figure_check_keeps_original_when_revision_is_worse_or_off():
     trace = _last_trace(repo)
     assert "verificacion_cifras" not in trace and len(seen) == 2
     assert trace["cifras_sin_respaldo_tras_calculo"] == 1  # la medida sí queda para todos
+
+
+def _sales_db(tmp_path, with_returns: bool):
+    import duckdb
+
+    db = tmp_path / ("con.duckdb" if with_returns else "sin.duckdb")
+    con = duckdb.connect(str(db))
+    con.execute("""
+        CREATE TABLE silver_fact_ventas AS SELECT * FROM (VALUES
+            (DATE '2026-11-03', '100', 'S15', 'B', 1000.0),
+            (DATE '2026-11-03', '101', 'S15', 'A', 5000.0),   -- anulada
+            (DATE '2026-11-04', '102', 'S16', 'B', 700.0),    -- nota S16
+            (DATE '2026-11-05', '103', 'S15', 'B', 400.0),
+            (DATE '2026-11-05', '103', 'S15', 'B', 400.0),    -- duplicada
+            (DATE '2026-11-06', '104', 'S15', 'B', 600.0)
+        ) t(business_date, num_documento, cod_clase, estado_documento, total_factura)
+    """)
+    if with_returns:
+        con.execute("""
+            CREATE TABLE silver_fact_ventas_devoluciones AS SELECT * FROM (VALUES
+                ('100', 'S15', '9', 'S16', 'NC', 250.0)
+            ) t(num_documento, cod_clase, nota_num_documento, nota_cod_clase, nota_prefijo,
+                total_nota)
+        """)
+    con.close()
+    return db
+
+
+@pytest.mark.parametrize("with_returns, expected", [(True, 1350.0), (False, 1600.0)])
+def test_month_kpis_use_the_dashboard_sales_base(tmp_path, with_returns, expected):
+    from motoshop_api.llm.tools import ToolExecutor
+
+    db = _sales_db(tmp_path, with_returns)
+    kpis = ToolExecutor(tenant="motoshop", duckdb_path=str(db)).get_kpis_month("2026-11")
+    # Válidas: 100 y 104 (sin anulada, sin S16, sin la duplicada); devolución restada.
+    assert kpis["ventas"] == expected
+    assert kpis["facturas"] == 2
+    assert kpis["ticket_promedio"] == round(expected / 2, 2)
