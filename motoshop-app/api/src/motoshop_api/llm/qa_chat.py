@@ -1866,6 +1866,10 @@ class QAChat:
         response_status = "complete"
         final_text = ""
         deterministic_fallback_text = ""
+        # v4 `respaldo_datos`: resultados de consulta del turno, para mostrarlos
+        # si el modelo se cae después de traer los datos.
+        data_results: list[tuple[str, dict, dict]] = []
+        data_fallback_used = False
         result: dict = {}
         provider_failure: LLMDependencyError | None = None
         guard = ToolCallGuard(enabled_tool_names)
@@ -1896,6 +1900,12 @@ class QAChat:
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )):
                 llm_kwargs["model"] = v3.model
+            if "reintento_modelo" in v3.features and (
+                "retry_transient" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            ):
+                llm_kwargs["retry_transient"] = True
         try:
             for iteration in range(MAX_TOOL_ITERATIONS):
                 if time.monotonic() >= deadline:
@@ -1916,6 +1926,7 @@ class QAChat:
                     "tokens_out": int(result.get("tokens_output") or 0),
                     "backend": result.get("backend"),
                     "tool_calls": len(calls),
+                    **({"reintentado": True} if result.get("reintentado") else {}),
                 })
                 if time.monotonic() >= deadline:
                     raise TransientLLMError("LLM request deadline exceeded")
@@ -1959,6 +1970,13 @@ class QAChat:
                         tool_result = self.executor.run(name, args)
                     tool_ms = int((time.monotonic() - tool_started) * 1000)
                     tool_calls_used.append(name)
+                    if (
+                        "respaldo_datos" in v3.features
+                        and isinstance(tool_result, dict)
+                        and not tool_result.get("error")
+                        and len(data_results) < 6
+                    ):
+                        data_results.append((name, args, tool_result))
                     if isinstance(tool_result, dict):
                         if not deterministic_fallback_text:
                             deterministic_fallback_text = (
@@ -2051,7 +2069,16 @@ class QAChat:
             logger.warning(
                 "qa_provider_error tenant=%s error=%s", self.tenant_id, type(exc).__name__
             )
-            if len(tool_calls_used) == 1 and deterministic_fallback_text:
+            if not deterministic_fallback_text and data_results:
+                with suppress(Exception):
+                    from motoshop_api.llm.data_fallback import data_fallback_text
+
+                    deterministic_fallback_text = data_fallback_text(data_results)
+                data_fallback_used = bool(deterministic_fallback_text)
+            if data_fallback_used:
+                final_text = deterministic_fallback_text
+                response_status = "partial"
+            elif len(tool_calls_used) == 1 and deterministic_fallback_text:
                 final_text = deterministic_fallback_text
                 response_status = "partial"
             elif tool_calls_used and deterministic_fallback_text:
@@ -2150,6 +2177,7 @@ class QAChat:
             **self._version_fields(base_prompt_version, offered_tools),
             "modelo": result.get("model"),
             "v3": v3.trace,
+            **({"respaldo_datos": True} if data_fallback_used else {}),
             "llm": trace_llm,
             "llm_calls": len(trace_llm),
             "tools": trace_tools,

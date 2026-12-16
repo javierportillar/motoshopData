@@ -1,4 +1,4 @@
-"""Interruptores del asistente v3 y versión registrada en cada traza.
+"""Interruptores del asistente (v3 y v4) y versión registrada en cada traza.
 
 Cada mejora v3 entra apagada: el despliegue no cambia lo que ven los negocios
 hasta que la comparación v2 contra v3 en los nodos diga que mejora. Se
@@ -18,7 +18,7 @@ import json
 import os
 from collections.abc import Iterable
 
-ASSISTANT_VERSION = "3.0.0"
+ASSISTANT_VERSION = "4.0.0"
 
 # Orden estable: es el que queda en la traza.
 SAFE_FEATURES = (
@@ -30,6 +30,9 @@ SAFE_FEATURES = (
     "seguimientos",       # reescritura de preguntas de seguimiento ("¿y de ATMOPEL?")
     "planificador",       # plan para preguntas compuestas o de "por qué"
     "modelo_analisis",    # modelo más fuerte para análisis (requiere ASSISTANT_ANALYSIS_MODEL)
+    # v4
+    "reintento_modelo",   # reintenta una vez una caída rápida del proveedor antes del respaldo
+    "respaldo_datos",     # si el modelo falla tras traer datos, los muestra en vez de fallar
 )
 # Ejecuta SQL escrito por el modelo: nunca entra con "all", hay que nombrarla.
 EXPLICIT_FEATURES = ("sql_lectura",)
