@@ -14,9 +14,15 @@ débito qué se pagó, y eso decide si es gasto:
 - Lo dudoso (23xx, 24xx, 26/28xx, 4xxx, sin cuenta) queda "por clasificar":
   se muestra con su total y no se cuenta hasta que alguien lo asigne.
 
-La cuenta manda, no el tercero: a "FAMILIA MASVITAL" se le pagan gastos de
-aseo (519525). Las reglas del usuario (Supabase ``gastos_reglas``) ganan
-sobre estas; la regla de prefijo más largo gana.
+Por defecto manda la cuenta, no el tercero: a "FAMILIA MASVITAL" se le pagan
+gastos de aseo (519525). Las reglas del usuario (Supabase ``gastos_reglas``)
+ganan sobre estas; la regla de prefijo más largo gana.
+
+Un egreso que sale y entra a la misma cuenta (débito y crédito a la caja, visto
+en MasVital) no dice en qué se gastó: queda "por clasificar", no como traslado.
+Para esos, y para mercancía registrada en una cuenta de gasto (pedidos de
+gaseosas en 523550 "fletes"), hay reglas por tercero: ganan sobre la cuenta
+para todos los egresos de ese NIT.
 """
 
 from __future__ import annotations
@@ -42,6 +48,11 @@ MOTIVO_IMPUESTO_TERCEROS = "IVA o retenciones: plata de terceros, no gasto"
 MOTIVO_DUDOSO = "Depende de qué se pagó: asignalo una vez"
 MOTIVO_SIN_CUENTA = "El comprobante no tiene detalle contable"
 MOTIVO_USUARIO = "Regla del negocio"
+MOTIVO_MISMA_CUENTA = (
+    "Sale y entra a la misma cuenta: SgHermes no dice en qué se gastó. "
+    "Clasificalo por tercero"
+)
+MOTIVO_TERCERO = "Regla del tercero"
 
 
 @dataclass(frozen=True)
@@ -49,7 +60,7 @@ class Clasificacion:
     tipo: Tipo
     categoria: str | None
     motivo: str
-    regla: Literal["usuario", "defecto"]
+    regla: Literal["usuario", "defecto", "tercero"]
 
 
 #: Subcuentas con categoría conocida (PUC colombiano). Prefijo más largo gana.
@@ -150,11 +161,9 @@ def clasificar_cuenta(
     if reglas:
         prefijo = _prefijo_mas_largo(cuenta, reglas) if cuenta else None
         if prefijo is not None:
-            valor = reglas[prefijo]
-            if valor == NO_GASTO:
-                return Clasificacion("no_gasto", None, MOTIVO_USUARIO, "usuario")
-            if valor in CATEGORIAS_VALIDAS:
-                return Clasificacion("gasto", valor, MOTIVO_USUARIO, "usuario")
+            de_regla = clasificacion_de_regla(reglas[prefijo])
+            if de_regla is not None:
+                return de_regla
 
     if not cuenta:
         return Clasificacion("por_clasificar", None, MOTIVO_SIN_CUENTA, "defecto")
@@ -171,3 +180,20 @@ def clasificar_cuenta(
 
 def valor_de_regla_valido(valor: str) -> bool:
     return valor == NO_GASTO or valor in CATEGORIAS_VALIDAS
+
+
+def clasificacion_de_regla(
+    valor: str, *, regla: Literal["usuario", "tercero"] = "usuario"
+) -> Clasificacion | None:
+    """Clasificación que pide una regla del negocio; ``None`` si el valor no vale."""
+    motivo = MOTIVO_TERCERO if regla == "tercero" else MOTIVO_USUARIO
+    if valor == NO_GASTO:
+        return Clasificacion("no_gasto", None, motivo, regla)
+    if valor in CATEGORIAS_VALIDAS:
+        return Clasificacion("gasto", valor, motivo, regla)
+    return None
+
+
+def misma_cuenta() -> Clasificacion:
+    """Egreso que sale y entra a la misma cuenta: no se sabe qué se pagó."""
+    return Clasificacion("por_clasificar", None, MOTIVO_MISMA_CUENTA, "defecto")

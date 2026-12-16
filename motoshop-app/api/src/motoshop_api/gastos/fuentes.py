@@ -9,8 +9,9 @@ veces:
 - ``manual``: sólo lo cargado a mano (p. ej. salarios pagados por fuera).
 
 Qué egreso es gasto y de qué categoría lo decide
-:mod:`motoshop_api.gastos.clasificacion`. Lo "por clasificar" no se cuenta:
-se informa para que el negocio lo asigne una vez.
+:mod:`motoshop_api.gastos.clasificacion`: por la cuenta débito, salvo que el
+tercero tenga regla propia, que gana para todos sus egresos. Lo "por
+clasificar" no se cuenta: se informa para que el negocio lo asigne una vez.
 """
 
 from __future__ import annotations
@@ -28,7 +29,12 @@ from typing import Any
 from fastapi import HTTPException
 
 from motoshop_api.config import settings
-from motoshop_api.gastos.clasificacion import Clasificacion, clasificar_cuenta
+from motoshop_api.gastos.clasificacion import (
+    Clasificacion,
+    clasificacion_de_regla,
+    clasificar_cuenta,
+    misma_cuenta,
+)
 from motoshop_api.gastos.schemas import CATEGORIAS_VALIDAS
 
 logger = logging.getLogger(__name__)
@@ -52,6 +58,9 @@ _cache_lock = threading.Lock()
 # ─── agrupación de egresos ────────────────────────────────────────────
 
 
+PREFIJO_MISMA_CUENTA = "misma:"
+
+
 @dataclass
 class CuentaResumen:
     cuenta: str
@@ -60,6 +69,27 @@ class CuentaResumen:
     total: Decimal = CERO
     documentos: set[str] = field(default_factory=set)
     por_mes: dict[str, Decimal] = field(default_factory=dict)
+    #: Clave única de la fila: la cuenta; ``"misma:<cuenta>"`` para los egresos
+    #: que salen y entran a esa cuenta; ``""`` sin detalle contable.
+    clave: str = ""
+
+    @property
+    def editable(self) -> bool:
+        """Se le puede poner regla de cuenta (no a las filas sin cuenta de gasto)."""
+        return bool(self.cuenta) and self.clave == self.cuenta
+
+
+@dataclass
+class TerceroResumen:
+    nit: str
+    nombre: str
+    #: Valor de la regla del tercero (categoría o "no_gasto"); ``None`` = según la cuenta.
+    regla: str | None = None
+    clasificacion: Clasificacion | None = None
+    total: Decimal = CERO
+    documentos: set[str] = field(default_factory=set)
+    por_mes: dict[str, Decimal] = field(default_factory=dict)
+    por_clasificar_por_mes: dict[str, Decimal] = field(default_factory=dict)
 
 
 @dataclass
@@ -68,39 +98,108 @@ class GastosSgHermes:
     no_gasto_por_mes: dict[str, Decimal] = field(default_factory=dict)
     por_clasificar_por_mes: dict[str, Decimal] = field(default_factory=dict)
     cuentas: dict[str, CuentaResumen] = field(default_factory=dict)
+    terceros: dict[str, TerceroResumen] = field(default_factory=dict)
 
 
-def agrupar_egresos(egresos: list[Any], reglas_cuenta: dict[str, str]) -> GastosSgHermes:
-    """Suma las líneas débito de los egresos vigentes por mes y clasificación."""
+def _sumar(destino: dict[str, Decimal], mes: str, valor: Decimal) -> None:
+    destino[mes] = destino.get(mes, CERO) + valor
+
+
+def _partes(egreso: Any) -> list[tuple[str, str, str, Decimal]]:
+    """Qué se pagó en un egreso: [(clave, cuenta, nombre, valor)].
+
+    Cuenta lo que cada cuenta recibe neto (débito − crédito): lo que sale y
+    vuelve a entrar a la misma cuenta no es un pago. Si nada queda neto a
+    favor de una cuenta (débito y crédito a la caja), el total va a una fila
+    ``"misma:<cuenta>"``; sin detalle contable, a la fila ``""``.
+    """
+    netos: dict[str, Decimal] = {}
+    nombres: dict[str, str] = {}
+    for linea in egreso.lineas:
+        netos[linea.cuenta] = netos.get(linea.cuenta, CERO) + linea.debito - linea.credito
+        nombres.setdefault(linea.cuenta, linea.nombre_cuenta)
+        if linea.nombre_cuenta and not nombres[linea.cuenta]:
+            nombres[linea.cuenta] = linea.nombre_cuenta
+    partes = [
+        (cuenta, cuenta, nombres[cuenta], neto) for cuenta, neto in netos.items() if neto > 0
+    ]
+    if partes:
+        return partes
+    debitos = [linea for linea in egreso.lineas if linea.debito > 0]
+    total = egreso.total if egreso.total > 0 else sum(
+        (linea.debito for linea in debitos), CERO
+    )
+    if total <= 0:
+        return []
+    if debitos:
+        principal = max(debitos, key=lambda linea: linea.debito)
+        cuenta = principal.cuenta
+        return [(f"{PREFIJO_MISMA_CUENTA}{cuenta}", cuenta, nombres.get(cuenta, ""), total)]
+    return [("", "", "", total)]
+
+
+def agrupar_egresos(
+    egresos: list[Any],
+    reglas_cuenta: dict[str, str],
+    reglas_tercero: dict[str, str] | None = None,
+) -> GastosSgHermes:
+    """Suma lo pagado en los egresos vigentes por mes y clasificación.
+
+    Un tercero con regla propia clasifica todos sus egresos (y no aparecen en
+    las cuentas); si no, decide la cuenta de cada parte del egreso.
+    """
     salida = GastosSgHermes()
+    reglas_tercero = reglas_tercero or {}
     for egreso in egresos:
         if egreso.anulado:
             continue
         mes = egreso.fecha.strftime("%Y-%m")
-        debitos = [
-            (linea.cuenta, linea.nombre_cuenta, linea.debito)
-            for linea in egreso.lineas
-            if linea.debito > 0
-        ]
-        if not debitos and egreso.total > 0:
-            debitos = [("", "", egreso.total)]
-        for cuenta, nombre, valor in debitos:
-            clasificacion = clasificar_cuenta(cuenta, nombre, reglas_cuenta)
+        nit = (egreso.nit or "").strip().lower()
+        valor_regla = reglas_tercero.get(nit) if nit else None
+        de_tercero = clasificacion_de_regla(valor_regla, regla="tercero") if valor_regla else None
+        tercero = None
+        if nit:
+            tercero = salida.terceros.get(nit)
+            if tercero is None:
+                tercero = salida.terceros[nit] = TerceroResumen(
+                    nit=nit,
+                    nombre=" ".join((egreso.tercero or "").split()),
+                    regla=valor_regla if de_tercero else None,
+                    clasificacion=de_tercero,
+                )
+            tercero.documentos.add(egreso.numero)
+
+        for clave, cuenta, nombre, valor in _partes(egreso):
+            if de_tercero is not None:
+                clasificacion = de_tercero
+            elif clave.startswith(PREFIJO_MISMA_CUENTA):
+                clasificacion = misma_cuenta()
+            else:
+                clasificacion = clasificar_cuenta(cuenta, nombre, reglas_cuenta)
+
             if clasificacion.tipo == "gasto":
                 cats = salida.por_mes_categoria.setdefault(mes, {})
-                cats[clasificacion.categoria] = cats.get(clasificacion.categoria, CERO) + valor
+                _sumar(cats, clasificacion.categoria or "otros", valor)
             elif clasificacion.tipo == "no_gasto":
-                salida.no_gasto_por_mes[mes] = salida.no_gasto_por_mes.get(mes, CERO) + valor
+                _sumar(salida.no_gasto_por_mes, mes, valor)
             else:
-                salida.por_clasificar_por_mes[mes] = (
-                    salida.por_clasificar_por_mes.get(mes, CERO) + valor
-                )
-            resumen = salida.cuentas.get(cuenta)
+                _sumar(salida.por_clasificar_por_mes, mes, valor)
+
+            if tercero is not None:
+                tercero.total += valor
+                _sumar(tercero.por_mes, mes, valor)
+                if clasificacion.tipo == "por_clasificar":
+                    _sumar(tercero.por_clasificar_por_mes, mes, valor)
+            if de_tercero is not None:
+                continue
+            resumen = salida.cuentas.get(clave)
             if resumen is None:
-                resumen = salida.cuentas[cuenta] = CuentaResumen(cuenta, nombre, clasificacion)
+                resumen = salida.cuentas[clave] = CuentaResumen(
+                    cuenta, nombre, clasificacion, clave=clave
+                )
             resumen.total += valor
             resumen.documentos.add(egreso.numero)
-            resumen.por_mes[mes] = resumen.por_mes.get(mes, CERO) + valor
+            _sumar(resumen.por_mes, mes, valor)
     return salida
 
 
@@ -304,7 +403,9 @@ def calcular(
             avisos.append(AVISO_SIN_EGRESOS)
         elif carga.aviso:
             avisos.append(carga.aviso)
-    sghermes = agrupar_egresos(carga.egresos if carga else [], reglas.get("cuenta", {}))
+    sghermes = agrupar_egresos(
+        carga.egresos if carga else [], reglas.get("cuenta", {}), reglas.get("tercero", {})
+    )
     combinados = combinar(meses, manuales_por_mes(filas), sghermes, reglas.get("categoria", {}))
     return GastosCombinados(
         meses=combinados,
@@ -343,6 +444,8 @@ def gastos_del_balance(
 def cuenta_a_json(resumen: CuentaResumen) -> dict[str, Any]:
     clas = resumen.clasificacion
     return {
+        "clave": resumen.clave,
+        "editable": resumen.editable,
         "cuenta": resumen.cuenta,
         "nombre": resumen.nombre,
         "tipo": clas.tipo,
@@ -352,6 +455,23 @@ def cuenta_a_json(resumen: CuentaResumen) -> dict[str, Any]:
         "total": float(resumen.total),
         "documentos": len(resumen.documentos),
         "por_mes": {mes: float(valor) for mes, valor in sorted(resumen.por_mes.items())},
+    }
+
+
+def tercero_a_json(resumen: TerceroResumen) -> dict[str, Any]:
+    clas = resumen.clasificacion
+    return {
+        "nit": resumen.nit,
+        "nombre": resumen.nombre,
+        "valor": resumen.regla,
+        "tipo": clas.tipo if clas else None,
+        "categoria": clas.categoria if clas else None,
+        "total": float(resumen.total),
+        "documentos": len(resumen.documentos),
+        "por_mes": {mes: float(valor) for mes, valor in sorted(resumen.por_mes.items())},
+        "por_clasificar_por_mes": {
+            mes: float(valor) for mes, valor in sorted(resumen.por_clasificar_por_mes.items())
+        },
     }
 
 

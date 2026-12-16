@@ -241,12 +241,14 @@ _TABLE_REGLAS = "gastos_reglas"
 
 
 def list_reglas(tenant: str) -> dict[str, dict[str, str]]:
-    """Reglas del negocio: {"cuenta": {prefijo: valor}, "categoria": {cat: fuente}}.
+    """Reglas del negocio por tipo.
+
+    {"cuenta": {prefijo: valor}, "tercero": {nit: valor}, "categoria": {cat: fuente}}.
 
     Nunca rompe el balance: sin Supabase, sin la tabla todavía (antes de la
     migración) o con un error, devuelve reglas vacías (todo por defecto).
     """
-    vacias: dict[str, dict[str, str]] = {"cuenta": {}, "categoria": {}}
+    vacias: dict[str, dict[str, str]] = {"cuenta": {}, "tercero": {}, "categoria": {}}
     if not settings.supabase_url or not settings.supabase_service_key:
         return vacias
     try:

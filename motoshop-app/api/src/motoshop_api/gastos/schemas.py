@@ -120,13 +120,16 @@ class ReglaGasto(BaseModel):
 
     - ``tipo="cuenta"``: ``clave`` es una cuenta (o su prefijo) del PUC y
       ``valor`` una categoría o ``"no_gasto"``.
+    - ``tipo="tercero"``: ``clave`` es el NIT o la cédula del tercero y
+      ``valor`` una categoría o ``"no_gasto"``; gana sobre la cuenta para todos
+      los egresos de ese tercero.
     - ``tipo="categoria"``: ``clave`` es una categoría y ``valor`` la fuente:
       ``"auto"``, ``"sghermes"`` o ``"manual"``.
 
     ``valor=None`` borra la regla (vuelve al comportamiento por defecto).
     """
 
-    tipo: str = Field(..., pattern="^(cuenta|categoria)$")
+    tipo: str = Field(..., pattern="^(cuenta|tercero|categoria)$")
     clave: str = Field(..., min_length=1, max_length=20)
     valor: str | None = None
 

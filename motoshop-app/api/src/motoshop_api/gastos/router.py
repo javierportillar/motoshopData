@@ -56,7 +56,8 @@ def get_fuentes(
     """Gastos por mes y categoría: SgHermes, manual y la fuente que usa el balance.
 
     También lista las cuentas debitadas en los egresos de SgHermes con su
-    clasificación (gasto y categoría, no es gasto, o por clasificar).
+    clasificación (gasto y categoría, no es gasto, o por clasificar) y los
+    terceros a los que se les pagó, con su regla si la tienen.
     """
     from motoshop_api.gastos import fuentes
 
@@ -77,6 +78,10 @@ def get_fuentes(
         combinados.sghermes.cuentas.values(),
         key=lambda c: (orden[c.clasificacion.tipo], -c.total),
     )
+    terceros = sorted(
+        combinados.sghermes.terceros.values(),
+        key=lambda t: (-sum(t.por_clasificar_por_mes.values()), -t.total),
+    )
     fuentes_guardadas = combinados.reglas.get("categoria", {})
     return {
         "desde": desde,
@@ -85,6 +90,7 @@ def get_fuentes(
         "aviso": " ".join(combinados.avisos) or None,
         "meses": combinados.meses,
         "cuentas": [fuentes.cuenta_a_json(c) for c in cuentas],
+        "terceros": [fuentes.tercero_a_json(t) for t in terceros],
         "fuentes_categoria": {
             categoria: fuentes_guardadas.get(categoria, fuentes.FUENTE_POR_DEFECTO)
             for categoria in fuentes.CATEGORIAS
@@ -98,7 +104,7 @@ def put_regla(
     user: User = Depends(require_role("admin", "gerente")),
     tenant: str = Depends(get_tenant),
 ) -> None:
-    """Cambia cómo cuenta el balance una cuenta de SgHermes o una categoría.
+    """Cambia cómo cuenta el balance una cuenta, un tercero o una categoría.
 
     Solo admin/gerente. ``valor=null`` vuelve al comportamiento por defecto.
     """
@@ -107,9 +113,11 @@ def put_regla(
     from motoshop_api.gastos.supabase_client import guardar_regla
 
     valor = payload.valor.strip().lower() if payload.valor else None
-    if payload.tipo == "cuenta":
-        if not payload.clave.isdigit():
+    if payload.tipo in ("cuenta", "tercero"):
+        if payload.tipo == "cuenta" and not payload.clave.isdigit():
             raise HTTPException(status_code=422, detail="La cuenta va con sus dígitos del PUC")
+        if payload.tipo == "tercero" and not re.fullmatch(r"[0-9a-z][0-9a-z.\-]*", payload.clave):
+            raise HTTPException(status_code=422, detail="El tercero va con su NIT o cédula")
         if valor is not None and not valor_de_regla_valido(valor):
             validos = ", ".join(sorted(CATEGORIAS_VALIDAS))
             raise HTTPException(
