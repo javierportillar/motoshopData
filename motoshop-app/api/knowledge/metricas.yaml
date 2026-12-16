@@ -1,0 +1,871 @@
+# Diccionario de métricas del asistente, extraído del código (no de supuestos de negocio).
+# Rutas de `fuente`: relativas a la raíz de motoshopData; `../masvitalData/...` es el
+# pipeline aparte que construye el DuckDB de MasVital.
+# `negocios`: herramientas habilitadas en tenants.yaml y permitidas por
+# auth/module_access.py (en MasVital get_dormidos y get_drift_alerts quedan
+# bloqueadas porque el tenant no tiene los módulos 'dormidos' ni 'forecast').
+version: 1
+actualizado: 2026-12-16
+metricas:
+  - id: venta_valida_excluye_anuladas
+    nombre: "Venta válida (sin anuladas)"
+    alias: ["ventas anuladas", "facturas anuladas", "venta válida", "sin anuladas", "facturas duplicadas"]
+    definicion: "Una factura de venta cuenta como válida cuando su estado no es 'A' (anulada). El filtro completo también descarta facturas sin clase o sin número y las que aparecen repetidas con la misma fecha, clase y número."
+    formula: "válida = UPPER(TRIM(estado_documento)) != 'A' AND cod_clase != '' AND num_documento != '' AND la combinación (business_date, cod_clase, num_documento) aparece una sola vez"
+    herramientas: [get_top_skus, get_top_productos_periodo, get_productos_para_reponer, get_productos_catalogo, get_vendedor_performance, get_clientes_recurrentes, get_data_freshness]
+    campos: []
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No todas las herramientas filtran igual: get_kpis_today, get_kpis_month, get_top_clientes, get_ultima_compra y get_compras_recientes excluyen solo el estado 'A' sin quitar duplicados; get_analisis_modulo (productos, proveedores y el costo del balance) no excluye anuladas."
+      - "El pipeline solo carga ventas con estado 'A' o 'B'."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:8004-8019"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:54-69"
+      - "pipeline/silver.py:124"
+
+  - id: ventas_facturadas_dia_mes
+    nombre: "Ventas facturadas del día o del mes"
+    alias: ["ventas de hoy", "cuánto vendí", "ventas del mes", "total vendido", "facturación", "cuántas facturas hice"]
+    definicion: "Suma del total de cada factura de venta no anulada del día o del mes, con el número de facturas. Por defecto el día es el último con ventas válidas (corte de ventas) y el mes es el de ese corte."
+    formula: "ventas = SUM(total_factura) de silver_fact_ventas WHERE COALESCE(estado_documento,'') != 'A' en el día (o mes YYYY-MM); facturas = COUNT(*) de esas facturas; ticket_promedio = ventas / facturas"
+    herramientas: [get_kpis_today, get_kpis_month]
+    campos: [fecha, month, ventas, facturas, ticket_promedio]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Usa el total del encabezado y no excluye la clase S16 ni facturas duplicadas; compare_periods y generate_report suman el mart por producto, así que los montos pueden no coincidir."
+      - "Si Silver no tiene facturas para la fecha, cae al mart gold y 'facturas' pasa a ser la suma de num_facturas por producto, que cuenta varias veces una factura con varios productos."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:241-251"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:264-270"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:280-292"
+
+  - id: ventas_mart_por_producto
+    nombre: "Ventas del mart diario por producto"
+    alias: ["comparar meses", "ventas mes contra mes", "variación de ventas", "crecimiento de ventas", "reporte de ventas", "ventas por día"]
+    definicion: "Ventas sumadas desde la tabla gold diaria por producto. En MotoShop es la suma del detalle de facturas no anuladas, sin la clase S16, menos las devoluciones. En MasVital es precio unitario por cantidad menos descuento de cada línea no anulada, sin restar devoluciones."
+    formula: "MotoShop: valor_total = SUM(total_detalle) − SUM(total_detalle devuelto); MasVital: valor_total = SUM(valor_unitario × cantidad − descuento_valor); compare_periods: delta_pct = (ventas_periodo_2 − ventas_periodo_1) / ventas_periodo_1 × 100"
+    herramientas: [compare_periods, generate_report, get_productos_comportamiento]
+    campos: [period_1, period_2, ventas, facturas, delta_pct, valor_vendido_periodo, unidades_vendidas_periodo]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "En compare_periods y generate_report las facturas se cuentan aparte en Silver (distintas, sin anuladas ni S16); el monto sale del mart."
+      - "generate_report rotula estas ventas como 'neta de devoluciones', pero el mart de MasVital no resta devoluciones."
+      - "En MotoShop la devolución se resta en la fecha de la factura original, no en la fecha de la nota."
+    fuente:
+      - "pipeline/gold.py:9-66"
+      - "pipeline/silver.py:201"
+      - "../masvitalData/pipeline/gold.py:21-34"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1563-1596"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:4353"
+
+  - id: valor_vendido_producto
+    nombre: "Valor vendido por producto"
+    alias: ["ventas por producto", "producto que más vende en plata", "más vendido por valor", "ingresos por producto", "cuánto vendí de este producto"]
+    definicion: "Suma del valor de las líneas de factura (total del detalle) de un producto en el período, tomando solo facturas válidas."
+    formula: "valor = SUM(total_detalle) de silver_fact_ventas_detalle unido a encabezados válidos (no anulados, sin duplicados) del período"
+    herramientas: [get_top_skus, get_top_productos_periodo, get_productos_para_reponer]
+    campos: [valor, top_por_valor, valor_vendido]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No resta devoluciones, así que puede diferir del mart que usan compare_periods y generate_report."
+      - "get_top_skus con period='month' son los últimos 30 días hasta el corte de ventas, no el mes calendario."
+      - "get_analisis_modulo (productos) también suma total_detalle, pero sin excluir facturas anuladas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:331"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:375-385"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:580-611"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:983"
+
+  - id: unidades_vendidas
+    nombre: "Unidades vendidas"
+    alias: ["cuántas unidades vendí", "más vendido", "cantidad vendida", "producto que más sale", "unidades"]
+    definicion: "Suma de las cantidades vendidas de un producto en facturas válidas del período. 'Más vendido' se ordena por unidades salvo que se pida por valor, y solo se comparan productos con la misma unidad de medida."
+    formula: "unidades = SUM(cantidad) de líneas de facturas válidas; en get_top_productos_periodo el ranking es DENSE_RANK por unidades dentro de cada grupo de medida (cod_medida, o presentación si falta)"
+    herramientas: [get_top_skus, get_top_productos_periodo, get_productos_para_reponer, get_productos_comportamiento]
+    campos: [cantidad, top_por_unidades, unidades, unidad, unidad_grupo, unidades_vendidas, unidades_vendidas_periodo]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No sumes ni compares unidades de medidas distintas (por ejemplo gramos y unidades)."
+      - "get_top_skus solo toma líneas con cantidad > 0; get_productos_comportamiento usa el mart gold (en MotoShop neto de devoluciones)."
+      - "get_top_skus con period='month' son los últimos 30 días hasta el corte, no el mes calendario."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:376"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:385"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:609-631"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:501"
+
+  - id: facturas_distintas_lineas_dias
+    nombre: "Facturas distintas, líneas y días con venta de un producto"
+    alias: ["en cuántas ventas salió", "cuántas veces se vendió", "número de facturas", "transacciones", "días con venta"]
+    definicion: "Para un producto: facturas distintas es el número de facturas únicas donde aparece; líneas son los renglones facturados; días con venta son los días calendario con al menos una venta. Para '¿en cuántas ventas?' la medida canónica son facturas distintas."
+    formula: "num_facturas = COUNT(DISTINCT (business_date, cod_clase, num_documento)); total_lineas_detalle = COUNT(*) de líneas; dias_con_venta = COUNT(DISTINCT business_date)"
+    herramientas: [get_top_skus, get_producto_detalle, get_productos_comportamiento]
+    campos: [num_facturas, top_por_transacciones, total_facturas_distintas, total_lineas_detalle, dias_con_venta, num_ventas_periodo, dias_con_venta_periodo]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "En get_productos_comportamiento, dias_con_venta_periodo cuenta filas del mart (día por bodega), no días distintos, y num_ventas_periodo suma facturas por día y bodega."
+      - "En get_producto_detalle, ventas.total_transacciones cuenta líneas y une detalle con encabezado sin la fecha; usar total_facturas_distintas."
+      - "get_analisis_modulo (productos) cuenta num_facturas como números de documento distintos, sin clase ni fecha y sin excluir anuladas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:377-378"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2268-2276"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2396-2413"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3309-3312"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:508"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7040"
+
+  - id: ticket_promedio
+    nombre: "Ticket promedio"
+    alias: ["valor promedio por factura", "promedio por venta", "ticket medio", "cuánto gasta en promedio cada cliente", "venta promedio"]
+    definicion: "Valor promedio por factura de venta: ventas del período divididas entre el número de facturas."
+    formula: "ticket_promedio = SUM(total_factura) / número de facturas (en get_clientes_recurrentes es AVG(total_factura) por cliente)"
+    herramientas: [get_kpis_today, get_kpis_month, get_vendedor_performance, get_clientes_recurrentes, generate_report, get_cash_closure]
+    campos: [ticket_promedio, ticket_promedio_global]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "En get_cash_closure, si hay desglose de pagos, el ticket de cada forma de pago es el promedio por registro de pago (AVG(valor)), no por factura."
+      - "En generate_report (ventas_resumen) se divide el monto del mart por facturas distintas de Silver."
+      - "En get_analisis_modulo (proveedores), ticket_promedio es el promedio por documento de compra, no de venta."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:249"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1517"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:4303-4305"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6681"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:4689"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7363"
+
+  - id: margen_producto_realizado
+    nombre: "Margen realizado del producto (ventana)"
+    alias: ["margen", "ganancia por producto", "utilidad por producto", "rentabilidad", "margen porcentual", "cuánto le gano a este producto"]
+    definicion: "Lo que dejó un producto en la ventana (180 días por defecto): valor vendido menos costo de lo vendido. El costo de cada línea es el registrado en la venta; si viene en 0 se usa el costo de la última compra válida."
+    formula: "margen_win = SUM(total_detalle − COALESCE(NULLIF(costo_linea,0), costo_ultima_compra_valida, 0) × cantidad); margen_pct = margen_win / revenue_win × 100"
+    herramientas: [get_producto_detalle]
+    campos: [margen_win, margen_pct, margen_porcentaje, revenue_win]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "La ventana se cuenta hacia atrás desde la fecha del servidor, no desde el corte de ventas."
+      - "En get_producto_detalle, precios.margen_porcentaje es este margen realizado, pero precios.margen_unitario es otra cosa (precio de lista menos costo)."
+      - "Si ni la línea ni las compras tienen costo, el costo se toma como 0 y el margen sale inflado."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5756"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5769"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5848"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2491"
+
+  - id: margen_unitario_lista
+    nombre: "Margen unitario de lista"
+    alias: ["margen unitario", "cuánto le gano por unidad", "ganancia por unidad", "diferencia entre precio y costo"]
+    definicion: "Diferencia por unidad entre el precio de venta del catálogo y el costo del producto. No mira ventas reales."
+    formula: "Con métricas del dashboard: margen_unitario = precio_venta_con_iva − costo de la última compra válida; sin ellas (respaldo): margen_unitario = precio_venta_sin_iva − costo_producto del catálogo y margen_porcentaje = margen_unitario / precio × 100"
+    herramientas: [get_producto_detalle]
+    campos: [margen_unitario, precio_venta, costo]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Usa precio con IVA en la ruta principal y sin IVA en el respaldo; no son comparables."
+      - "En la ruta principal, margen_porcentaje no se calcula con margen_unitario: es el margen realizado de la ventana."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2333-2334"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2486-2491"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5810-5811"
+
+  - id: margen_productos_periodo
+    nombre: "Margen por producto en un rango (Análisis)"
+    alias: ["margen del mes", "productos más rentables", "top margen", "margen promedio", "ganancia por producto en el período"]
+    definicion: "En el módulo Análisis, para cada producto vendido en el rango: valor vendido del detalle menos costo, donde el costo es el de la línea o, si es 0, el de la última compra con costo. margen_promedio_pct es el margen total sobre la venta total."
+    formula: "margen = SUM(total_detalle − COALESCE(NULLIF(costo_linea,0), costo_ultima_compra,0) × cantidad); margen_pct = margen / revenue × 100; margen_promedio_pct = total_margen / total_revenue × 100"
+    herramientas: [get_analisis_modulo]
+    campos: [top_margen, margen, margen_pct, total_margen, margen_promedio_pct, total_revenue]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No excluye facturas anuladas, y el costo de respaldo es la última compra con costo aunque esa compra esté anulada."
+      - "Es distinto del margen de get_producto_detalle, que solo usa ventas y compras válidas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7036-7046"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:8063-8069"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7109"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7204"
+
+  - id: utilidad_bruta_balance
+    nombre: "Ganancia (utilidad) bruta del Balance"
+    alias: ["ganancia bruta", "utilidad bruta", "margen bruto", "cuánto gané antes de gastos", "costo de la mercancía vendida"]
+    definicion: "Ventas del rango menos el costo de la mercancía vendida. Ventas es el total de las facturas no anuladas; el costo es la cantidad vendida por el costo de la línea, o por la última compra con costo si la línea trae 0."
+    formula: "ganancia_bruta = ventas − costo_mercancia; ventas = SUM(total_factura) WHERE estado_documento != 'A'; costo_mercancia = SUM(COALESCE(NULLIF(costo_linea,0), costo_ultima_compra,0) × cantidad); margen_bruto_pct = ganancia_bruta / ventas × 100"
+    herramientas: [get_analisis_modulo]
+    campos: [total_sales, total_cost_of_goods, gross_profit, gross_margin_pct, monthly]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Las ventas excluyen anuladas pero el costo suma todas las líneas de detalle del rango, incluidas las de facturas anuladas."
+      - "Las ventas salen del encabezado y el costo del detalle; no es la misma base que el margen por producto."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6544-6561"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6583"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6599-6601"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:146-151"
+
+  - id: utilidad_neta_balance
+    nombre: "Ganancia (utilidad) neta del Balance"
+    alias: ["ganancia neta", "utilidad neta", "cuánto me quedó", "ganancia después de gastos", "margen neto"]
+    definicion: "Ganancia bruta menos los gastos operativos del rango. Cada gasto mensual se reparte por igual entre los días del mes y solo se restan los días que caen en el rango."
+    formula: "ganancia_neta = ganancia_bruta − gastos_prorrateados; gasto_diario = monto_mensual / días_del_mes; margen_neto_pct = ganancia_neta / ventas × 100"
+    herramientas: [get_analisis_modulo]
+    campos: [net_profit, net_margin_pct, total_operating_expenses, net_profit_available, expense_data_status]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Si expense_data_status es 'unavailable', la ganancia neta no se puede confirmar (no es $0); si es 'available_empty', no hay gastos registrados en el rango."
+      - "El asistente solo toma los gastos manuales de Supabase; el Balance del dashboard suma también egresos de SgHermes, así que la neta puede no coincidir."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6584"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6600-6602"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:26-30"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:51-60"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:100"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:482"
+      - "motoshop-app/api/src/motoshop_api/metrics/router.py:1148-1149"
+
+  - id: gastos_operativos
+    nombre: "Gastos operativos"
+    alias: ["gastos", "gastos del mes", "gastos operativos", "egresos", "gastos por categoría"]
+    definicion: "Gastos registrados por mes y categoría en la tabla de gastos de Supabase. El total suma los meses que tocan el rango completos; el prorrateo reparte cada mes por día y suma solo los días del rango."
+    formula: "total = SUM(monto) de los meses del rango; prorated_in_range = SUM(monto / días_del_mes × días de ese mes dentro del rango)"
+    herramientas: [get_analisis_modulo]
+    campos: [status, total, prorated_in_range, by_month, by_category, items]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "En el asistente solo cuentan los gastos manuales de Supabase; el dashboard combina egresos de SgHermes y manuales (una fuente por mes y categoría)."
+      - "'total' es de meses completos; para comparar con ventas de un rango parcial usar prorated_in_range."
+      - "Si status es 'unavailable' no se pudieron leer; no significa cero."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:24-96"
+      - "motoshop-app/api/src/motoshop_api/gastos/fuentes.py:318"
+      - "motoshop-app/api/src/motoshop_api/metrics/router.py:1148-1149"
+
+  - id: rotacion_anual_producto
+    nombre: "Rotación anual del producto"
+    alias: ["rotación", "cuántas veces rota", "vueltas del inventario", "rotación de inventario", "días por rotación"]
+    definicion: "Cuántas veces al año se vendería el stock actual al ritmo de venta de la ventana (180 días por defecto). dias_por_rotacion es 365 dividido entre esa rotación."
+    formula: "rotacion_anual = (unidades_win / (window_days / 30) × 12) / stock_actual, solo si stock > 0 y unidades_win > 0; dias_por_rotacion = round(365 / rotacion_anual)"
+    herramientas: [get_producto_detalle]
+    campos: [rotacion_anual, dias_por_rotacion, ritmo_rotacion]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No es el ratio venta/compra en pesos de get_analisis_modulo; ese ratio no mide rotación física."
+      - "La ventana se cuenta desde la fecha del servidor; el stock es la existencia del ERP en MasVital y compras menos ventas en MotoShop."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5853-5855"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2449-2453"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:483"
+
+  - id: dias_de_stock_producto
+    nombre: "Días de stock (catálogo y ficha)"
+    alias: ["días de inventario", "para cuántos días me alcanza", "días de stock", "cuánto me dura el stock", "cobertura del producto"]
+    definicion: "Cuántos días alcanzaría el stock actual al ritmo de venta diario de la ventana (180 días por defecto)."
+    formula: "dias_stock = round(stock_actual / (unidades_win / window_days)); vacío si stock ≤ 0 o sin ventas en la ventana"
+    herramientas: [get_productos_catalogo, get_producto_detalle]
+    campos: [dias_stock]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "get_inventario_overview calcula su propia cobertura (cobertura_dias) con 90 días de ventas y otro stock; las cifras no coinciden."
+      - "El stock es la existencia del ERP en MasVital y compras menos ventas en MotoShop."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5850-5852"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5702-5721"
+
+  - id: cobertura_dias_diagnostico
+    nombre: "Cobertura en días (diagnóstico de inventario)"
+    alias: ["cobertura", "días de cobertura", "para cuántos días alcanza", "rotación diaria", "stock para cuántos días"]
+    definicion: "En el diagnóstico de qué comprar y qué liquidar, días que dura el stock al ritmo de venta de los últimos 90 días."
+    formula: "rotacion_diaria = unidades_90d / 90; cobertura_dias = int(stock / rotacion_diaria) si rotacion_diaria > 0"
+    herramientas: [get_inventario_overview]
+    campos: [cobertura_dias, rotacion_diaria]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Los 90 días se cuentan desde la fecha del servidor, no desde el corte de ventas."
+      - "El stock aquí es compras menos ventas con piso en 0 en ambos negocios; en MasVital no usa la existencia del ERP."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7732-7738"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7778"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7811-7813"
+
+  - id: velocidad_mensual_producto
+    nombre: "Velocidad de venta mensual"
+    alias: ["velocidad de venta", "cuánto vendo al mes", "ritmo de venta", "promedio mensual de ventas", "unidades por mes"]
+    definicion: "Unidades vendidas en la ventana (180 días por defecto) expresadas por mes de 30 días."
+    formula: "velocidad_mensual = unidades_win / (window_days / 30)"
+    herramientas: [get_productos_catalogo, get_producto_detalle]
+    campos: [velocidad_mensual, unidades_win]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "get_inventario_overview usa rotacion_diaria = unidades_90d / 90 y evaluar_compra_planeada usa velocidad_diaria_estimada con su propia ventana; no mezclar."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5849"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1222"
+
+  - id: stock_existencia_catalogo
+    nombre: "Existencia del catálogo (foto del ERP)"
+    alias: ["existencia", "stock", "cuánto hay", "inventario actual", "unidades disponibles", "sin stock"]
+    definicion: "Cantidad del campo de existencia del catálogo de productos del ERP en la última carga del pipeline. Es una foto: no tiene historia por fecha."
+    formula: "existencia = exiprod del catálogo en el snapshot más reciente (snapshot_date = fecha en que corrió el pipeline)"
+    herramientas: [get_productos_para_reponer, search_products, get_productos_catalogo, get_listado_productos, get_producto_detalle]
+    campos: [stock_actual, existencia, stock, stock_source]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "En MotoShop solo get_productos_para_reponer y search_products usan esta existencia; el catálogo, la ficha y get_listado_productos usan compras menos ventas (en MasVital usan la existencia)."
+      - "snapshot_date es la fecha de la corrida del pipeline, no la del último movimiento."
+    fuente:
+      - "pipeline/silver.py:43"
+      - "pipeline/silver.py:55"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:941"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5702-5716"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3616-3620"
+
+  - id: stock_estimado_compras_menos_ventas
+    nombre: "Stock estimado (compras menos ventas)"
+    alias: ["stock", "inventario estimado", "stock calculado", "cuánto me queda", "stock negativo"]
+    definicion: "Stock calculado sumando todas las unidades compradas en la historia y restando todas las vendidas. No incluye ajustes, traslados ni conteos físicos."
+    formula: "Catálogo y ficha de MotoShop: cantidad_actual = SUM(cantidad de compras válidas) − SUM(cantidad de ventas válidas), puede ser negativo; diagnóstico (ambos negocios): stock = GREATEST(0, SUM(cantidad de todas las compras) − SUM(cantidad de ventas no anuladas))"
+    herramientas: [get_productos_catalogo, get_producto_detalle, get_listado_productos, get_inventario_overview]
+    campos: [stock_actual, cantidad_actual, stock]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "get_inventario_overview usa este cálculo también en MasVital, mientras el catálogo y la ficha de MasVital usan la existencia del ERP: un mismo producto puede mostrar dos stocks."
+      - "El catálogo deja ver negativos; el diagnóstico los lleva a 0 y no excluye compras anuladas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5717-5721"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7711-7731"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7778"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3616-3620"
+
+  - id: stock_mart_inventario
+    nombre: "Stock del mart de inventario (gold)"
+    alias: ["stock total", "inventario total", "unidades en inventario", "stock actual del mart"]
+    definicion: "Stock de la tabla gold de inventario. En MotoShop es compras menos ventas no anuladas por producto (las notas S16 devuelven unidades). En MasVital es la última cantidad registrada en el auxiliar de inventario por producto y bodega; solo si esa tabla está vacía usa la existencia del catálogo."
+    formula: "MotoShop: cantidad_actual = SUM(cantidad comprada) − SUM(cantidad vendida, S16 como −ABS); MasVital: cantidad_actual = cantidad de la fila más reciente de silver_fact_inventario por producto y bodega"
+    herramientas: [get_inventory_value, get_productos_comportamiento]
+    campos: [stock_total_unidades, stock_actual]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Es distinto del stock del catálogo y del diagnóstico; no mezclar cifras de herramientas distintas."
+      - "El código del catálogo advierte que en MasVital la columna de cantidad de este mart puede traer precios; por eso el catálogo de MasVital usa la existencia del ERP."
+      - "En MotoShop no se excluyen compras anuladas."
+    fuente:
+      - "pipeline/gold.py:69-110"
+      - "../masvitalData/pipeline/gold.py:39-92"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5704-5706"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3330-3338"
+
+  - id: valor_inventario_total
+    nombre: "Valor total del inventario"
+    alias: ["valor del inventario", "cuánto tengo en mercancía", "plata en inventario", "inventario valorizado", "inventario a costo"]
+    definicion: "Suma del stock del mart de inventario por el costo de la última compra con costo de cada producto. Está valorizado a costo, no a precio de venta."
+    formula: "valor_total_cop = SUM(cantidad_actual × costo_producto de la última compra con costo > 0)"
+    herramientas: [get_inventory_value]
+    campos: [valor_total_cop, stock_total_unidades, num_productos_distintos]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Los stocks negativos restan valor (no se llevan a 0) y la última compra no se filtra por anuladas; productos sin compras con costo valen 0."
+      - "La ficha del producto (valor_inventario) usa otro stock y lleva los negativos a 0, así que la suma no coincide."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1541-1561"
+
+  - id: valor_inventario_producto
+    nombre: "Valor de inventario del producto"
+    alias: ["valor del stock de este producto", "cuánto tengo invertido en este producto", "valor inventario"]
+    definicion: "Stock actual del producto (nunca menor que 0) por el costo de la última compra válida con costo."
+    formula: "valor_inventario = GREATEST(cantidad_actual, 0) × costo_unit"
+    herramientas: [get_producto_detalle]
+    campos: [valor_inventario, costo_unit]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Valorizado a costo de compra, no a precio de venta."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5781-5787"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5844"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2482-2485"
+
+  - id: capital_inmovilizado
+    nombre: "Capital inmovilizado"
+    alias: ["plata quieta", "plata parada", "dinero inmovilizado", "capital atrapado en inventario", "inventario que no se mueve"]
+    definicion: "Valor a costo del stock de los productos que el diagnóstico marca como liquidar, sobrestock o zombie_con_stock."
+    formula: "capital_inmovilizado = stock × costo_unit por producto; capital_inmovilizado_total_cop = SUM para acciones liquidar, sobrestock y zombie_con_stock; costo_unit = COALESCE(NULLIF(costo_producto del catálogo,0), costo_ultima_compra del catálogo, 0)"
+    herramientas: [get_inventario_overview]
+    campos: [capital_inmovilizado, capital_inmovilizado_total_cop, costo_unit]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "El costo viene del catálogo del ERP, no de la última compra registrada como en la ficha del producto."
+      - "Si se filtra por proveedor o acción, el total se calcula solo sobre lo filtrado."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7786"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7853"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3031-3034"
+
+  - id: ingreso_perdido_estimado
+    nombre: "Ventas perdidas estimadas por quiebre"
+    alias: ["ventas perdidas", "plata que dejo de vender", "ingreso perdido", "lo que pierdo por no tener stock", "costo del quiebre"]
+    definicion: "Estimación de lo que se dejaría de vender en 30 días por los productos agotados que sí se venden (acción comprar_ya), al precio de lista."
+    formula: "ingreso_perdido_estimado = rotacion_diaria × 30 × precio_venta, solo para comprar_ya; rotacion_diaria = unidades_90d / 90; precio_venta = COALESCE(precio_venta_con_iva, precio_venta_sin_iva)"
+    herramientas: [get_inventario_overview]
+    campos: [ingreso_perdido_estimado_mes, ingreso_perdido_mensual_estimado_cop]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Es una aproximación que supone 30 días sin stock y precio de lista con IVA; no es una venta registrada."
+      - "Los productos con 'SERVICIO' en el nombre no se marcan comprar_ya."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7787"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7811"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7833-7857"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3035-3038"
+
+  - id: clasificacion_abc_catalogo
+    nombre: "Clasificación ABC del catálogo (dinámica)"
+    alias: ["ABC", "productos A", "productos estrella", "categoría A B C", "los que más venden", "ranking por ventas"]
+    definicion: "Ordena los productos por valor vendido en la ventana (180 días por defecto). A son los que, acumulados, llegan hasta el 80% de las ventas; B hasta el 95%; C el resto. Sin ventas en la ventana queda 'sin_venta'."
+    formula: "acum = suma acumulada de revenue_win de mayor a menor; A si acum ≤ 0.80 × total; B si acum ≤ 0.95 × total; si no C; sin ventas en la ventana = 'sin_venta'"
+    herramientas: [get_productos_catalogo, get_producto_detalle, get_listado_productos]
+    campos: [abc, categoria_abc, rank_rev, pct_revenue]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "get_abc_distribution y get_abc_xyz_distribution usan otra ABC: la mensual del mart gold del último mes."
+      - "La ventana se cuenta desde la fecha del servidor."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5828-5834"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5864-5869"
+
+  - id: clasificacion_abc_mensual
+    nombre: "Clasificación ABC mensual (gold)"
+    alias: ["distribución ABC", "cuántos productos A", "ABC del mes", "categorías ABC"]
+    definicion: "Para cada mes, ordena los productos por valor vendido del mart y marca A hasta el 80% acumulado, B hasta el 95% y C el resto. Las herramientas leen el último mes del mart, que puede ser el mes en curso incompleto."
+    formula: "por mes: cumsum(valor_total desc) ≤ 0.80 × total → A; ≤ 0.95 × total → B; resto C"
+    herramientas: [get_abc_distribution, get_abc_xyz_distribution]
+    campos: [categoria, skus, valor, abc]
+    negocios: [motoshop]
+    advertencias:
+      - "No coincide con la ABC del catálogo y de la ficha (ventana de 180 días)."
+      - "Usa el último mes con datos aunque esté en curso."
+    fuente:
+      - "pipeline/gold.py:118-149"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1598-1606"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3539-3552"
+
+  - id: clasificacion_xyz
+    nombre: "Clasificación XYZ (variabilidad)"
+    alias: ["XYZ", "variabilidad de ventas", "productos estables", "demanda irregular", "ABC XYZ"]
+    definicion: "Dentro de cada mes, divide la desviación estándar de las ventas diarias del producto entre su venta total del mes: menos de 0,5 es X, menos de 1,0 es Y y el resto Z."
+    formula: "ratio = STDDEV(valor_total diario del mes) / valor_total del mes; X si ratio < 0.5; Y si ratio < 1.0; Z si no"
+    herramientas: [get_abc_xyz_distribution]
+    campos: [abc, xyz, skus]
+    negocios: [motoshop]
+    advertencias:
+      - "No es el coeficiente de variación habitual (desviación entre promedio diario): divide entre el total del mes."
+      - "Un producto con un solo día de venta en el mes queda como X, porque la desviación vacía se toma como 0."
+    fuente:
+      - "pipeline/gold.py:310-333"
+
+  - id: productos_dormidos
+    nombre: "Productos dormidos (días sin venta)"
+    alias: ["productos dormidos", "productos quietos", "lo que no se vende", "productos sin movimiento", "mercancía estancada", "días sin venta"]
+    definicion: "Productos cuya última venta fue hace más de 90 días, según la tabla gold de dormidos. get_dormidos muestra los que tienen al menos days_min días (90 por defecto) y deja fuera los que nunca se vendieron."
+    formula: "dias_sin_venta = fecha de la corrida − fecha de la última venta; el mart guarda solo dias_sin_venta > 90 o nunca vendidos; get_dormidos: dias_sin_venta >= days_min AND < 5000"
+    herramientas: [get_dormidos, generate_report, get_productos_comportamiento]
+    campos: [dias_sin_venta, stock, proveedor]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "El mart ya trae solo productos con más de 90 días: pedir menos días, o el reporte de '60 o más días' de generate_report, no puede mostrar los de 60 a 90 días."
+      - "No exige stock > 0 aunque el reporte diga 'con stock'; el estado 'dormido' del catálogo sí exige stock y además incluye los que nunca se vendieron."
+      - "En MotoShop la última venta no excluye facturas anuladas; en MasVital sí. get_dormidos no está disponible en MasVital (módulo 'dormidos' apagado)."
+    fuente:
+      - "pipeline/gold.py:182-197"
+      - "../masvitalData/pipeline/gold.py:161-185"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1346-1373"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:4030"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:4404"
+
+  - id: estado_y_accion_catalogo
+    nombre: "Estado y acción sugerida del catálogo"
+    alias: ["estado del producto", "qué hago con este producto", "acción sugerida", "reabastecer", "producto agotado", "producto en quiebre"]
+    definicion: "Etiqueta de cada producto según su stock y sus ventas de la ventana (180 días por defecto), con una acción derivada. Se evalúa en orden y gana la primera regla que se cumple."
+    formula: "servicio (sin compras y con ventas); agotado (stock ≤ 0 y vendió en la ventana); sin_stock (stock ≤ 0); quiebre (dias_stock ≤ 21); dormido (stock > 0 y nunca vendió o última venta hace más de 90 días); sobrestock (dias_stock > 180); saludable (vendió en la ventana); sin_movimiento. Acción: agotado o quiebre → reabastecer; sobrestock o dormido → liquidar; sin_stock o sin_movimiento → revisar; servicio → n/a; resto → ok"
+    herramientas: [get_productos_catalogo, get_producto_detalle, get_listado_productos]
+    campos: [estado, accion, estado_operativo]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No es la clasificación de get_inventario_overview (comprar_ya, comprar_pronto, liquidar, sobrestock, zombie_con_stock), que usa 90 días de ventas y otro stock."
+      - "Los días se cuentan desde la fecha del servidor."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:567"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5818"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5870-5880"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:5886-5896"
+
+  - id: acciones_diagnostico_inventario
+    nombre: "Acciones del diagnóstico de inventario"
+    alias: ["qué comprar", "qué liquidar", "comprar ya", "comprar pronto", "productos zombie", "qué vender rápido", "sobrestock"]
+    definicion: "Clasifica cada producto con el stock estimado y las ventas de los últimos 90 días. Se evalúa en orden y gana la primera regla."
+    formula: "comprar_ya: stock ≤ 0 y vendió en 90 días; comprar_pronto: stock > 0 y sugerido_comprar > 0 (stock menor que rotacion_diaria × (lead_time 7 + colchón 14)); sobrestock: cobertura_dias > 180; liquidar: stock > 0, 0 ventas en 90 días y alguna venta antes; zombie_con_stock: stock > 0 y nunca vendió; ok: stock > 0 y vende; sin_accion: resto. Nombres con 'SERVICIO' que caen en comprar_* pasan a sin_accion"
+    herramientas: [get_inventario_overview]
+    campos: [accion, resumen_acciones, productos_para_comprar, productos_para_vender_rapido]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Las instrucciones del asistente describen comprar_pronto como 'cobertura < 7 días', pero el código usa lead time + colchón (21 días por defecto)."
+      - "Stock = compras menos ventas con piso 0 en ambos negocios; los 90 días se cuentan desde la fecha del servidor."
+      - "Este 'liquidar' no es el del catálogo, que cubre sobrestock y dormido con ventana de 180 días."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7689-7693"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7826-7850"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3141-3145"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:489-490"
+
+  - id: sugerido_comprar_diagnostico
+    nombre: "Cantidad sugerida a comprar (diagnóstico)"
+    alias: ["cuánto pedir", "cuánto comprar", "sugerido de compra", "pedido sugerido", "cantidad a reponer"]
+    definicion: "Unidades para cubrir lead time más colchón (7 + 14 = 21 días por defecto) al ritmo de los últimos 90 días, menos el stock actual."
+    formula: "sugerido_comprar = max(0, ceil(rotacion_diaria × (lead_time_dias + colchon_dias) − stock)); rotacion_diaria = unidades_90d / 90"
+    herramientas: [get_inventario_overview]
+    campos: [sugerido_comprar, rotacion_diaria]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Usa 21 días por defecto, no los 45 días de get_productos_para_reponer y evaluar_compra_planeada."
+      - "Es una referencia, no una orden de compra."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7826-7830"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2988-2989"
+
+  - id: cantidad_referencia_reponer
+    nombre: "Cantidad de referencia para reponer agotados"
+    alias: ["productos para reponer", "qué pedir de lo agotado", "lista de reposición", "cantidad de referencia", "agotados que se venden"]
+    definicion: "Para productos con existencia ≤ 0 en el catálogo que se vendieron en la ventana (180 días hasta el corte de ventas por defecto), unidades para cubrir 45 días al ritmo de esa ventana, menos la existencia."
+    formula: "cantidad_referencia = GREATEST(0, unidades_vendidas / sales_window_days × target_cover_days − existencia), redondeado a 2 decimales"
+    herramientas: [get_productos_para_reponer]
+    campos: [cantidad_referencia, stock_actual, unidades_vendidas, valor_vendido, proveedor]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Es solo referencia: no incluye lead time, mínimos del proveedor, stock de seguridad, órdenes abiertas ni estacionalidad."
+      - "No se redondea hacia arriba (puede dar fracciones), y el stock es la existencia del catálogo también en MotoShop."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:858-859"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:892"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:941"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:984"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:523"
+
+  - id: cantidad_sugerida_compra_planeada
+    nombre: "Cantidad sugerida al evaluar una compra planeada"
+    alias: ["evaluar pedido", "está bien este pedido", "cuánto debería pedir", "revisar orden de compra", "compra planeada", "velocidad diaria"]
+    definicion: "Para cada producto del pedido: ritmo diario de venta de la ventana (180 días hasta el corte de ventas por defecto; si no vendió ahí, 365 días), unidades para 45 días de cobertura y lo que falta sobre el stock actual."
+    formula: "velocidad_diaria_estimada = unidades_ventana / sales_window_days (o unidades_365d / 365); unidades_objetivo_para_cobertura = velocidad × target_cover_days; cantidad_sugerida = ceil(max(0, objetivo − stock_actual)); dias_cobertura_stock_actual = stock / velocidad. recomendacion: stock > 1,2 × objetivo → reducir_o_eliminar_por_stock_actual; pedido > sugerido → reducir_cantidad; pedido < sugerido → cantidad_insuficiente_para_objetivo"
+    herramientas: [evaluar_compra_planeada]
+    campos: [velocidad_diaria_estimada, unidades_objetivo_para_cobertura, cantidad_sugerida, dias_cobertura_stock_actual, recomendacion]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Stock: existencia del catálogo en MasVital y mart gold de inventario en MotoShop."
+      - "Es referencia; no incluye lead time, mínimos del proveedor, stock de seguridad ni órdenes abiertas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/purchase_analysis.py:684-685"
+      - "motoshop-app/api/src/motoshop_api/llm/purchase_analysis.py:762-789"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2718"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:523"
+
+  - id: auditoria_compras_periodo
+    nombre: "Auditoría de compras de un período"
+    alias: ["compré de más", "estuvo bien lo que compré", "revisar compras del mes", "sobrecompra", "análisis de compras"]
+    definicion: "Para lo comprado en un mes, compara las unidades compradas con la demanda de los 180 días anteriores al inicio del período y con el stock estimado al inicio."
+    formula: "demanda_esperada = ventas_180d_previas / 180 × target_cover_days (45); stock_inicio = stock_actual − compras_desde_inicio + ventas_desde_inicio; recomendacion_compra_al_inicio_del_mes_unidades = ceil(max(0, demanda_esperada − stock_inicio)); cobertura_stock_actual_dias = stock_actual / (ventas_180d / 180)"
+    herramientas: [analizar_compras_periodo]
+    campos: [recomendacion_compra_al_inicio_del_mes_unidades, cobertura_stock_actual_dias, evaluacion_de_la_compra, senal_actual]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "El stock al inicio se reconstruye sin ajustes ni traslados; si da negativo la evaluación es stock_historico_no_confiable."
+      - "evaluacion_de_la_compra: ya_habia_stock_para_la_demanda si el stock inicial supera 1,2 × la demanda y hubo compra; cantidad_superior_a_referencia si se compró más que la referencia."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/purchase_analysis.py:315"
+      - "motoshop-app/api/src/motoshop_api/llm/purchase_analysis.py:405-446"
+      - "motoshop-app/api/src/motoshop_api/llm/purchase_analysis.py:463-466"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:520"
+
+  - id: cliente_recurrente
+    nombre: "Cliente recurrente"
+    alias: ["clientes que vuelven", "clientes fieles", "clientes frecuentes", "recompra", "clientes repetidos"]
+    definicion: "Cliente identificado (con NIT, no consumidor final) con al menos min_compras facturas válidas (2 por defecto) en el rango (por defecto los 365 días antes de la fecha máxima del mart)."
+    formula: "recurrente si COUNT(facturas válidas del NIT en el rango) >= min_compras (2 por defecto)"
+    herramientas: [get_clientes_recurrentes]
+    campos: [clientes, compras, total_comprado, ticket_promedio, primera_compra, ultima_compra, clientes_identificados_periodo, advertencias]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Solo ve clientes con NIT; si las ventas sin identificar son 90% o más, la herramienta avisa que los identificados no representan a la clientela."
+      - "No hay datos de contacto de los clientes."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3716-3723"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3736"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3750-3764"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3556-3566"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:404"
+
+  - id: cliente_no_identificado
+    nombre: "Cliente no identificado (consumidor final)"
+    alias: ["consumidor final", "cliente genérico", "ventas sin NIT", "cliente de mostrador", "clientes anónimos"]
+    definicion: "Ventas cuyo NIT está vacío o es 222222222 o 222222222222 (consumidor final). Se reportan aparte y no entran en los rankings de clientes."
+    formula: "no identificado si TRIM(nit_cliente) IN ('', '222222222', '222222222222')"
+    herramientas: [get_top_clientes, get_clientes_recurrentes]
+    campos: [sin_identificar, facturas, total, advertencias]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "La tabla gold de cohortes de MotoShop sí trata el NIT 222222222 como un cliente."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:8027-8037"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3488-3494"
+      - "pipeline/gold.py:158"
+
+  - id: top_clientes
+    nombre: "Top clientes"
+    alias: ["mejores clientes", "quién me compra más", "clientes principales", "ranking de clientes", "clientes que más compran"]
+    definicion: "Clientes identificados ordenados por total facturado en el período (por defecto el mes calendario de la fecha máxima del mart)."
+    formula: "total = SUM(total_factura) por NIT de facturas con estado != 'A'; facturas = COUNT(*); period: day = último día, week = desde 7 días antes, month = desde el día 1 del mes, all = todo"
+    herramientas: [get_top_clientes]
+    campos: [clientes, nit, nombre, facturas, total, sin_identificar]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No descarta facturas duplicadas, a diferencia de get_clientes_recurrentes."
+      - "La fecha de referencia es la máxima del mart gold, no el corte válido de ventas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3429-3443"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3447-3452"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3471-3476"
+
+  - id: desempeno_vendedores
+    nombre: "Desempeño de vendedores"
+    alias: ["ventas por vendedor", "quién vende más", "ranking de vendedores", "rendimiento de vendedores", "vendedor del mes"]
+    definicion: "Por vendedor registrado en la factura: facturas válidas, total vendido y ticket promedio del período (por defecto el mes calendario de la fecha máxima del mart)."
+    formula: "facturas = COUNT(*); total = SUM(total_factura); ticket_promedio = total / facturas; facturas sin vendedor → SIN_ASIGNAR"
+    herramientas: [get_vendedor_performance]
+    campos: [vendedores, nit, nombre, facturas, total, ticket_promedio, advertencias]
+    negocios: [motoshop]
+    advertencias:
+      - "Si más del 50% de las ventas listadas está en SIN_ASIGNAR, el reparto no es representativo (la herramienta lo avisa)."
+      - "La fecha de referencia es la máxima del mart gold, no el corte válido de ventas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1488-1500"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1512-1518"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1531-1538"
+
+  - id: valor_comprado_mes
+    nombre: "Valor comprado (facturas de compra válidas)"
+    alias: ["cuánto compré", "compras del mes", "total de compras", "facturas de compra", "gasto en mercancía"]
+    definicion: "Suma del total de las facturas de compra válidas (no anuladas, con clase y número, sin duplicados) por mes calendario, con el número de facturas."
+    formula: "total_compras = SUM(total_factura) de encabezados de compra válidos; invoice_count = COUNT(*)"
+    herramientas: [get_compras_periodo, get_top_compras_periodos]
+    campos: [total_compras, invoice_count, total_documentos]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "get_analisis_modulo (proveedores) y get_proveedores_resumen suman compras sin excluir anuladas ni duplicadas, así que pueden dar más."
+      - "Si el mes pasa el corte de compras, el resultado es parcial."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1876-1900"
+
+  - id: compras_por_proveedor
+    nombre: "Compras por proveedor y participación"
+    alias: ["a quién le compro más", "proveedores principales", "participación del proveedor", "frecuencia de compra al proveedor", "cuánto le compré a"]
+    definicion: "Por proveedor en el rango: total de sus facturas de compra, número de documentos, participación sobre el total, días desde la última compra y frecuencia promedio entre compras. get_proveedores_resumen usa por defecto los 365 días antes de la fecha máxima del mart."
+    formula: "total_compras = SUM(total_factura) de silver_fact_compras del proveedor; pct_del_total = total_compras / total_general × 100; frecuencia_dias_promedio = (última − primera compra en días) / (documentos − 1); dias_desde_ultima_compra = hoy − última compra"
+    herramientas: [get_proveedores_resumen, get_analisis_modulo]
+    campos: [total_comprado, participacion_pct, compras, frecuencia_dias_promedio, dias_desde_ultima_compra, total_compras, pct_del_total, num_documentos]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "No excluye compras anuladas ni duplicadas, a diferencia de get_compras_periodo."
+      - "dias_desde_ultima_compra se cuenta desde la fecha del servidor."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7236-7250"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7326-7339"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3660-3679"
+
+  - id: ratio_venta_compra
+    nombre: "Ratio venta/compra"
+    alias: ["ratio venta compra", "cuánto vendo por cada peso comprado", "retorno de la compra", "vendí más de lo que compré"]
+    definicion: "Pesos vendidos por cada peso comprado en el mismo período, por producto o por proveedor. Compara importes: no es rotación física ni prueba que lo comprado sea lo que se vendió."
+    formula: "por producto: ratio_venta_compra = revenue / valor_comprado (detalle de compras del período); por proveedor: ratio_venta_compra = revenue_periodo de sus productos / total_compras del proveedor"
+    herramientas: [get_analisis_modulo]
+    campos: [ratio_venta_compra, valor_comprado, revenue, revenue_periodo]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Las ventas por proveedor se atribuyen al último proveedor histórico de cada producto."
+      - "Ninguno de los dos lados excluye documentos anulados."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7116"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7270-7310"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7348"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:292-294"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:322-325"
+
+  - id: concentracion_proveedores
+    nombre: "Concentración de proveedores"
+    alias: ["dependencia de un proveedor", "riesgo de proveedor", "concentración de compras", "pareto de proveedores", "HHI"]
+    definicion: "Qué tanto de las compras del rango se concentra en pocos proveedores: participación del primero, de los 3 y de los 5 primeros, índice HHI y cuántos proveedores suman el 80% de las compras."
+    formula: "top1_pct, top3_pct, top5_pct = suma de pct_del_total; hhi = SUM(pct_del_total²); riesgo: top1 ≥ 70 crítico, top1 ≥ 50 alto, top3 ≥ 75 medio, si no diversificado; prov_para_80_pct = proveedores necesarios para llegar al 80% del total; alerta concentracion_critica si top1 ≥ 50; alerta proveedores_durmiendo si más de 180 días sin comprarles"
+    herramientas: [get_analisis_modulo]
+    campos: [concentracion, top1_pct, top3_pct, top5_pct, hhi, riesgo, pareto, prov_para_80_pct, alertas]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Usa compras sin excluir anuladas ni duplicadas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7375-7413"
+
+  - id: pareto_productos
+    nombre: "Pareto de productos (80% de las ventas)"
+    alias: ["cuántos productos hacen el 80%", "pareto", "regla 80/20", "concentración de ventas"]
+    definicion: "Número de productos que, ordenados de mayor a menor venta, alcanzan el 80% del valor vendido del rango."
+    formula: "skus_para_80_pct = productos acumulados hasta que SUM(revenue) ≥ 0.8 × total; pct_skus = skus_para_80_pct / productos vendidos × 100"
+    herramientas: [get_analisis_modulo]
+    campos: [pareto, skus_para_80_pct, pct_skus, total_skus]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Usa ventas del detalle sin excluir facturas anuladas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7174-7183"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7206-7210"
+
+  - id: horas_pico
+    nombre: "Horas pico de venta"
+    alias: ["hora pico", "a qué hora vendo más", "horas de más movimiento", "mejor hora para vender", "día y hora con más ventas"]
+    definicion: "Hora del día con más facturas y hora con más valor vendido en el rango, según la hora de las facturas no anuladas; también las combinaciones día de la semana por hora con más facturas."
+    formula: "por hora: num_facturas = COUNT(*), total_ventas = SUM(total_factura) WHERE estado_documento != 'A'; hora_pico_facturas = hora con más facturas; hora_pico_ventas = hora con más valor"
+    herramientas: [get_analisis_modulo]
+    campos: [hora_pico_facturas, hora_pico_ventas, top_horas_por_facturas, top_horas_por_ventas, top_celdas_dia_hora]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "total_dias_con_venta de esta sección cuenta horas con facturas, no días."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:6444-6496"
+      - "motoshop-app/api/src/motoshop_api/llm/analysis_context.py:333-347"
+
+  - id: proyeccion_ventas_mensual
+    nombre: "Proyección de ventas del mes"
+    alias: ["proyección", "cuánto voy a vender este mes", "pronóstico de ventas", "cierre estimado del mes", "forecast", "ventas del próximo mes"]
+    definicion: "Estimación en pesos del total vendido del mes en curso y del siguiente, para todo el negocio. El mes en curso suma lo vendido hasta el corte más una tasa diaria por los días que faltan."
+    formula: "tasa_diaria = SUM(total_factura de facturas válidas de los 90 días antes del inicio del mes) / 90 × monthly_level_factor (calibración); current_month.projected_amount = ventas observadas hasta min(hoy, corte) + tasa_diaria × días restantes repartidos por peso de día; next_month.projected_amount = tasa_diaria × días del mes siguiente"
+    herramientas: [get_analisis_modulo]
+    campos: [current_month, next_month, observed_amount, projected_amount, daily_rate, days_observed, confidence, backtest_accuracy, last_year_same_month]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Es venta global en pesos, no unidades por producto."
+      - "Comunicar la confianza: alta con 4 o más meses de prueba y error mediano ≤ 15%, media si ≤ 30%, baja en otro caso."
+      - "El backtest usa la tasa de 90 días sin calibrar, que no es exactamente el método de la proyección."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:83-113"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:2944-2968"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:3002-3010"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:3286-3297"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:3347-3348"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:3380-3392"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:500"
+
+  - id: pronostico_por_grupo
+    nombre: "Pronóstico por grupo (promedio móvil de 7)"
+    alias: ["forecast por categoría", "demanda por grupo", "pronóstico por línea", "real contra predicho"]
+    definicion: "Para cada grupo de productos, compara lo vendido en los últimos 30 días con un 'predicho' que es el promedio móvil de las ventas diarias del grupo."
+    formula: "predicho diario = AVG(ventas del grupo en ese día y las 6 filas anteriores con venta); desviacion_pct = |SUM(real) − SUM(predicho)| / SUM(real) × 100, desde la fecha del servidor − 30 días"
+    herramientas: [get_forecast_summary]
+    campos: [grupo, real, predicho, desviacion_pct]
+    negocios: [motoshop]
+    advertencias:
+      - "No es la proyección mensual de get_analisis_modulo; el promedio móvil incluye el mismo día que compara."
+      - "Son 7 filas con venta, no 7 días calendario."
+    fuente:
+      - "pipeline/gold.py:275-307"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1608-1628"
+
+  - id: alertas_drift
+    nombre: "Alertas de desvío del pronóstico (drift)"
+    alias: ["drift", "desvío del pronóstico", "el pronóstico falló", "alertas del modelo"]
+    definicion: "Por grupo y semana, cuánto se desvió la venta real del promedio móvil: la diferencia se divide entre lo predicho y el umbral es 30%."
+    formula: "desviacion_pct = |real_semana − predicho_semana| / predicho_semana × 100; mensaje: ≥ 30 'Re-entrenar modelo inmediatamente', ≥ 15 'Monitorear', resto 'Sin accion requerida'; semanas desde la fecha de la corrida − 30 días"
+    herramientas: [get_drift_alerts]
+    campos: [grupo, semana, desviacion_pct, umbral_pct, mensaje]
+    negocios: [motoshop]
+    advertencias:
+      - "Divide entre lo predicho, mientras get_forecast_summary divide entre lo real."
+      - "'semana' es el inicio de la semana aunque la columna de origen se llame week_end."
+    fuente:
+      - "pipeline/gold.py:240-272"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3900-3917"
+
+  - id: alertas_quiebre
+    nombre: "Alertas de quiebre de stock"
+    alias: ["quiebre de stock", "se me va a acabar", "productos por agotarse", "urgencia de reposición", "riesgo de quiebre"]
+    definicion: "Productos con demanda reciente cuyo stock alcanza para 14 días o menos al ritmo de la última semana. Urgencia alta si alcanza para 3 días o menos, media hasta 7 y baja hasta 14."
+    formula: "demanda_predicha = SUM(cantidad vendida desde fecha_max − 7 días) / 7; dias_hasta_quiebre = stock / demanda; solo demanda > 0 y stock ≤ demanda × 14; urgencia alta ≤ 3, media ≤ 7, baja ≤ 14"
+    herramientas: [get_alerts_by_urgency, get_productos_comportamiento, generate_report]
+    campos: [stock, demanda, dias, urgencia, alerta_quiebre, dias_hasta_quiebre]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "La ventana toma 8 fechas (desde la fecha máxima − 7 hasta la fecha máxima) pero divide entre 7, así que la demanda queda algo inflada."
+      - "Stock: en MotoShop la existencia del catálogo; en MasVital el mart de inventario. En MotoShop las ventas anuladas no se excluyen."
+    fuente:
+      - "pipeline/gold.py:201-237"
+      - "../masvitalData/pipeline/gold.py:189-238"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1454-1475"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3353-3365"
+
+  - id: corte_de_datos
+    nombre: "Corte de datos por dominio"
+    alias: ["hasta qué fecha hay datos", "datos actualizados", "última fecha", "corte de ventas", "frescura de datos"]
+    definicion: "Fecha hasta la que hay datos en cada tabla. Para ventas y compras es la última fecha con facturas válidas (no anuladas, con clase y número, sin duplicados); para catálogo e inventario es la fecha en que corrió el pipeline."
+    formula: "silver_fact_ventas = MAX(business_date) de encabezados de venta válidos; silver_fact_compras = lo mismo en compras; gold_mart_ventas_diarias_sku = MAX(business_date) del mart; silver_dim_producto y gold_mart_inventario_actual = MAX(snapshot_date); fecha_maxima = la mayor de todas"
+    herramientas: [get_data_freshness, get_estado_pipeline]
+    campos: [por_tabla, fecha_maxima, fechas_de_datos, silver_fact_ventas, silver_fact_compras]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "fecha_maxima suele ser la fecha de la corrida (snapshot), no la última venta; para 'hoy' o 'ayer' usar el corte de ventas."
+      - "get_vendedor_performance, get_top_clientes, get_productos_comportamiento, get_cash_closure, get_proveedores_resumen y get_clientes_recurrentes se anclan en la fecha máxima del mart gold, no en el corte válido de ventas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:54-86"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:211-219"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:1630-1656"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:510"
+      - "pipeline/silver.py:55"
+
+  - id: estado_pipeline
+    nombre: "Estado del pipeline (historial de corridas)"
+    alias: ["el pipeline corrió", "falló la actualización", "última corrida", "historial atrasado", "se actualizaron los datos"]
+    definicion: "Últimas 10 corridas registradas del pipeline y las fechas de los datos. historial_atrasado es verdadero cuando la última corrida registrada empezó antes del corte de ventas: los datos están al día pero el historial no se actualizó."
+    formula: "historial_atrasado = fecha de inicio de la última corrida < corte de ventas; fallidas = corridas con estado distinto de success o running"
+    herramientas: [get_estado_pipeline]
+    campos: [historial_atrasado, corridas, fechas_de_datos, status]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Con historial_atrasado no se puede afirmar si la última corrida falló; la fecha de los datos es la referencia."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:3797-3867"
+
+  - id: cierre_caja_forma_pago
+    nombre: "Cierre de caja por forma de pago"
+    alias: ["cierre de caja", "cuadre de caja", "cuánto entró en efectivo", "ventas por forma de pago", "pagos con tarjeta", "transferencias del día"]
+    definicion: "Ventas de un día (por defecto la fecha máxima del mart) separadas por forma de pago, con facturas, porcentaje del día y facturas más grandes. No es el arqueo: no tiene el efectivo contado ni las diferencias."
+    formula: "con desglose de pagos: total_ventas por forma = SUM(valor) de pagos no anulados y num_facturas = facturas distintas; sin desglose: SUM(total_factura) por forma de pago del encabezado; porcentaje = total de la forma / total_dia × 100; total_facturas = facturas no anuladas del día"
+    herramientas: [get_cash_closure]
+    campos: [total_dia, total_facturas, formas_pago, porcentaje, num_facturas, ticket_promedio, top_facturas_grandes]
+    negocios: [motoshop, masvital]
+    advertencias:
+      - "Sin desglose de pagos cada factura tiene una sola forma de pago: los pagos partidos dejan diferencia contra la caja física."
+      - "Si el día está abierto y hay conexión en vivo con el POS, los datos salen de MySQL y no de DuckDB."
+      - "La fecha por defecto es la máxima del mart, no el corte válido de ventas."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:4659-4676"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:4683-4699"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:4741-4769"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:4840"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2817-2828"
+      - "motoshop-app/api/src/motoshop_api/llm/qa_chat.py:413"
+
+  - id: semaforo_vencimientos
+    nombre: "Semáforo de vencimientos de lotes"
+    alias: ["vencimientos", "productos por vencer", "lotes vencidos", "fechas de vencimiento", "caducidad"]
+    definicion: "Lotes con unidades restantes que vencen dentro del horizonte (90 días por defecto, máximo 730) contando desde hoy, incluidos los ya vencidos."
+    formula: "days_until_expiry = expires_on − hoy; urgencia = vencido si < 0, critico si ≤ 30, alerta en otro caso; solo remaining_quantity > 0 y expires_on ≤ hoy + horizonte"
+    herramientas: [get_expiry_alerts]
+    campos: [days_until_expiry, urgencia, lot_code, expires_on, remaining_quantity, product_sku]
+    negocios: [masvital]
+    advertencias:
+      - "Incluye todos los lotes ya vencidos que aún tienen unidades, sin importar hace cuánto vencieron."
+      - "Los días se cuentan desde la fecha del servidor, no desde un corte de datos."
+    fuente:
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:2905-2929"
+      - "motoshop-app/api/src/motoshop_api/expiry/repo.py:160-166"
+      - "motoshop-app/api/src/motoshop_api/expiry/schemas.py:23-27"

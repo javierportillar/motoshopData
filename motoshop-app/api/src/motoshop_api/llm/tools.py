@@ -96,6 +96,17 @@ def _search_tokens(value: str) -> list[str]:
     ]
 
 
+_PATHS = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/(?:home|Users|usr|var|tmp|opt)/)[^\s'\"]*")
+_SECRETS = re.compile(r"(?i)(password|passwd|pwd|token|secret|key)\s*[=:]\s*\S+")
+
+
+def _public_error(message: object) -> str | None:
+    """Primera línea del error del pipeline, sin rutas ni credenciales."""
+    text = str(message or "").strip().splitlines()[0] if str(message or "").strip() else ""
+    text = _SECRETS.sub(r"\1=***", _PATHS.sub("<ruta>", text))
+    return text[:200] or None
+
+
 def _product_match_score(query: str, searchable_text: str) -> float:
     """Score partial, reordered and lightly misspelled product-name matches."""
     query_tokens = _search_tokens(query)
@@ -159,6 +170,10 @@ PUBLIC_TOOL_NAMES = {
     "get_cash_closure",
     "get_expiry_alerts",
     "get_inventario_overview",
+    "get_listado_productos",
+    "get_proveedores_resumen",
+    "get_clientes_recurrentes",
+    "get_estado_pipeline",
 }
 
 
@@ -2936,10 +2951,17 @@ class ToolExecutor:
             lines.append("| SKU | Producto | Lote | Vencimiento | Días restantes | Estado | Stock |")
             lines.append("| :--- | :--- | :--- | :--- | ---: | :--- | ---: |")
             for i in items[:25]:
-                stock = i.get("units_remaining", i.get("initial_units", 0))
+                # Columnas de expiry_lots: lot_code y remaining_quantity (los nombres
+                # lot_number/units_remaining eran de un esquema anterior: salía "—" y 0).
+                raw_stock = i.get("remaining_quantity", i.get("units_remaining", 0))
+                try:
+                    stock = float(raw_stock or 0)
+                except (TypeError, ValueError):
+                    stock = 0.0
+                lot = i.get("lot_code") or i.get("lot_number") or "—"
                 lines.append(
-                    f"| {i.get('product_sku', '—')} | {i.get('product_name', '—')} | "
-                    f"{i.get('lot_number', '—')} | {i.get('expires_on', '—')} | "
+                    f"| {i.get('product_sku', '—')} | {i.get('product_name') or '—'} | "
+                    f"{lot} | {i.get('expires_on', '—')} | "
                     f"{i.get('days_until_expiry', 0)} d | {i.get('urgencia', '—')} | {stock:,.0f} |"
                 )
 
@@ -3177,6 +3199,9 @@ class ToolExecutor:
             """
         ).fetchall()
 
+        if "productos_hibrido" in getattr(self, "features", ()):
+            return self._search_products_hybrid(query, rows, limit)
+
         scored_rows = []
         for row in rows:
             score = _product_match_score(
@@ -3211,6 +3236,58 @@ class ToolExecutor:
         }
         if len(matches) > limit:
             result["productos_omitidos"] = len(matches) - limit
+        return result
+
+    def _search_products_hybrid(self, query: str, rows: list, limit: int) -> dict:
+        """v3: la lista v2 fusionada (RRF) con BM25 + sinónimos + modelos de moto."""
+        from motoshop_api.llm.product_search import hybrid_rank
+
+        ranked = hybrid_rank(
+            query,
+            rows,
+            text_of=lambda r: " ".join(str(v or "") for v in (r[0], r[1], r[5], r[7])),
+            fuzzy_score=_product_match_score,
+            tiebreak=lambda r: r[4],  # existencia, como v2
+            limit=limit,
+        )
+        top = ranked[:limit]
+        # Ambiguo como en v2 cuando ambos tienen similitud v2; si solo hay
+        # aproximadas, cuando el primero no se distingue del segundo.
+        ambiguous = False
+        if len(ranked) > 1:
+            (_, s1, f1), (_, s2, f2) = ranked[0], ranked[1]
+            if f1 > 0 and f2 > 0:
+                ambiguous = f1 - f2 <= 0.05
+            elif f1 == 0:
+                ambiguous = s1 - s2 <= 0.0005
+        result = {
+            "productos": [
+                {
+                    "codigo": rows[i][0],
+                    "nombre": rows[i][1],
+                    "precio_venta": float(rows[i][2] or 0),
+                    "costo_ultima_compra": float(rows[i][3] or 0),
+                    "stock": float(rows[i][4] or 0),
+                    "proveedor": rows[i][5],
+                    "estado": rows[i][6],
+                    "grupo": rows[i][7],
+                    "similitud": round(fuzzy, 3),
+                    "coincidencia": "exacta" if fuzzy > 0 else "aproximada",
+                }
+                for i, _score, fuzzy in top
+            ],
+            "total": len(ranked),
+            "ambiguo": ambiguous,
+            "criterio_busqueda": query,
+            "metodo": "hibrido",
+        }
+        if top and all(fuzzy == 0 for _, _, fuzzy in top):
+            result["nota"] = (
+                "Ningún nombre contiene todas las palabras: son coincidencias aproximadas "
+                "(sinónimos o parte de la consulta). Confirma con el usuario antes de afirmar."
+            )
+        if len(ranked) > limit:
+            result["productos_omitidos"] = len(ranked) - limit
         return result
 
     def get_productos_comportamiento(self, skus: list[str], period: str = "month") -> dict:
@@ -3765,7 +3842,7 @@ class ToolExecutor:
                 "duracion_segundos": run.get("duration_seconds"),
                 "filas_procesadas": run.get("rows_processed"),
                 "disparada_por": run.get("triggered_by"),
-                "error": (str(run.get("error_message") or "")[:300] or None),
+                "error": _public_error(run.get("error_message")),
             }
             for run in runs
         ]
@@ -3856,10 +3933,93 @@ class ToolExecutor:
         }
 
     def search_business_knowledge(self, query: str, limit: int = 5) -> dict:
-        """Busca procedimientos/documentos del tenant con recuperación híbrida."""
+        """Busca documentación del negocio: secciones locales + índice de Supabase.
+
+        Las secciones de knowledge/docs (comun + negocio) se buscan en memoria y
+        se fusionan por posición (RRF) con la búsqueda híbrida de Supabase
+        cuando esta tiene documentos. Los borradores vuelven marcados.
+        """
+        from motoshop_api.llm.knowledge_base import local_index, section_payload
+        from motoshop_api.llm.lexical import rrf
         from motoshop_api.llm.retrieval import get_hybrid_retriever
 
-        return get_hybrid_retriever().search(self.tenant, query, max(1, min(limit, 20)))
+        limit = max(1, min(int(limit), 20))
+        items: dict[str, dict] = {}
+        local_ids: list[str] = []
+        try:
+            for section, score in local_index(self.tenant).search(query, limit=limit):
+                key = f"{section.source}#{section.heading}"
+                items[key] = section_payload(section, score)
+                local_ids.append(key)
+            local_status = "ok" if local_ids else "vacia"
+        except Exception:  # noqa: BLE001 - la búsqueda remota sigue sirviendo
+            logger.warning("knowledge_local_failed tenant=%s", self.tenant, exc_info=True)
+            local_status = "fallo"
+        remote = get_hybrid_retriever().search(self.tenant, query, limit)
+        remote_ids: list[str] = []
+        for row in remote.get("results") or []:
+            key = f"{row.get('source')}#{row.get('section')}"
+            items.setdefault(key, {
+                "fuente": row.get("source"),
+                "seccion": row.get("section"),
+                "contenido": row.get("content"),
+            })
+            remote_ids.append(key)
+        results = [items[key] for key, _ in rrf([local_ids, remote_ids])[:limit]]
+        if results:
+            status = "ok"
+        elif local_status == "fallo" and remote.get("status") == "unavailable":
+            status = "unavailable"
+        else:
+            status = "empty"
+        return {
+            "results": results,
+            "sources": [
+                {"source": item.get("fuente"), "section": item.get("seccion")}
+                for item in results
+            ],
+            "status": status,
+            "fuentes": {"local": local_status, **(remote.get("fuentes") or {})},
+        }
+
+    # ── Asistente v3: consulta SQL de solo lectura (interruptor sql_lectura) ──
+
+    def enable_extra_tools(self, names, allowed_domains=None) -> None:
+        """Habilita tools v3 que no están en tenants.yaml (sql_lectura, conocimiento)."""
+        from motoshop_api.auth.module_access import assistant_tool_allowed
+
+        for name in names:
+            if allowed_domains is not None and not assistant_tool_allowed(name, allowed_domains):
+                continue
+            self._allowed_tools = set(self._allowed_tools) | {name}
+
+    def describir_tablas_sql(self, tablas: list[str] | None = None) -> dict:
+        """Tablas silver_/gold_ consultables con consultar_datos_sql y sus columnas."""
+        from motoshop_api.llm.sql_readonly import allowed_tables
+
+        tables = allowed_tables(self._con)
+        if tablas:
+            wanted = {str(t).lower() for t in tablas}
+            tables = {k: v for k, v in tables.items() if k.lower() in wanted}
+        return {
+            "tablas": [{"tabla": k, "columnas": v} for k, v in sorted(tables.items())],
+            "total": len(tables),
+        }
+
+    def consultar_datos_sql(self, sql: str, motivo: str = "") -> dict:
+        """SELECT de solo lectura validado; ver motoshop_api/llm/sql_readonly.py."""
+        from motoshop_api.llm.sql_readonly import SQLRejected, run_readonly_sql
+
+        try:
+            result = run_readonly_sql(self._con, sql)
+        except SQLRejected as exc:
+            logger.info("sql_lectura_rechazada tenant=%s motivo=%s", self.tenant, exc)
+            return {"error": str(exc), "status": "rechazada"}
+        logger.info(
+            "sql_lectura tenant=%s filas=%s motivo=%s",
+            self.tenant, result["total_filas"], str(motivo)[:120],
+        )
+        return result
 
     # Ventanas de análisis soportadas. 'custom' exige date_from explícito.
     _PERIOD_DAYS = {

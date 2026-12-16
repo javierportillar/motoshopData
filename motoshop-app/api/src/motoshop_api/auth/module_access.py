@@ -61,6 +61,13 @@ ASSISTANT_TOOL_DOMAINS: dict[str, frozenset[str]] = {
     "get_cash_closure": frozenset({"sales"}),
     "get_expiry_alerts": frozenset({"expiry"}),
     "get_inventario_overview": frozenset({"inventory"}),
+    "get_listado_productos": frozenset({"inventory"}),
+    "get_proveedores_resumen": frozenset({"purchases"}),
+    "get_clientes_recurrentes": frozenset({"sales"}),
+    "get_estado_pipeline": frozenset(ASSISTANT_DOMAIN_MODULES),
+    # Asistente v3 (solo con el interruptor sql_lectura).
+    "consultar_datos_sql": frozenset({"analyses"}),
+    "describir_tablas_sql": frozenset({"analyses"}),
 }
 
 ASSISTANT_TOOLS_REQUIRE_ALL_DOMAINS = frozenset({
@@ -219,6 +226,7 @@ ROUTE_MODULES: dict[RouteKey, tuple[str, ...]] = {
     ),
     ("POST", "/api/llm/chat/conversations"): ("chat-ia",),
     ("PATCH", "/api/llm/chat/conversations/{conversation_id}"): ("chat-ia",),
+    ("POST", "/api/llm/chat/answers/{answer_id}/feedback"): ("chat-ia",),
     # Dedicated analysis surfaces
     **_routes("cohortes", "/api/metrics/cohortes", "/api/metrics/cohortes-detail"),
     **_routes(
