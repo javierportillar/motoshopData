@@ -155,6 +155,9 @@ class Settings(BaseSettings):
     zen_model: str = Field(default="Qwen/Qwen2.5-72B-Instruct")
     zen_max_tokens: int = Field(default=8000)
     llm_timeout: int = Field(default=60, ge=1, le=120)
+    # Asistente v3 (interruptor modelo_analisis): modelo para preguntas de
+    # causa, recomendación o compuestas. Vacío = siempre go_model.
+    assistant_analysis_model: str = Field(default="")
 
     @field_validator("jwt_secret")
     @classmethod

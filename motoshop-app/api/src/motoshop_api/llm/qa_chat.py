@@ -30,6 +30,7 @@ from motoshop_api.llm.client import (
 )
 from motoshop_api.llm.contracts import AssistantEnvelope, Attachment, Freshness, SourceEvidence
 from motoshop_api.llm.export_queries import is_bare_file_request, parse_dataset_export
+from motoshop_api.llm.features import ASSISTANT_VERSION, ordered, resolve_features, tools_version
 from motoshop_api.llm.inventory_queries import parse_replenishment_request
 from motoshop_api.llm.purchase_queries import (
     parse_purchase_period_request,
@@ -48,6 +49,7 @@ from motoshop_api.llm.registry import (
     visible_markdown_text,
 )
 from motoshop_api.llm.sales_queries import parse_sales_product_ranking_request
+from motoshop_api.llm.v3_context import V3Context, build_v3_context
 from motoshop_api.tenants import get_tenant_config
 
 logger = logging.getLogger(__name__)
@@ -1167,7 +1169,7 @@ def _persisted_envelope(
 
 def get_qa_chat(
     tenant: str = "motoshop", user_id: str = "anonymous", repository=None,
-    tenant_context: TenantContext | None = None,
+    tenant_context: TenantContext | None = None, features=None,
 ):
     from motoshop_api.llm.client import get_llm_client
     from motoshop_api.llm.conversations.repository import get_conversation_repository
@@ -1193,6 +1195,8 @@ def get_qa_chat(
                 )
             ]
     executor = ToolExecutor(tenant=tenant, user_id=user_id, tenant_context=tenant_context)
+    features = resolve_features(tenant, features)
+    tool_defs = _with_v3_tools(tool_defs, executor, features, tenant_context)
     return QAChat(
         get_llm_client(),
         _conversation_mgr,
@@ -1202,7 +1206,37 @@ def get_qa_chat(
         user_id=user_id,
         repository=repository or get_conversation_repository(),
         tenant_context=tenant_context,
+        features=features,
     )
+
+
+def _with_v3_tools(tool_defs, executor, features, tenant_context=None):
+    """Suma las tools que solo existen con un interruptor v3 encendido."""
+    from motoshop_api.llm.sql_readonly import SQL_TOOL_DEFINITIONS
+    from motoshop_api.llm.tools import TOOL_DEFINITIONS
+
+    if tenant_context is not None and not tenant_context.assistant_enabled:
+        return tool_defs
+    extra: list[dict] = []
+    if "conocimiento" in features:
+        extra += [d for d in TOOL_DEFINITIONS if d["function"]["name"] == "search_business_knowledge"]
+    if "sql_lectura" in features:
+        extra += SQL_TOOL_DEFINITIONS
+    present = {d["function"]["name"] for d in tool_defs}
+    extra = [d for d in extra if d["function"]["name"] not in present]
+    if tenant_context is not None:
+        from motoshop_api.auth.module_access import assistant_tool_allowed
+
+        extra = [
+            d for d in extra
+            if assistant_tool_allowed(d["function"]["name"], tenant_context.allowed_domains)
+        ]
+    if extra and hasattr(executor, "enable_extra_tools"):
+        executor.enable_extra_tools(
+            [d["function"]["name"] for d in extra],
+            tenant_context.allowed_domains if tenant_context is not None else None,
+        )
+    return list(tool_defs) + extra
 
 
 class QAChat:
@@ -1217,9 +1251,14 @@ class QAChat:
         user_id: str = "anonymous",
         repository=None,
         tenant_context: TenantContext | None = None,
+        features=None,
     ):
         from motoshop_api.llm.conversations.repository import get_conversation_repository
 
+        # Interruptores v3; None = los de tenants.yaml / ASSISTANT_V3 (por defecto ninguno).
+        self.features = resolve_features(tenant_id, features)
+        with suppress(Exception):
+            tool_executor.features = self.features
         self.llm = llm_client
         self.cm = conversation_mgr
         self.executor = tool_executor
@@ -1228,6 +1267,16 @@ class QAChat:
         self.user_id = user_id
         self.tenant_context = tenant_context
         self.repository = repository or get_conversation_repository()
+
+    def _version_fields(self, prompt_version: str, offered_tools: list[dict]) -> dict:
+        """Qué versión respondió: código, prompt base, contrato de tools e interruptores."""
+        return {
+            "assistant_version": ASSISTANT_VERSION,
+            "prompt_version": prompt_version,
+            "tools_version": tools_version(self.tool_defs),
+            "tools_ofrecidas": len(offered_tools),
+            "features": ordered(self.features),
+        }
 
     def _conversation(self, conversation_id: str | None) -> tuple[str, dict, list[dict]]:
         if conversation_id:
@@ -1351,9 +1400,10 @@ class QAChat:
         latency_ms = int((time.monotonic() - started) * 1000)
         trace = {
             "kind": "agent_trace",
-            "version": 1,
+            "version": 2,
             "answer_id": answer_id,
             "ruta": "archivo_turno_anterior",
+            **self._version_fields("", []),
             "tools": [
                 {"name": name, "args": trace_args(args), "status": result.get("status")}
                 for name, args, result in results
@@ -1695,9 +1745,11 @@ class QAChat:
                 self.cm.add_turn(key, message, answer)
                 direct_trace = {
                     "kind": "agent_trace",
-                    "version": 1,
+                    "version": 2,
                     "answer_id": answer_id,
                     "ruta": "router",
+                    **self._version_fields("", []),
+                    "modelo": f"deterministic-{direct_tool_name}",
                     "tools": [{
                         "name": direct_tool_name,
                         "args": trace_args(direct_tool_args),
@@ -1748,6 +1800,35 @@ class QAChat:
             sales_cutoff=sales_cutoff,
             available_tools=enabled_tool_names,
         )
+        base_prompt_version = hashlib.sha256(
+            system_prompt.split("Contexto de datos", 1)[0].encode("utf-8")
+        ).hexdigest()[:12]
+        try:
+            v3 = build_v3_context(
+                message, [row for row in (history or []) if isinstance(row, dict)],
+                self.tool_defs, tenant_id=self.tenant_id, features=self.features,
+            )
+        except Exception as exc:  # noqa: BLE001 - un fallo de v3 nunca tumba el turno
+            logger.warning(
+                "assistant_v3_context_failed tenant=%s error_type=%s",
+                self.tenant_id, type(exc).__name__,
+            )
+            v3 = V3Context(
+                features=frozenset(), tools=list(self.tool_defs),
+                trace={"error": type(exc).__name__, "respaldo": "v2"},
+            )
+        offered_tools = v3.tools
+        if len(offered_tools) < len(self.tool_defs):
+            # Las reglas que nombran tools no ofrecidas sobran en este turno.
+            system_prompt = build_qa_system(
+                self.tenant_id,
+                latest_date=latest_date,
+                purchase_cutoff=purchase_cutoff,
+                sales_cutoff=sales_cutoff,
+                available_tools={d["function"]["name"] for d in offered_tools},
+            )
+        if v3.prompt_extra:
+            system_prompt = f"{system_prompt}\n\n{v3.prompt_extra}"
         messages = [{"role": "system", "content": system_prompt}]
         history_source = history[-30:] if history else (session.get("messages", [])[-30:])
         assistant_indices = [
@@ -1811,12 +1892,16 @@ class QAChat:
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):
                 llm_kwargs["deadline"] = deadline
+            if v3.model and ("model" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )):
+                llm_kwargs["model"] = v3.model
         try:
             for iteration in range(MAX_TOOL_ITERATIONS):
                 if time.monotonic() >= deadline:
                     raise TransientLLMError("LLM request deadline exceeded")
                 # En la última iteración, si ya se ejecutaron tools, forzar síntesis pasando tools=[]
-                current_tools = [] if (iteration == MAX_TOOL_ITERATIONS - 1 and tool_calls_used) else self.tool_defs
+                current_tools = [] if (iteration == MAX_TOOL_ITERATIONS - 1 and tool_calls_used) else offered_tools
                 llm_started = time.monotonic()
                 result = self.llm.complete_with_tools(
                     messages, current_tools, **llm_kwargs
@@ -2056,12 +2141,15 @@ class QAChat:
             )
         trace = {
             "kind": "agent_trace",
-            "version": 1,
+            "version": 2,
             "answer_id": answer_id,
             "ruta": "llm",
             "prompt_hash": hashlib.sha256(
                 system_prompt.split("Contexto de datos", 1)[0].encode("utf-8")
             ).hexdigest()[:12],
+            **self._version_fields(base_prompt_version, offered_tools),
+            "modelo": result.get("model"),
+            "v3": v3.trace,
             "llm": trace_llm,
             "llm_calls": len(trace_llm),
             "tools": trace_tools,

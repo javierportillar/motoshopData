@@ -22,6 +22,9 @@ class TenantAgent(BaseModel):
     currency: str = "COP"
     enabled_tools: list[str] = Field(default_factory=list)
     knowledge_namespace: str = ""
+    # Mejoras del asistente v3 encendidas para este negocio: lista de nombres
+    # de motoshop_api.llm.features, "all" o vacío (v2). ASSISTANT_V3 manda.
+    v3: list[str] | str | bool | None = None
 
 
 class TenantErpConfig(BaseModel):
