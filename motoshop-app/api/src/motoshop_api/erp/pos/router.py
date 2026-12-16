@@ -43,7 +43,7 @@ from sqlalchemy import bindparam
 
 from motoshop_api.app_writes.repo import get_audit_repo
 from motoshop_api.auth.deps import get_current_user
-from motoshop_api.auth.users import User, cashier_label, get_user_by_username
+from motoshop_api.auth.users import User, cashier_label, get_all_users, get_user_by_username
 from motoshop_api.erp.engine import ErpSaveFailed
 from motoshop_api.erp.guards import PeriodLockedError, require_erp_tenant, require_erp_write
 from motoshop_api.erp.invoicing.repo import (
@@ -345,10 +345,41 @@ def _tercero_de_sghermes(terceros: Any, nit: str) -> dict | None:
     return None
 
 
-def _cajero_de_sghermes(terceros: Any, nit: str) -> dict | None:
-    """El tercero ``nit`` si puede ser cajero en este negocio, si no ``None``."""
-    vista = _tercero_de_sghermes(terceros, nit)
-    return vista if vista is not None and _puede_ser_cajero(vista) else None
+def _usuario_del_negocio(usuario: User, tenant_id: str) -> bool:
+    """¿El usuario entra a este negocio? (YAML heredado sin lista: a todos)."""
+    if usuario.source == "legacy" and not usuario.tenants_allowed:
+        return True
+    return tenant_id in usuario.tenants_allowed
+
+
+def _usuarios_con_nit(tenant_id: str) -> dict[str, User]:
+    """Usuarios activos de la app con NIT de SgHermes en este negocio, por NIT."""
+    por_nit: dict[str, User] = {}
+    for usuario in sorted(get_all_users().values(), key=lambda u: u.username):
+        nit = usuario.hermes_nit(tenant_id)
+        if not nit or nit in por_nit or not usuario.active:
+            continue
+        if _usuario_del_negocio(usuario, tenant_id):
+            por_nit[nit] = usuario
+    return por_nit
+
+
+def _ve_usuarios_de_la_app(user: User) -> bool:
+    """Sólo el admin elige entre los usuarios de la app (pedido del 2026-12-16).
+
+    Los demás roles eligen sólo entre los vendedores de SgHermes: la lista de
+    usuarios es de la administración de usuarios, que es del admin.
+    """
+    return user.role == "admin"
+
+
+def _nombre_del_cajero(nit: str, nombre_sghermes: str | None, usuarios: dict[str, User]) -> str:
+    """Cómo se ve un cajero: con el nombre de su usuario de la app si tiene uno
+    con ese NIT (el mismo que sale cuando él vende), si no como en SgHermes."""
+    usuario = usuarios.get(nit)
+    if usuario is not None:
+        return _cashier_label(usuario.username)
+    return _nombre_visible(nombre_sghermes)
 
 
 def _resolve_pos_seller(
@@ -367,14 +398,23 @@ def _resolve_pos_seller(
     rejects the sale; the others keep the company as the seller.
 
     ``cajero_nit`` is the cashier picked in the POS (2026-12-16): any active
-    SgHermes seller or employee of the business. All three columns then carry
-    that person; the signed-in user stays in ``app_doc_journal.actor``.
+    SgHermes seller or employee of the business and, for an admin, also any
+    app user with a SgHermes NIT here. All three columns then carry that
+    person; the signed-in user stays in ``app_doc_journal.actor``.
     """
     linked = user.hermes_nit(tenant.id)
     elegido = str(cajero_nit or "").strip()
     if elegido and elegido != linked:
-        vista = _cajero_de_sghermes(terceros, elegido)
-        if vista is None:
+        vista = _tercero_de_sghermes(terceros, elegido)
+        permitido = (
+            vista is not None
+            and bool(vista.get("activo"))
+            and (
+                _puede_ser_cajero(vista)
+                or (_ve_usuarios_de_la_app(user) and elegido in _usuarios_con_nit(tenant.id))
+            )
+        )
+        if vista is None or not permitido:
             mensaje = (
                 f"El cajero elegido (NIT {elegido}) no es vendedor ni empleado activo "
                 f"en SgHermes de {tenant.nombre}. Elige otro cajero en la caja."
@@ -499,7 +539,7 @@ def create_pos_sale(
         "cajero": {
             "nit": seller.nitvend,
             "nombre": (
-                _nombre_visible(seller.venfven)
+                _nombre_del_cajero(seller.nitvend, seller.venfven, _usuarios_con_nit(tenant.id))
                 if seller.elegido
                 else _cashier_label(user.username)
             ),
@@ -517,8 +557,12 @@ def list_pos_cajeros(
     """Quién puede ser cajero de una venta en la caja de este negocio.
 
     Son los vendedores y empleados activos de SgHermes (``venter``/``empter``),
-    como en el escritorio, donde cada factura elige su vendedor. ``propio`` es
-    el NIT vinculado al usuario con sesión: el cajero cuando no se elige otro.
+    como en el escritorio, donde cada factura elige su vendedor
+    (``origen = "sghermes"``). El admin ve además, aparte, los usuarios de la
+    app con NIT de SgHermes en este negocio (``origen = "app"``, con su
+    ``usuario``); quien está en los dos aparece una vez, como usuario. Un
+    cajero con usuario se ve con el nombre de ese usuario. ``propio`` es el
+    NIT vinculado al usuario con sesión: el cajero cuando no se elige otro.
     Lo lee la PC del negocio; sin su MySQL responde 503 y la caja no ofrece
     cambiar de cajero.
     """
@@ -536,17 +580,26 @@ def list_pos_cajeros(
             },
         )
     propio = user.hermes_nit(tenant.id)
+    usuarios = _usuarios_con_nit(tenant.id)
+    con_usuarios = _ve_usuarios_de_la_app(user)
     try:
-        vistas = [
-            v for v in terceros.sellers(search="", limit=SELLERS_MAX_LIMIT)
-            if _puede_ser_cajero(v)
-        ]
-        if propio and not any(v.get("nitter") == propio for v in vistas):
-            # El NIT vinculado al usuario sirve aunque SgHermes no lo marque
-            # como vendedor ni empleado: es con el que ya factura.
-            vista_propia = _tercero_de_sghermes(terceros, propio)
-            if vista_propia is not None and vista_propia.get("activo"):
-                vistas.append(vista_propia)
+        vistas: dict[str, dict] = {}
+        for vista in terceros.sellers(search="", limit=SELLERS_MAX_LIMIT):
+            nit = str(vista.get("nitter") or "").strip()
+            if nit and _puede_ser_cajero(vista):
+                vistas[nit] = vista
+        # Sirven aunque SgHermes no los marque como vendedor ni empleado: el
+        # NIT del usuario con sesión (es con el que ya factura) y, para el
+        # admin, los NIT de los usuarios de la app.
+        faltan = [propio] if propio else []
+        if con_usuarios:
+            faltan += list(usuarios)
+        for nit in dict.fromkeys(faltan):
+            if nit in vistas:
+                continue
+            vista = _tercero_de_sghermes(terceros, nit)
+            if vista is not None and vista.get("activo"):
+                vistas[nit] = vista
     except DBAPIError as exc:
         logger.warning(
             "pos.cajeros_no_disponibles tenant=%s error=%s", tenant.id, type(exc).__name__
@@ -559,14 +612,24 @@ def list_pos_cajeros(
                 "retryable": True,
             },
         ) from exc
-    cajeros = sorted(
-        (
-            {"nit": str(v.get("nitter") or "").strip(), "nombre": _nombre_visible(v.get("nombre"))}
-            for v in vistas
-        ),
-        key=lambda c: c["nombre"],
-    )
-    return {"cajeros": [c for c in cajeros if c["nit"]], "propio": propio or None}
+    cajeros: list[dict] = []
+    for nit, vista in vistas.items():
+        if con_usuarios and nit in usuarios:
+            cajeros.append({
+                "nit": nit,
+                "nombre": _cashier_label(usuarios[nit].username),
+                "origen": "app",
+                "usuario": usuarios[nit].username,
+            })
+        else:
+            cajeros.append({
+                "nit": nit,
+                "nombre": _nombre_del_cajero(nit, vista.get("nombre"), usuarios),
+                "origen": "sghermes",
+            })
+    # Primero los usuarios de la app (sólo el admin los tiene), cada grupo por nombre.
+    cajeros.sort(key=lambda c: (c["origen"] != "app", c["nombre"]))
+    return {"cajeros": cajeros, "propio": propio or None}
 
 
 def _reservar_venta_abierta(
@@ -714,7 +777,8 @@ def _cajero_de_la_venta(doc: dict, tenant_id: str) -> tuple[str, str | None]:
     El journal guarda el login que registró la venta. Cuando la caja eligió
     otro cajero, ese cajero es el vendedor y el operador de la factura
     (``nitvend`` = ``codemp``) y su NIT no es el vinculado a ese login: el
-    cajero es entonces ``venfven`` y el login queda como quien la registró.
+    cajero es entonces ``venfven`` (o el nombre de su usuario de la app, como
+    en la tirilla) y el login queda como quien la registró.
     """
     etiqueta = _cashier_label(doc.get("actor"))
     if doc.get("journal_id") is None:
@@ -726,7 +790,7 @@ def _cajero_de_la_venta(doc: dict, tenant_id: str) -> tuple[str, str | None]:
     usuario = get_user_by_username(str(doc.get("actor") or "").strip())
     if usuario is not None and usuario.hermes_nit(tenant_id) == nit:
         return etiqueta, None
-    return nombre, etiqueta
+    return _nombre_del_cajero(nit, nombre, _usuarios_con_nit(tenant_id)), etiqueta
 
 
 def _ventas_en_vivo(fecha: datetime.date, limit: int, tenant: Tenant) -> dict:
