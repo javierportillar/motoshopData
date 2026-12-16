@@ -152,7 +152,9 @@ de la primera ola):
    calificación.
 2. **Primera ola:** `seleccion_tools,seguimientos`. El A/B en vivo dio la
    misma calidad con la mitad de tokens; se puede encender en un negocio a la
-   vez mirando tiempo de respuesta y 👎.
+   vez mirando tiempo de respuesta y 👎. La v4
+   (`asistente-v4-2026-12-16.md`) agrega a esta ola `reintento_modelo`,
+   `respaldo_datos` y `familias_tools`.
 3. **Esperar:** `definiciones` (se agrega en demasiadas preguntas; falta
    medir su precisión), `ejemplos` en el prompt, `planificador` (marca como
    causales preguntas como «¿qué pasó con la factura 3321?»),
