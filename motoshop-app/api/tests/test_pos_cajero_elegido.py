@@ -99,10 +99,12 @@ def _estado():
     _users_cache.clear()
 
 
-def _client(*, modulos: list[str] | None = None, enlace: str | None = None):
+def _client(
+    *, modulos: list[str] | None = None, enlace: str | None = None, rol: str = "vendedor"
+):
     store = FakeInvoiceStore()
     # El motor valida el vendedor contra su propio maestro.
-    for nit in ("59678982", "87940622"):
+    for nit in ("59678982", "87940622", "12345678"):
         store.sellers[nit] = {
             "nitter": nit, "nomcom": _TERCEROS[nit]["nomcom"], "inater": "NO",
         }
@@ -122,7 +124,7 @@ def _client(*, modulos: list[str] | None = None, enlace: str | None = None):
         display_name="CAJA PRINCIPAL",
         hashed_password="x",
         email="caja@test.com",
-        role="vendedor",
+        role=rol,
         tenants_allowed=["motoshop"],
         allowed_modules=["erp-invoicing"] if modulos is None else modulos,
         source="supabase",
@@ -130,7 +132,7 @@ def _client(*, modulos: list[str] | None = None, enlace: str | None = None):
     )
     _users_cache["caja"] = user
     app.dependency_overrides[get_current_user] = lambda: user
-    token = create_access_token("caja", "vendedor", ["motoshop"])
+    token = create_access_token("caja", rol, ["motoshop"])
     headers = {
         "Authorization": f"Bearer {token}",
         "X-Tenant": "motoshop",
@@ -142,19 +144,34 @@ def _client(*, modulos: list[str] | None = None, enlace: str | None = None):
 # ─── la lista de cajeros ─────────────────────────────────────────
 
 
+def _usuario_app(
+    username: str,
+    nombre: str,
+    nit: str,
+    *,
+    negocios: list[str] | None = None,
+    activo: bool = True,
+) -> None:
+    """Un usuario de la app con NIT de SgHermes en MotoShop."""
+    _users_cache[username] = User(
+        username=username, display_name=nombre, hashed_password="x",
+        email=f"{username}@test.com", role="vendedor",
+        tenants_allowed=["motoshop"] if negocios is None else negocios,
+        source="supabase", active=activo, hermes_nits={"motoshop": nit},
+    )
+
+
 def test_lista_vendedores_y_empleados_activos_de_sghermes():
-    client, _store, _journal = _client(enlace="1116274616")
+    client, _store, _journal = _client()
     resp = client.get("/api/pos/cajeros")
 
     assert resp.status_code == 200, resp.text
-    data = resp.json()
-    assert data["propio"] == "1116274616"
     # Activos y vendedores o empleados; sin el retirado ni el cliente.
     # Los nombres sin los espacios dobles de nomcom, en orden alfabético.
-    assert data["cajeros"] == [
-        {"nit": "87940622", "nombre": "HAROL CAICEDO"},
-        {"nit": "1116274616", "nombre": "KAROL NATALIA BURGOS BUSTOS"},
-        {"nit": "59678982", "nombre": "PAOLA ANDREA OTEGA E"},
+    assert resp.json()["cajeros"] == [
+        {"nit": "87940622", "nombre": "HAROL CAICEDO", "origen": "sghermes"},
+        {"nit": "1116274616", "nombre": "KAROL NATALIA BURGOS BUSTOS", "origen": "sghermes"},
+        {"nit": "59678982", "nombre": "PAOLA ANDREA OTEGA E", "origen": "sghermes"},
     ]
 
 
@@ -163,7 +180,47 @@ def test_el_nit_vinculado_al_usuario_siempre_esta_en_la_lista():
     data = client.get("/api/pos/cajeros").json()
 
     assert data["propio"] == "12345678"
-    assert {"nit": "12345678", "nombre": "SOCIA SIN MARCA"} in data["cajeros"]
+    # Con el nombre de su usuario, como sale en la tirilla cuando él vende.
+    assert {"nit": "12345678", "nombre": "CAJA PRINCIPAL", "origen": "sghermes"} in data["cajeros"]
+
+
+def test_el_admin_ve_aparte_los_usuarios_de_la_app():
+    """Pedido del 2026-12-16: «que pueda ver desplegada ambas como admin»."""
+    _usuario_app("karol", "KAROL BURGOS", "1116274616")  # está en las dos listas
+    _usuario_app("socia", "SOCIA", "12345678")  # SgHermes no la marca como personal
+    _usuario_app("retirada", "PAOLA (RETIRADA)", "59678982", activo=False)
+    _usuario_app("otra", "DE MASVITAL", "87940622", negocios=["masvital"])
+    client, _store, _journal = _client(rol="admin")
+    data = client.get("/api/pos/cajeros").json()
+
+    # Primero los usuarios de la app; quien está en las dos, una vez y como usuario.
+    assert data["cajeros"] == [
+        {"nit": "1116274616", "nombre": "KAROL BURGOS", "origen": "app", "usuario": "karol"},
+        {"nit": "12345678", "nombre": "SOCIA", "origen": "app", "usuario": "socia"},
+        {"nit": "87940622", "nombre": "HAROL CAICEDO", "origen": "sghermes"},
+        {"nit": "59678982", "nombre": "PAOLA ANDREA OTEGA E", "origen": "sghermes"},
+    ]
+
+
+def test_el_vendedor_ve_solo_los_de_sghermes():
+    """«Si es vendedor solo los de sghermes»: sin los usuarios que no son personal."""
+    _usuario_app("karol", "KAROL BURGOS", "1116274616")
+    _usuario_app("socia", "SOCIA", "12345678")
+    client, _store, _journal = _client()
+    data = client.get("/api/pos/cajeros").json()
+
+    assert [c["nit"] for c in data["cajeros"]] == ["87940622", "1116274616", "59678982"]
+    assert {c["origen"] for c in data["cajeros"]} == {"sghermes"}
+    # Karol está en SgHermes y tiene usuario: se ve con el nombre de su usuario.
+    assert data["cajeros"][1]["nombre"] == "KAROL BURGOS"
+
+
+def test_un_usuario_inactivo_en_sghermes_no_sale_ni_para_el_admin():
+    _usuario_app("retirado", "RETIRADO", "55555555")
+    client, _store, _journal = _client(rol="admin")
+    nits = [c["nit"] for c in client.get("/api/pos/cajeros").json()["cajeros"]]
+
+    assert "55555555" not in nits
 
 
 def test_sin_vinculo_propio_es_nulo():
@@ -215,6 +272,29 @@ def test_un_empleado_que_no_es_vendedor_tambien_puede_ser_cajero():
 
     assert resp.status_code == 201, resp.text
     assert store.facventas[0]["nitvend"] == "87940622"
+
+
+def test_el_admin_factura_con_un_usuario_de_la_app_que_no_es_personal():
+    _usuario_app("socia", "SOCIA", "12345678")
+    client, store, journal = _client(rol="admin")
+    resp = client.post("/api/pos/sales", json={**_BODY, "cajero_nit": "12345678"})
+
+    assert resp.status_code == 201, resp.text
+    assert store.facventas[0]["nitvend"] == "12345678"
+    assert store.facventas[0]["venfven"] == "SOCIA SIN MARCA"
+    assert journal.entries[-1]["actor"] == "caja"
+    # La tirilla con el nombre de su usuario, como cuando ella misma vende.
+    assert resp.json()["cajero"] == {"nit": "12345678", "nombre": "SOCIA", "elegido": True}
+
+
+def test_el_vendedor_no_factura_con_un_usuario_que_no_es_personal():
+    _usuario_app("socia", "SOCIA", "12345678")
+    client, store, _journal = _client()
+    resp = client.post("/api/pos/sales", json={**_BODY, "cajero_nit": "12345678"})
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["code"] == "pos_cajero_invalido"
+    assert store.facventas == []
 
 
 def test_con_vendedor_obligatorio_un_usuario_sin_nit_vende_eligiendo_cajero():
@@ -338,3 +418,17 @@ def test_el_listado_muestra_el_cajero_elegido_y_quien_registro(engine):
     assert (por_numero["12"]["cajero"], por_numero["12"]["registro"]) == ("ADMIN SIN NIT", None)
     assert por_numero["13"]["origen"] == "SgHermes"
     assert por_numero["13"]["registro"] is None
+
+
+def test_el_listado_nombra_al_cajero_con_su_usuario_si_tiene(engine):
+    """El mismo nombre que imprimió la tirilla."""
+    _usuario_app("paola", "PAOLA OTEGA", "59678982")
+    client, _store, _journal = _client(modulos=["erp-invoicing", "pos"], enlace="1116274616")
+    por_numero = {
+        v["numfven"]: v for v in client.get("/api/pos/sales?fecha=2026-12-16").json()["ventas"]
+    }
+
+    assert (por_numero["10"]["cajero"], por_numero["10"]["registro"]) == (
+        "PAOLA OTEGA",
+        "CAJA PRINCIPAL",
+    )
