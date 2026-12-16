@@ -98,6 +98,23 @@ COMPANIONS: dict[str, tuple[str, ...]] = {
     "consultar_datos_sql": ("describir_tablas_sql",),
 }
 
+# Asistente v4 (`familias_tools`): herramientas que se usan en cadena. Si una de
+# las mejores de la selección es de una familia, se ofrece la familia entera:
+# «Hice una compra a SUBLIME, ¿se vendió?» necesita buscar las compras del
+# proveedor aunque nada en la pregunta diga que SUBLIME es un proveedor.
+FAMILIES: dict[str, tuple[str, ...]] = {
+    "compras": (
+        "get_compras_periodo", "buscar_compras_por_proveedor", "get_detalle_compra",
+        "analizar_compras_periodo", "get_productos_comportamiento",
+    ),
+    "proveedores": ("get_proveedores_resumen", "buscar_compras_por_proveedor"),
+    "ventas": ("get_kpis_today", "get_kpis_month", "compare_periods"),
+    "productos": ("search_products", "get_producto_detalle", "get_listado_productos"),
+    "clientes": ("get_top_clientes", "get_clientes_recurrentes", "get_cohortes_clientes"),
+}
+FAMILY_TOP = 4
+MAX_TOOLS_WITH_FAMILIES = 18
+
 
 @dataclass
 class Selection:
@@ -143,6 +160,7 @@ def select_tools(
     history_tools: Iterable[str] = (),
     plan_tools: Iterable[str] = (),
     exclude_example_ids: Iterable[str] = (),
+    families: bool = False,
 ) -> Selection:
     by_name = {d["function"]["name"]: d for d in tool_defs}
     if len(by_name) <= k + len(CORE_TOOLS):
@@ -183,11 +201,17 @@ def select_tools(
         add(name)
     for name in [*fused[:k], *plan_tools, *history_tools]:
         add(name)
+    if families:
+        leaders = [*fused[:FAMILY_TOP], *plan_tools, *history_tools]
+        for members in FAMILIES.values():
+            if any(name in members for name in leaders):
+                for member in members:
+                    add(member, depth=1)
     for name in [*fused[k:], *GENERAL_TOOLS]:
         if len(chosen) >= MIN_TOOLS:
             break
         add(name, depth=1)
-    chosen = chosen[:MAX_TOOLS]
+    chosen = chosen[:MAX_TOOLS_WITH_FAMILIES if families else MAX_TOOLS]
     # Mismo orden que TOOL_DEFINITIONS: estable para la caché del proveedor.
     selected = [d for d in tool_defs if d["function"]["name"] in set(chosen)]
     return Selection(selected, "subset", ranked=fused, reason="bm25+ejemplos", top_score=top_score)

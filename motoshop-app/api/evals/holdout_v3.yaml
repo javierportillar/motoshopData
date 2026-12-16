@@ -106,7 +106,8 @@ casos:
   - id: h021
     tenant: motoshop
     q: "mandame en excel el top de productos mas vendidos del mes"
-    acceptable: [generate_report, get_top_skus]
+    # 2026-12-16: el ranking por período también sirve; el archivo lo adjunta el sistema.
+    acceptable: [generate_report, get_top_skus, get_top_productos_periodo]
     tipo: simple
   - id: h022
     tenant: motoshop

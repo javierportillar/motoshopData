@@ -232,6 +232,10 @@ def parse_purchase_period_request(
     text = normalize_query_text(message)
     if AUDIT_TERMS.search(text) or SINGLE_INVOICE.search(text):
         return None
+    # «Cuánto vendimos y cuántas facturas en noviembre» habla de facturas de
+    # venta: sin una palabra de compra no es un listado de compras.
+    if SALES_TERMS.search(text) and not re.search(r"\bcompr\w*\b", text):
+        return None
     has_purchase = bool(re.search(r"\b(?:compras?|facturas?|comprad[oa]s?)\b", text))
     is_summary = has_purchase and SUMMARY_TERMS.search(text) is not None
     has_month = bool(_requested_months(text, parse_cutoff(purchase_cutoff)))

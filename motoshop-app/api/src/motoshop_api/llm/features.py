@@ -33,6 +33,7 @@ SAFE_FEATURES = (
     # v4
     "reintento_modelo",   # reintenta una vez una caída rápida del proveedor antes del respaldo
     "respaldo_datos",     # si el modelo falla tras traer datos, los muestra en vez de fallar
+    "familias_tools",     # con seleccion_tools: ofrece la familia entera de la tool elegida
 )
 # Ejecuta SQL escrito por el modelo: nunca entra con "all", hay que nombrarla.
 EXPLICIT_FEATURES = ("sql_lectura",)
