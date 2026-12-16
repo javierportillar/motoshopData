@@ -790,26 +790,52 @@ def publish_duckdb_snapshot(tmp_path: Path, db_path: Path) -> None:
         # incomplete download must never destroy a working database.
         candidate = _open_connection(tmp_path, key)
         candidate.close()
-        tmp_path.replace(db_path)
+
+        old_slot = _shared_connections.get(key)
+        if old_slot is not None and not old_slot.delete_on_close:
+            # The slot reads the logical file itself (it was opened before any
+            # publication). On Windows that handle blocks the replace below,
+            # and the API kept serving the old file forever (MotoShop's
+            # pipeline history froze on 2026-11-28). Retire it first: it closes
+            # now, or when its last active reader finishes.
+            del _shared_connections[key]
+            _retire_slot_locked(old_slot)
+            old_slot = None
+
+        source = db_path
+        try:
+            tmp_path.replace(db_path)
+        except PermissionError:
+            # A reader still holds the logical file (Windows only). Serve the
+            # new snapshot from a private copy; the logical file catches up on
+            # the next publication.
+            logger.warning(
+                "No se pudo reemplazar %s (archivo en uso); se publica desde una copia", db_path
+            )
+            source = tmp_path
+
         version_path = db_path.with_name(
             f".{db_path.stem}.snapshot-{uuid4().hex}{db_path.suffix}"
         )
         try:
             try:
-                os.link(db_path, version_path)
+                os.link(source, version_path)
             except OSError:
-                shutil.copy2(db_path, version_path)
+                shutil.copy2(source, version_path)
             new_connection = _open_connection(version_path, key)
         except Exception:
             version_path.unlink(missing_ok=True)
             raise
+        if source is tmp_path:
+            tmp_path.unlink(missing_ok=True)
 
-        old_slot = _shared_connections.get(key)
         _shared_connections[key] = _ConnectionSlot(
             logical_key=key,
             physical_path=version_path,
             connection=new_connection,
             delete_on_close=True,
+            # The logical file's mtime, even when it was not replaced: the slot
+            # must not be retired as "changed on disk" by the next query.
             mtime=db_path.stat().st_mtime if db_path.exists() else 0.0,
         )
         if old_slot is not None:
