@@ -1290,31 +1290,7 @@ class DuckDBMetricsRepo:
 
     def _net_sales_headers_cte(self) -> str:
         """SELECT de ventas válidas con el total de notas S16 deducido."""
-        valid_headers = f"({_VALID_SALES_HEADERS_CTE})"
-        if not self._sales_returns_available():
-            return f"""
-                SELECT h.*, CAST(h.total_factura AS DOUBLE) AS total_factura_neta
-                FROM {valid_headers} h
-                WHERE h.cod_clase <> 'S16'
-            """
-        return f"""
-            SELECT h.*,
-                   ROUND(h.total_factura - COALESCE(r.total_devoluciones, 0), 2) AS total_factura_neta
-            FROM {valid_headers} h
-            LEFT JOIN (
-                SELECT num_documento, cod_clase,
-                       SUM(total_nota) AS total_devoluciones
-                FROM (
-                    SELECT DISTINCT num_documento, cod_clase,
-                       nota_num_documento, nota_cod_clase, nota_prefijo, total_nota
-                    FROM silver_fact_ventas_devoluciones
-                ) notas
-                GROUP BY num_documento, cod_clase
-            ) r
-              ON r.num_documento = h.num_documento
-             AND r.cod_clase = h.cod_clase
-            WHERE h.cod_clase <> 'S16'
-        """
+        return net_sales_headers_sql(self._sales_returns_available())
 
     def _live_daily_totals(self, desde: date, hasta: date) -> dict[str, tuple[float, int]] | None:
         if not self._mysql_vivo_para_tenant():
@@ -8017,6 +7993,37 @@ _VALID_SALES_HEADERS_CTE = """
     ) ranked_headers
     WHERE identity_count = 1
 """
+
+
+def net_sales_headers_sql(returns_available: bool) -> str:
+    """Ventas válidas (sin anuladas, sin S16, sin duplicadas) con las notas de
+    devolución restadas: la base del tablero. El asistente usa la misma para que
+    «cuánto vendimos» dé lo mismo en el chat y en el tablero."""
+    valid_headers = f"({_VALID_SALES_HEADERS_CTE})"
+    if not returns_available:
+        return f"""
+                SELECT h.*, CAST(h.total_factura AS DOUBLE) AS total_factura_neta
+                FROM {valid_headers} h
+                WHERE h.cod_clase <> 'S16'
+            """
+    return f"""
+            SELECT h.*,
+                   ROUND(h.total_factura - COALESCE(r.total_devoluciones, 0), 2) AS total_factura_neta
+            FROM {valid_headers} h
+            LEFT JOIN (
+                SELECT num_documento, cod_clase,
+                       SUM(total_nota) AS total_devoluciones
+                FROM (
+                    SELECT DISTINCT num_documento, cod_clase,
+                       nota_num_documento, nota_cod_clase, nota_prefijo, total_nota
+                    FROM silver_fact_ventas_devoluciones
+                ) notas
+                GROUP BY num_documento, cod_clase
+            ) r
+              ON r.num_documento = h.num_documento
+             AND r.cod_clase = h.cod_clase
+            WHERE h.cod_clase <> 'S16'
+        """
 
 
 # Customer identifiers that represent the generic walk-in buyer rather than a

@@ -184,6 +184,15 @@ def run_case(case: dict, duckdb_path: Path, features: str = "none") -> dict[str,
         "tokens_cached": llm.tokens_cached,
         "ms": ms,
         "cifras_sin_respaldo": (trace or {}).get("cifras_sin_respaldo"),
+        # v4: cifras que tampoco salen de una cuenta, revisión de cifras,
+        # respuesta con datos tras falla del modelo y reintentos del proveedor.
+        "cifras_tras_calculo": (trace or {}).get("cifras_sin_respaldo_tras_calculo"),
+        "verificacion": ((trace or {}).get("verificacion_cifras") or {}).get("aceptada"),
+        "respaldo_datos": bool((trace or {}).get("respaldo_datos")),
+        "reintentos": sum(
+            1 for item in (trace or {}).get("llm") or [] if isinstance(item, dict)
+            and item.get("reintentado")
+        ),
         "checks": checks,
         "trayectoria": trajectory,
         "puntaje": round(sum(checks.values()) / len(checks), 3),
@@ -277,6 +286,15 @@ def summarize(results: list[dict]) -> dict[str, Any]:
         "ms_p50": statistics.median(item["ms"] for item in results),
         "ms_max": max(item["ms"] for item in results),
         "cifras_sin_respaldo_promedio": mean("cifras_sin_respaldo"),
+        "cifras_tras_calculo_promedio": mean("cifras_tras_calculo"),
+        "pct_con_cifras_tras_calculo": round(
+            sum(1 for item in results if (item.get("cifras_tras_calculo") or 0) > 0)
+            / len(results), 3),
+        "revisiones_de_cifras": sum(1 for item in results if item.get("verificacion") is not None),
+        "revisiones_aceptadas": sum(1 for item in results if item.get("verificacion") is True),
+        "respuestas_con_datos_tras_falla": sum(
+            1 for item in results if item.get("respaldo_datos")),
+        "reintentos_del_proveedor": sum(item.get("reintentos") or 0 for item in results),
     }
 
 
