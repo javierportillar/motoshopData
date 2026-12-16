@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 610" role="img" aria-labelledby="title desc">
+  <title id="title">Flujo del asistente v4</title>
+  <desc id="desc">La pregunta pasa al asistente, que selecciona herramientas de DuckDB por empresa. El modelo responde con los datos o se muestran los resultados disponibles si falla. La búsqueda documental está deshabilitada en ambos negocios.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0 0L9 4.5L0 9z" fill="#64748b"/></marker>
+  </defs>
+  <style>
+    text{font-family:Segoe UI,Arial,sans-serif;fill:#172033;text-anchor:middle}
+    .title{font-size:30px;font-weight:700}.head{font-size:21px;font-weight:700}.body{font-size:17px;fill:#39465a}
+    .card{stroke-width:2.5}.edge{fill:none;stroke:#64748b;stroke-width:3;marker-end:url(#arrow)}
+    .optional{stroke-dasharray:7 5}
+  </style>
+  <rect width="840" height="610" rx="26" fill="#f8fafc"/>
+  <text class="title" x="420" y="40">Asistente v4</text>
+  <rect class="card" x="245" y="60" width="350" height="64" rx="14" fill="#e2e8f0" stroke="#475569"/>
+  <text class="head" x="420" y="88">Pregunta del usuario</text>
+  <text class="body" x="420" y="110">empresa autorizada</text>
+  <path class="edge" d="M420 124V151"/>
+  <rect class="card" x="205" y="155" width="430" height="72" rx="14" fill="#dbeafe" stroke="#2563eb"/>
+  <text class="head" x="420" y="185">Asistente y enrutador</text>
+  <text class="body" x="420" y="211">seguimiento y selección de herramientas</text>
+  <path class="edge" d="M330 227V251H205V276"/>
+  <path class="edge optional" d="M510 227V251H635V276"/>
+  <rect class="card" x="30" y="280" width="350" height="95" rx="14" fill="#ccfbf1" stroke="#0f766e"/>
+  <text class="head" x="205" y="311">Datos del negocio</text>
+  <text class="body" x="205" y="338">herramientas y DuckDB</text>
+  <text class="body" x="205" y="360">cifras y listados por empresa</text>
+  <rect class="card optional" x="460" y="280" width="350" height="95" rx="14" fill="#ede9fe" stroke="#7c3aed"/>
+  <text class="head" x="635" y="311">Documentos opcionales</text>
+  <text class="body" x="635" y="338">Supabase · texto y vectores</text>
+  <text class="body" x="635" y="360">deshabilitado en ambos negocios</text>
+  <path class="edge" d="M205 375V396H335V416"/>
+  <path class="edge optional" d="M635 375V396H505V416"/>
+  <rect class="card" x="205" y="420" width="430" height="76" rx="14" fill="#dbeafe" stroke="#2563eb"/>
+  <text class="head" x="420" y="450">Modelo</text>
+  <text class="body" x="420" y="477">reintento o respaldo con los datos</text>
+  <path class="edge" d="M420 496V523"/>
+  <rect class="card" x="245" y="527" width="350" height="65" rx="14" fill="#dcfce7" stroke="#15803d"/>
+  <text class="head" x="420" y="555">Respuesta y traza</text>
+  <text class="body" x="420" y="578">evidencia y métricas de cifras</text>
+</svg>
