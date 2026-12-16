@@ -1,14 +1,16 @@
 """Ajustes por rol: qué ve cada rol en la sección de Ventas.
 
 Hoy hay uno: si Gerencia y los vendedores ven el margen (costo y ganancia).
-El admin siempre lo ve. Mientras nadie lo cambie, todos lo siguen viendo, como
-antes de este ajuste.
+El admin siempre lo ve. Mientras el admin no guarde otra cosa, Gerencia lo ve y
+los vendedores no (``VE_MARGEN_POR_DEFECTO``).
 
 Dónde se guarda: un JSON en un bucket privado de Supabase Storage, para que
 Render y las PCs de los negocios lean lo mismo sin crear tablas. Cada proceso
 lo guarda en memoria ``CACHE_S`` segundos y en disco (la última copia buena):
 si Supabase no responde se sigue aplicando lo último que se configuró, no el
-valor por defecto.
+valor por defecto. Si no hay nada guardado no queda copia en disco: así una
+copia con los valores por defecto de una versión anterior no le vuelve a
+mostrar el margen a los vendedores cuando Supabase no responde.
 
 Cómo se oculta: ``MargenPorRolMiddleware`` pone en ``null`` las cifras de
 costo y ganancia de las respuestas de Ventas antes de que salgan del servidor.
@@ -28,7 +30,7 @@ from typing import Any, Protocol
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -40,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 #: Roles que el admin puede ajustar (el admin siempre ve todo).
 ROLES_AJUSTABLES = ("gerente", "vendedor")
+#: Quién ve el margen mientras el admin no guarde otra cosa.
+VE_MARGEN_POR_DEFECTO: dict[str, bool] = {"gerente": True, "vendedor": False}
 #: Cada cuánto un proceso vuelve a leer los ajustes guardados.
 CACHE_S = 60.0
 
@@ -77,14 +81,33 @@ class AjustesDeRol(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     #: Ve costo, ganancia y margen en la sección de Ventas.
-    ve_margen: bool = True
+    ve_margen: bool
+
+
+def _por_defecto(rol: str) -> AjustesDeRol:
+    return AjustesDeRol(ve_margen=VE_MARGEN_POR_DEFECTO[rol])
 
 
 class AjustesRoles(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    gerente: AjustesDeRol = Field(default_factory=AjustesDeRol)
-    vendedor: AjustesDeRol = Field(default_factory=AjustesDeRol)
+    gerente: AjustesDeRol = Field(default_factory=lambda: _por_defecto("gerente"))
+    vendedor: AjustesDeRol = Field(default_factory=lambda: _por_defecto("vendedor"))
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lo_que_falte_toma_el_valor_por_defecto(cls, datos: Any) -> Any:
+        """Un rol o un ajuste que no está guardado toma el valor por defecto de su rol."""
+        if not isinstance(datos, dict):
+            return datos
+        completos = dict(datos)
+        for rol, ve_margen in VE_MARGEN_POR_DEFECTO.items():
+            ajuste = completos.get(rol)
+            if ajuste is None:
+                completos[rol] = {"ve_margen": ve_margen}
+            elif isinstance(ajuste, dict) and ajuste.get("ve_margen") is None:
+                completos[rol] = {**ajuste, "ve_margen": ve_margen}
+        return completos
 
     def ve_margen(self, rol: str | None) -> bool:
         if rol == "admin":
@@ -191,11 +214,16 @@ class ServicioAjustesRoles:
         if self._almacen is None:
             return self._valor or AjustesRoles()
         try:
-            valor = AjustesRoles.model_validate(self._almacen.leer() or {})
+            guardado = self._almacen.leer()
+            valor = AjustesRoles.model_validate(guardado or {})
         except Exception as exc:  # noqa: BLE001 — Supabase caído no tumba Ventas
             logger.warning("ajustes_roles: no se pudieron leer (%s)", exc)
             return self._valor or self._copia() or AjustesRoles()
-        self._guardar_copia(valor)
+        if guardado is None:
+            # Nada guardado: rigen los valores por defecto, que no se copian.
+            self._borrar_copia()
+        else:
+            self._guardar_copia(valor)
         return valor
 
     def guardar(self, nuevos: AjustesRoles) -> AjustesRoles:
@@ -224,6 +252,14 @@ class ServicioAjustesRoles:
             self._copia_local.write_text(valor.model_dump_json(), "utf-8")
         except OSError as exc:
             logger.warning("ajustes_roles: no se guardó la copia local (%s)", exc)
+
+    def _borrar_copia(self) -> None:
+        if self._copia_local is None:
+            return
+        try:
+            self._copia_local.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("ajustes_roles: no se borró la copia local (%s)", exc)
 
 
 _servicio: ServicioAjustesRoles | None = None
