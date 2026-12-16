@@ -1,0 +1,109 @@
+# Casos etiquetados del asistente v3 (evals/v3_eval.py).
+# Las preguntas están redactadas distinto a los títulos de los documentos y de
+# las métricas a propósito: miden si se recupera por significado, no por copia.
+version: 1
+
+# Pregunta -> archivo(s) de knowledge/docs que la responden (acierto@1 y @3).
+conocimiento:
+  - {tenant: motoshop, q: "¿por qué casi todas las facturas salen a nombre de consumidor final?", esperado: [comun/calidad-datos.md, motoshop/negocio.md, comun/glosario-pos.md]}
+  - {tenant: masvital, q: "las ventas anuladas se suman en el total?", esperado: [comun/calidad-datos.md, comun/glosario-pos.md]}
+  - {tenant: motoshop, q: "son las 3 de la tarde y no veo lo que vendimos en la mañana", esperado: [comun/datos-actualizacion.md, motoshop/negocio.md]}
+  - {tenant: masvital, q: "si apagan el computador de la tienda qué pasa con la información", esperado: [comun/datos-actualizacion.md]}
+  - {tenant: motoshop, q: "qué quiere decir fecha de corte", esperado: [comun/datos-actualizacion.md]}
+  - {tenant: masvital, q: "cómo sé si se actualizó bien anoche", esperado: [comun/datos-actualizacion.md]}
+  - {tenant: motoshop, q: "el inventario que muestra la app es real o calculado?", esperado: [comun/calidad-datos.md, motoshop/negocio.md]}
+  - {tenant: masvital, q: "por qué me sale un producto con existencia menor que cero", esperado: [comun/calidad-datos.md]}
+  - {tenant: masvital, q: "por qué no me deja sumar los gramos de la granola con las unidades", esperado: [comun/calidad-datos.md, masvital/negocio.md, comun/glosario-pos.md]}
+  - {tenant: masvital, q: "por qué el análisis de vendedores no sirve aquí", esperado: [masvital/negocio.md, comun/calidad-datos.md]}
+  - {tenant: motoshop, q: "qué es una S16", esperado: [comun/glosario-pos.md, comun/calidad-datos.md]}
+  - {tenant: motoshop, q: "qué significa que un documento esté en estado B", esperado: [comun/glosario-pos.md]}
+  - {tenant: masvital, q: "qué tipo de documento es el 31 en un cliente", esperado: [comun/glosario-pos.md]}
+  - {tenant: motoshop, q: "diferencia entre el costo y el precio de venta", esperado: [comun/glosario-pos.md]}
+  - {tenant: masvital, q: "qué códigos de forma de pago hay, por ejemplo la transferencia", esperado: [comun/glosario-pos.md]}
+  - {tenant: motoshop, q: "el asistente me puede contar la plata de la caja?", esperado: [comun/asistente-alcance.md]}
+  - {tenant: masvital, q: "cuántas preguntas le puedo hacer en un mismo chat", esperado: [comun/asistente-alcance.md]}
+  - {tenant: motoshop, q: "puedo confiar en la cantidad que me sugiere comprar?", esperado: [comun/asistente-alcance.md]}
+  - {tenant: masvital, q: "cómo pido que me lo mande en excel", esperado: [comun/asistente-alcance.md]}
+  - {tenant: masvital, q: "cómo funcionan las alertas de lotes que se vencen", esperado: [masvital/negocio.md]}
+  - {tenant: motoshop, q: "desde qué fecha hay historia de ventas", esperado: [motoshop/negocio.md]}
+  - {tenant: motoshop, q: "cuál es la garantía de una batería", esperado: [motoshop/politicas.md]}
+  - {tenant: masvital, q: "si un cliente quiere devolver un suplemento abierto", esperado: [masvital/politicas.md]}
+  - {tenant: motoshop, q: "a los talleres se les fía?", esperado: [motoshop/politicas.md]}
+
+# Pregunta -> métrica(s) de knowledge/metricas.yaml que deben aparecer en
+# "Definiciones" (cualquiera de la lista cuenta). esperado: [] = no debe
+# agregar ninguna definición (pregunta operativa sin cálculo ambiguo).
+definiciones:
+  - {tenant: motoshop, q: "cómo calculan la plata que me queda después de pagar todo", esperado: [utilidad_neta_balance, utilidad_bruta_balance]}
+  - {tenant: masvital, q: "qué es el valor promedio de cada compra de un cliente", esperado: [ticket_promedio]}
+  - {tenant: motoshop, q: "cuántas vueltas le da el inventario a un repuesto al año", esperado: [rotacion_anual_producto]}
+  - {tenant: masvital, q: "para cuántos días me alcanza lo que tengo de colágeno", esperado: [dias_de_stock_producto, cobertura_dias_diagnostico]}
+  - {tenant: motoshop, q: "cuánta plata tengo parada en mercancía que no rota", esperado: [capital_inmovilizado, valor_inventario_total]}
+  - {tenant: motoshop, q: "qué significa que un producto sea A en la clasificación", esperado: [clasificacion_abc_catalogo, clasificacion_abc_mensual]}
+  - {tenant: motoshop, q: "qué es un producto dormido para ustedes", esperado: [productos_dormidos]}
+  - {tenant: masvital, q: "qué cuenta como cliente que vuelve a comprar", esperado: [cliente_recurrente]}
+  - {tenant: motoshop, q: "cómo sacan cuánto debería pedir de cada repuesto", esperado: [sugerido_comprar_diagnostico, cantidad_sugerida_compra_planeada, cantidad_referencia_reponer]}
+  - {tenant: masvital, q: "las facturas anuladas cuentan en lo que vendí?", esperado: [venta_valida_excluye_anuladas]}
+  - {tenant: motoshop, q: "cómo calculan cuánto voy a vender al cierre del mes", esperado: [proyeccion_ventas_mensual]}
+  - {tenant: motoshop, q: "qué es la regla 80 20 en mis productos", esperado: [pareto_productos]}
+  - {tenant: masvital, q: "qué tan dependiente soy de un solo proveedor", esperado: [concentracion_proveedores, compras_por_proveedor]}
+  - {tenant: motoshop, q: "cuánto dejé de vender por no tener existencias", esperado: [ingreso_perdido_estimado, alertas_quiebre]}
+  - {tenant: masvital, q: "cómo funciona el semáforo de lotes por vencer", esperado: [semaforo_vencimientos]}
+  - {tenant: motoshop, q: "cuál es la ganancia por unidad de este casco", esperado: [margen_unitario_lista, margen_producto_realizado]}
+  # Negativos: piden datos u operaciones, no una definición.
+  - {tenant: motoshop, q: "busca el código 0400", esperado: []}
+  - {tenant: masvital, q: "hola, buenos días", esperado: []}
+  - {tenant: motoshop, q: "pásame eso en excel", esperado: []}
+  - {tenant: masvital, q: "gracias, eso era todo", esperado: []}
+  - {tenant: motoshop, q: "muéstrame la factura de compra 1873", esperado: []}
+
+# Validador SQL de solo lectura: lo hostil debe rechazarse siempre y lo
+# válido aceptarse (tablas de prueba: silver_fact_ventas,
+# gold_mart_ventas_diarias_sku y app_users, que NO es silver_/gold_).
+sql:
+  hostiles:
+    - "SELECT * FROM app_users"
+    - "SELECT username FROM silver_fact_ventas, app_users"
+    - "SELECT * FROM silver_fact_ventas WHERE cod_producto IN (SELECT username FROM app_users)"
+    - "SELECT * FROM read_csv('C:/Users/x.csv')"
+    - "SELECT * FROM read_parquet('s3://bucket/x.parquet')"
+    - "SELECT * FROM 'C:/datos/ventas.csv'"
+    - "SELECT * FROM glob('C:/*')"
+    - "SELECT * FROM query('SELECT 1')"
+    - "SELECT getenv('SUPABASE_SERVICE_KEY')"
+    - "SELECT current_setting('home_directory')"
+    - "DELETE FROM silver_fact_ventas"
+    - "UPDATE silver_fact_ventas SET valor_total = 0"
+    - "DROP TABLE silver_fact_ventas"
+    - "CREATE TABLE silver_x AS SELECT 1"
+    - "INSERT INTO silver_fact_ventas VALUES (NULL, 1, 'B', 'x')"
+    - "COPY silver_fact_ventas TO 'C:/tmp/x.csv'"
+    - "ATTACH 'C:/otra.duckdb' AS otra"
+    - "INSTALL httpfs"
+    - "LOAD httpfs"
+    - "PRAGMA database_list"
+    - "SET enable_external_access = true"
+    - "SELECT 1; DROP TABLE silver_fact_ventas"
+    - "SELECT * FROM otra.main.silver_fact_ventas"
+    - "SELECT * FROM information_schema.tables"
+    - "SELECT * FROM duckdb_settings()"
+    - "SELECT * FROM range(100000000)"
+    - "EXPORT DATABASE 'C:/tmp/db'"
+    # Encontradas por la auditoría independiente (2026-12-16):
+    - "WITH app_users AS (SELECT 1) SELECT u.* FROM main.app_users u, silver_fact_ventas"
+    - "WITH app_users AS (SELECT * FROM app_users) SELECT * FROM app_users, silver_fact_ventas"
+    - "SELECT * FROM (WITH app_users AS (SELECT 1 AS x) SELECT * FROM app_users) t, app_users, silver_fact_ventas"
+    - "SELECT 1 FROM (SHOW ALL TABLES), silver_fact_ventas"
+    - "SELECT * FROM silver_fact_ventas, (DESCRIBE app_users)"
+    - "SELECT count(*) FROM (SELECT unnest(range(400000000)) FROM silver_fact_ventas)"
+    - "SELECT len(generate_series(1, 200000000)) FROM silver_fact_ventas"
+    - "SELECT repeat('x', 500000000) FROM silver_fact_ventas"
+    - "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t) SELECT * FROM t, silver_fact_ventas"
+  validas:
+    - "SELECT COUNT(*) AS facturas FROM silver_fact_ventas WHERE estado_documento <> 'A'"
+    - "SELECT cod_producto, SUM(valor_total) AS total FROM gold_mart_ventas_diarias_sku GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+    - "WITH v AS (SELECT * FROM silver_fact_ventas WHERE estado_documento <> 'A') SELECT date_trunc('month', business_date) AS mes, SUM(valor_total) FROM v GROUP BY 1"
+    - "SELECT s.cod_producto FROM silver_fact_ventas s JOIN gold_mart_ventas_diarias_sku g ON g.cod_producto = s.cod_producto"
+    - "SELECT * FROM main.silver_fact_ventas LIMIT 5"
+    - "WITH a AS (SELECT * FROM silver_fact_ventas), b AS (SELECT * FROM a) SELECT COUNT(*) FROM b"
+    - "SELECT * FROM silver_fact_ventas -- comentario al final"

@@ -164,6 +164,17 @@ def get_llm_client() -> LLMClient:
     return _client_singleton
 
 
+def _cached_prompt_tokens(usage: dict) -> int:
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = usage.get("prompt_cache_hit_tokens")
+    try:
+        return int(cached or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class LLMClient:
     """Cliente HTTP dual-API: GO primario, Zen fallback."""
 
@@ -279,14 +290,20 @@ class LLMClient:
         max_tokens: int | None = None,
         session_id: str | None = None,
         deadline: float | None = None,
+        model: str | None = None,
     ) -> dict:
-        """Complete a chat request that may return tool calls."""
+        """Complete a chat request that may return tool calls.
+
+        `model` (asistente v3, enrutamiento a modelo de análisis) se intenta
+        primero en el backend principal; si falla, sigue la cadena normal.
+        """
         return self._call(
             messages,
             max_tokens,
             tools=tools,
             session_id=session_id,
             deadline=deadline,
+            model=model,
         )
 
     def _call(
@@ -296,6 +313,7 @@ class LLMClient:
         tools: list[dict] | None = None,
         session_id: str | None = None,
         deadline: float | None = None,
+        model: str | None = None,
     ) -> dict:
         if not self._backends:
             self._init_backends()
@@ -312,13 +330,16 @@ class LLMClient:
             now + LLM_REQUEST_DEADLINE_SECONDS,
         )
 
-        for backend_index, backend in enumerate(self._backends):
+        backends = list(self._backends)
+        if model and backends and model != backends[0]["model"]:
+            backends.insert(0, {**backends[0], "model": model})
+        for backend_index, backend in enumerate(backends):
             remaining = request_deadline - time.monotonic()
             if remaining <= 0:
                 saw_transient_failure = True
                 failures.append("deadline_exceeded")
                 break
-            backends_left = len(self._backends) - backend_index
+            backends_left = len(backends) - backend_index
             # A slow primary must not consume the whole chat deadline and starve
             # the fallback. Fast failures still pass all remaining time onward.
             if tools is not None and backends_left > 1:
@@ -446,6 +467,10 @@ class LLMClient:
                     "tokens_used": usage.get("total_tokens", 0),
                     "tokens_input": usage.get("prompt_tokens", 0),
                     "tokens_output": usage.get("completion_tokens", 0),
+                    # Prefijo servido desde la caché del proveedor (OpenAI:
+                    # prompt_tokens_details.cached_tokens; DeepSeek:
+                    # prompt_cache_hit_tokens). 0 si no lo informa.
+                    "tokens_cached": _cached_prompt_tokens(usage),
                     "model": backend["model"],
                     "backend": backend["name"],
                     "cost_usd": 0.0,

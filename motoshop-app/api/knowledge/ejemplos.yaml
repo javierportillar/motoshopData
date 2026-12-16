@@ -1,0 +1,90 @@
+# Ejemplos pregunta -> herramienta para el asistente v3.
+#
+# Se usan de dos formas:
+#   1. "ejemplos": los 3 más parecidos a la pregunta se muestran al modelo como guía.
+#   2. "seleccion_tools": las preguntas de cada herramienta enriquecen su ficha
+#      para elegir qué herramientas se le ofrecen al modelo.
+#
+# Reglas para agregar ejemplos:
+#   - Redactar como pregunta real del dueño o del vendedor, en español de Colombia.
+#   - NO copiar preguntas de evals/golden_v0.yaml: la evaluación mide contra esas
+#     y además excluye ejemplos casi idénticos (control de fuga).
+#   - args: solo los argumentos que la pregunta fija; nada de fechas inventadas.
+#   - Cuando un caso real salga mal, su corrección entra aquí (con fuente).
+version: 1
+ejemplos:
+  # ── Ventas ────────────────────────────────────────────────────────────
+  - {id: e001, q: "¿Cuánto vendimos ayer?", tool: get_kpis_today}
+  - {id: e002, q: "¿Cuántas facturas se hicieron en el último día y cuál fue el ticket promedio?", tool: get_kpis_today}
+  - {id: e003, q: "¿Cuánto llevamos vendido en el mes?", tool: get_kpis_month}
+  - {id: e004, q: "¿Cuánto se vendió en octubre?", tool: get_kpis_month, args: {month: "YYYY-10"}}
+  - {id: e005, q: "¿Vendimos más en noviembre o en octubre?", tool: compare_periods}
+  - {id: e006, q: "¿Cuánto crecieron las ventas frente al mes pasado?", tool: compare_periods}
+  - {id: e007, q: "¿Qué referencias se vendieron más esta semana?", tool: get_top_skus, args: {period: week}}
+  - {id: e008, q: "¿Cuáles son los repuestos que más plata dejaron en el año?", tool: get_top_productos_periodo, args: {metric: revenue}}
+  - {id: e009, q: "Ranking de los 10 productos con más unidades vendidas en septiembre", tool: get_top_productos_periodo, args: {metric: units, limit: 10}}
+  - {id: e010, q: "¿Cómo le fue a cada vendedor este mes?", tool: get_vendedor_performance, args: {period: month}}
+  - {id: e011, q: "¿Quién es el vendedor que más factura?", tool: get_vendedor_performance}
+  - {id: e012, q: "¿A qué horas se vende más en la tienda?", tool: get_analisis_modulo, args: {sections: [horas_pico]}}
+  - {id: e013, q: "Muéstrame el balance de ingresos, costos y utilidad del mes", tool: get_analisis_modulo, args: {sections: [balance]}}
+  - {id: e014, q: "¿Qué productos tienen mejor margen?", tool: get_analisis_modulo, args: {sections: [productos]}}
+  - {id: e015, q: "Dame un panorama general del negocio para la reunión del lunes", tool: get_analisis_modulo}
+  - {id: e016, q: "¿Por qué bajaron las ventas este mes?", tool: compare_periods, nota: "por qué = comparar períodos y luego mirar productos/proveedores"}
+  - {id: e017, q: "¿Cómo se vende la referencia 171751 en el último mes?", tool: get_productos_comportamiento, args: {skus: ["171751"], period: month}}
+  # ── Productos y catálogo ──────────────────────────────────────────────
+  - {id: e020, q: "¿Tenemos pastillas de freno para Pulsar 180?", tool: search_products, args: {query: "pastilla freno pulsar 180"}}
+  - {id: e021, q: "¿A cómo está el kit de arrastre de la NKD 125?", tool: search_products, args: {query: "kit arrastre nkd 125"}}
+  - {id: e022, q: "Busca el aceite Motul 20w50", tool: search_products, args: {query: "aceite motul 20w50"}}
+  - {id: e023, q: "¿Cuánto stock queda del colágeno hidrolizado?", tool: search_products, args: {query: "colageno hidrolizado"}}
+  - {id: e024, q: "Ficha completa del producto 4589: costo, precio, margen y rotación", tool: get_producto_detalle, args: {codigo: "4589"}}
+  - {id: e025, q: "¿Qué margen deja la llanta 90/90-18?", tool: search_products, nota: "primero ubicar el código con search_products y luego get_producto_detalle"}
+  - {id: e026, q: "Lista de los productos categoría A con su stock", tool: get_productos_catalogo, args: {abc: A}}
+  - {id: e027, q: "Pásame todo el catálogo con stock y precio", tool: get_listado_productos}
+  - {id: e028, q: "Listado completo de los productos que le compramos a Duna", tool: get_listado_productos, args: {proveedor: "Duna"}}
+  - {id: e029, q: "¿Cuántos productos A, B y C tenemos?", tool: get_abc_distribution}
+  - {id: e030, q: "¿Qué productos tienen demanda estable y cuáles son erráticos?", tool: get_abc_xyz_distribution}
+  # ── Inventario y reposición ───────────────────────────────────────────
+  - {id: e040, q: "¿Qué se nos agotó y se sigue pidiendo?", tool: get_productos_para_reponer}
+  - {id: e041, q: "Hazme el pedido para Distrimotos con lo que está en cero", tool: get_productos_para_reponer, args: {supplier_query: "Distrimotos"}}
+  - {id: e042, q: "¿Qué debo pedir esta semana para no quedarme sin mercancía?", tool: get_inventario_overview, args: {accion: comprar_ya}}
+  - {id: e043, q: "¿Qué productos tengo en exceso y debería rematar?", tool: get_inventario_overview, args: {accion: liquidar}}
+  - {id: e044, q: "De los productos de Nature's Garden, ¿cuáles reponer y cuáles sacar con descuento?", tool: get_inventario_overview, args: {supplier_query: "Nature's Garden"}}
+  - {id: e045, q: "¿Cuánta plata tengo metida en inventario?", tool: get_inventory_value}
+  - {id: e046, q: "¿Cuánto inventario hay en cada bodega?", tool: get_inventario_por_bodega}
+  - {id: e047, q: "¿Qué productos llevan más de 90 días sin venderse?", tool: get_dormidos, args: {days_min: 90}}
+  - {id: e048, q: "¿Qué referencias de Yamaha están quietas hace meses?", tool: get_dormidos, args: {supplier_query: "Yamaha"}}
+  - {id: e049, q: "¿Qué productos están en riesgo alto de agotarse?", tool: get_alerts_by_urgency, args: {urgency: alta}}
+  - {id: e050, q: "¿Cuál es la proyección de demanda por categoría?", tool: get_forecast_summary}
+  - {id: e051, q: "¿En qué categorías la demanda real se alejó de lo proyectado?", tool: get_drift_alerts}
+  - {id: e052, q: "¿Qué lotes se vencen este mes?", tool: get_expiry_alerts, args: {days: 30}, negocio: masvital}
+  - {id: e053, q: "Voy a pedir 24 proteínas y 12 creatinas, ¿está bien esa cantidad?", tool: evaluar_compra_planeada}
+  # ── Compras y proveedores ─────────────────────────────────────────────
+  - {id: e060, q: "¿Cuándo fue la última vez que compramos mercancía?", tool: get_ultima_compra}
+  - {id: e061, q: "Muéstrame las últimas 10 facturas de compra", tool: get_compras_recientes, args: {limit: 10}}
+  - {id: e062, q: "¿Qué compras hicimos en noviembre?", tool: get_compras_periodo}
+  - {id: e063, q: "¿Cuáles fueron las compras más grandes del trimestre?", tool: get_top_compras_periodos}
+  - {id: e064, q: "¿Cuánto le hemos comprado a Auteco?", tool: buscar_compras_por_proveedor, args: {query: "Auteco"}}
+  - {id: e065, q: "¿Qué traía la factura de compra 8812?", tool: get_detalle_compra, args: {num_documento: "8812"}}
+  - {id: e066, q: "¿Lo que compramos en octubre sí se está vendiendo?", tool: analizar_compras_periodo}
+  - {id: e067, q: "¿A qué proveedores les compramos y cuánto a cada uno?", tool: get_proveedores_resumen}
+  - {id: e068, q: "¿Dependemos mucho de un solo proveedor?", tool: get_proveedores_resumen}
+  - {id: e069, q: "¿Qué proveedor nos vende lo que mejor rota?", tool: get_analisis_modulo, args: {sections: [proveedores]}}
+  # ── Clientes ──────────────────────────────────────────────────────────
+  - {id: e080, q: "¿Quiénes son los clientes que más nos compran?", tool: get_top_clientes}
+  - {id: e081, q: "¿Qué clientes vuelven a comprar seguido?", tool: get_clientes_recurrentes}
+  - {id: e082, q: "¿Cuántos clientes regresan después de su primera compra?", tool: get_cohortes_clientes}
+  - {id: e083, q: "Dame los talleres que más veces nos han comprado este año", tool: get_clientes_recurrentes}
+  # ── Caja ──────────────────────────────────────────────────────────────
+  - {id: e090, q: "¿Cuánto entró en efectivo y cuánto por transferencia hoy?", tool: get_cash_closure}
+  - {id: e091, q: "Arqueo del 3 de diciembre", tool: get_cash_closure}
+  # ── Datos, pipeline y documentos ─────────────────────────────────────
+  - {id: e100, q: "¿Hasta qué fecha están actualizados los datos?", tool: get_data_freshness}
+  - {id: e101, q: "¿Por qué no aparecen las ventas de hoy?", tool: get_estado_pipeline}
+  - {id: e102, q: "¿Se corrió la actualización anoche?", tool: get_estado_pipeline}
+  - {id: e103, q: "¿Qué significa que un producto sea zombie con stock?", tool: search_business_knowledge, args: {query: "zombie con stock"}}
+  - {id: e104, q: "¿Cómo se calcula la cobertura en días?", tool: search_business_knowledge, args: {query: "cobertura días de stock"}}
+  - {id: e105, q: "¿Por qué la mayoría de ventas salen como consumidor final?", tool: search_business_knowledge, args: {query: "consumidor final cliente no identificado"}}
+  # ── Archivos ──────────────────────────────────────────────────────────
+  - {id: e110, q: "Descárgame en PDF el resumen de ventas del mes", tool: generate_report, args: {format: pdf, report_type: ventas_resumen, period: month}}
+  - {id: e111, q: "Necesito en Excel los productos dormidos", tool: generate_report, args: {format: excel, report_type: productos_dormidos}}
+  - {id: e112, q: "Sácame un Word con el top de productos del año", tool: generate_report, args: {format: word, report_type: top_productos, period: year}}

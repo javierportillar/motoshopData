@@ -1,0 +1,14 @@
+#!/bin/sh
+# Push a main = despliegue en los nodos. Si el push toca el asistente,
+# corre la barrera de evaluación (≈1 min, sin modelo) y lo frena si algo empeora.
+# Activar una vez:  git config core.hooksPath .githooks
+# Saltarla en una emergencia:  git push --no-verify
+changed=$(git diff --name-only "@{upstream}" HEAD 2>/dev/null || git diff --name-only HEAD~1 HEAD)
+case "$changed" in
+  *motoshop-app/api/src/motoshop_api/llm/*|*motoshop-app/api/knowledge/*|*motoshop-app/api/evals/*) ;;
+  *) exit 0 ;;
+esac
+cd motoshop-app/api || exit 0
+if [ -x .venv/Scripts/python.exe ]; then PY=.venv/Scripts/python.exe; else PY=.venv/bin/python; fi
+echo "Barrera de evaluación del asistente..."
+"$PY" evals/gate.py || { echo "Push detenido: la barrera no pasa (ver arriba)."; exit 1; }

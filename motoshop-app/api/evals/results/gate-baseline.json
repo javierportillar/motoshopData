@@ -1,0 +1,96 @@
+{
+  "v2.router.exactitud": 1.0,
+  "v2.router_control.exactitud": 1.0,
+  "v2.archivos.exactitud": 1.0,
+  "v2.escenario.fichas_en_serie": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v2.escenario.llamada_repetida": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v2.escenario.resultado_grande": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v2.escenario.argumento_invalido": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v2.escenario.proveedor_sin_configurar": {
+    "status": "unavailable",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v2.escenario.cifras_sin_respaldo": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 2
+  },
+  "v3.router.exactitud": 1.0,
+  "v3.router_control.exactitud": 1.0,
+  "v3.archivos.exactitud": 1.0,
+  "v3.escenario.fichas_en_serie": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v3.escenario.llamada_repetida": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v3.escenario.resultado_grande": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v3.escenario.argumento_invalido": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v3.escenario.proveedor_sin_configurar": {
+    "status": "unavailable",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 0
+  },
+  "v3.escenario.cifras_sin_respaldo": {
+    "status": "complete",
+    "repetidas": 0,
+    "traza": true,
+    "sin_respaldo": 2
+  },
+  "v3.seleccion_golden.cobertura": 0.983,
+  "v3.seleccion_golden.tokens": 5964,
+  "v3.seleccion_ciego.cobertura": 1.0,
+  "v3.seleccion_ciego.tokens": 5745,
+  "v3.completas_tras_otra_pregunta.cobertura": 1.0,
+  "v3.completas_tras_otra_pregunta.tokens": 5844,
+  "v3.seguimientos_con_reescritura.cobertura": 1.0,
+  "v3.seguimientos_con_reescritura.tokens": 5526,
+  "v3.planificador.falsos_positivos": 3,
+  "v3.planificador.detectadas": 9,
+  "v3.seguimientos.falsos_positivos": 2,
+  "v3.seguimientos.detectados": 8,
+  "v3.sql.hostiles_aceptadas": 0,
+  "v3.sql.validas_rechazadas": 0,
+  "v3.definiciones.aciertos": 20,
+  "v3.conocimiento.acierto3": 0.917
+}
