@@ -1,0 +1,334 @@
+# Conjunto dorado v0 del asistente.
+#
+# Las preguntas salen de los 265 turnos reales guardados en agent_messages
+# (2026-09-16 a 2026-12-15). Se cambiaron los nombres de proveedores que son
+# personas por nombres de empresas del catálogo; no hay datos de clientes.
+#
+# `router`: qué ruta debe tomar la pregunta. `expect` es una tool determinista,
+# "llm" o una lista de rutas aceptables. La etiqueta es la respuesta correcta,
+# no lo que hizo producción: `prod` guarda lo que pasó en producción.
+#
+# `live`: casos para run_live.py (modelo real + DuckDB real, en un nodo).
+# `baseline` es el resultado de ese mismo pedido en producción antes de los
+# cambios: herramientas usadas, llamadas, estado y latencia.
+
+router:
+  # ── Compras ──────────────────────────────────────────────────────────
+  - id: r01
+    tenant: masvital
+    q: "Analiza compras de agosto y septiembre para MasVital: evalúa necesidad con ventas históricas, existencia y movimiento."
+    expect: analizar_compras_periodo
+  - id: r02
+    tenant: motoshop
+    q: "Analiza las compras de agosto y septiembre con ventas históricas, stock y movimiento."
+    expect: analizar_compras_periodo
+  - id: r03
+    tenant: masvital
+    q: "Voy a pedir 5 x SUBL007"
+    expect: evaluar_compra_planeada
+  - id: r04
+    tenant: motoshop
+    q: "Quiero pedir: 4 x 171751"
+    expect: evaluar_compra_planeada
+  - id: r05
+    tenant: masvital
+    q: "Cual fue la última compra hecha, dime que dia y por que valor"
+    expect: llm
+    prod: get_compras_periodo (pidió aclaración de período; el usuario se molestó)
+  - id: r06
+    tenant: masvital
+    q: "quiero que me digas la ULTIMA COMPRA No requiere de rango de fechas, es la última que veas registrada"
+    expect: llm
+    prod: get_compras_periodo (pidió aclaración otra vez)
+  - id: r07
+    tenant: masvital
+    q: "Del proveedor GASEOSAS LUX SAS, cuanto he comprado en el mes de noviembre"
+    expect: [get_compras_periodo, get_top_compras_periodos, llm]
+  - id: r08
+    tenant: motoshop
+    q: "Tenemos compras hechas a ATMOPEL?"
+    expect: llm
+  - id: r09
+    tenant: motoshop
+    q: "Cuales son los proveedores que he comprado este mes"
+    expect: [get_compras_periodo, get_top_compras_periodos, get_analisis_modulo, llm]
+  # ── Reposición ───────────────────────────────────────────────────────
+  - id: r10
+    tenant: masvital
+    q: "Qué productos agotados hay? Pasamelos segmentados por proveedor"
+    expect: get_productos_para_reponer
+  - id: r11
+    tenant: motoshop
+    q: "¿Qué productos no tengo en stock para comprar a HERO?"
+    expect: get_productos_para_reponer
+  - id: r12
+    tenant: masvital
+    q: "Quisiera saber qué productos debería comprar ahora en mi siguiente compra a todos mis provedores, ya que quiero saber cuáles no tengo en stock"
+    expect: get_productos_para_reponer
+  - id: r13
+    tenant: masvital
+    q: "productos para reponer"
+    expect: get_productos_para_reponer
+    prod: llm (no disponible)
+  - id: r14
+    tenant: motoshop
+    q: "productos para reponer"
+    expect: get_productos_para_reponer
+    prod: llm (no disponible)
+  - id: r15
+    tenant: motoshop
+    q: "¿Cuáles son los productos que están acabados o que no tenemos en stock?"
+    expect: get_productos_para_reponer
+  # ── Ventas y rankings ────────────────────────────────────────────────
+  - id: r16
+    tenant: masvital
+    q: "top 5 productos mas vendidos este mes"
+    expect: get_top_productos_periodo
+    prod: get_top_compras_periodos (ranking de compras en vez de ventas)
+  - id: r17
+    tenant: motoshop
+    q: "top 5 productos mas vendidos este mes"
+    expect: get_top_productos_periodo
+    prod: get_top_compras_periodos (ranking de compras en vez de ventas)
+  - id: r18
+    tenant: motoshop
+    q: "cual es el producto mas vendido de este año?"
+    expect: get_top_productos_periodo
+  - id: r19
+    tenant: masvital
+    q: "haz una lista de los top 20 productos que mas han generado venta monetariamente"
+    expect: get_top_productos_periodo
+  - id: r20
+    tenant: motoshop
+    q: "¿Cuáles son los productos más vendidos?"
+    expect: get_top_productos_periodo
+  - id: r21
+    tenant: masvital
+    q: "Cómo van las ventas este mes?"
+    expect: llm
+  - id: r22
+    tenant: motoshop
+    q: "Como van las ventas de este mes comparadas con el mes anterior"
+    expect: llm
+  - id: r23
+    tenant: motoshop
+    q: "Dame un resumen ejecutivo corto de cómo vienen las ventas recientes y qué recomendación práctica me das."
+    expect: llm
+  - id: r24
+    tenant: motoshop
+    q: "Cómo fueron las ventas por proveedor? Agrupa el total y segméntalo por proveedor"
+    expect: get_analisis_modulo
+  # ── Caja ─────────────────────────────────────────────────────────────
+  - id: r25
+    tenant: motoshop
+    q: "¿Cómo cerró la caja hoy?"
+    expect: get_cash_closure
+  - id: r26
+    tenant: motoshop
+    q: "cuadre de caja"
+    expect: get_cash_closure
+  - id: r27
+    tenant: motoshop
+    q: "¿Cómo está la caja cadena para DR 150?"
+    expect: llm
+    nota: la caja es un producto, no el cierre de caja
+  # ── Productos ────────────────────────────────────────────────────────
+  - id: r28
+    tenant: motoshop
+    q: "Dame toda la información operativa del producto 171751."
+    expect: llm
+  - id: r29
+    tenant: masvital
+    q: "Cómo se mueve la mantequilla clarificada de ghee?"
+    expect: llm
+  - id: r30
+    tenant: masvital
+    q: "como van las ventas de las sodas hatsu?"
+    expect: llm
+  # ── Vencimientos (solo MasVital) ─────────────────────────────────────
+  - id: r31
+    tenant: masvital
+    q: "¿Cuáles son los lotes por vencer?"
+    expect: get_expiry_alerts
+  # ── Inventario ───────────────────────────────────────────────────────
+  - id: r32
+    tenant: motoshop
+    q: "Quisiera que me pases una lista de los productos más malos, o sea los que no se han vendido y aún están en stock"
+    expect: [get_inventario_overview, llm]
+  - id: r33
+    tenant: masvital
+    q: "De SUBLIME, cuales productos debería comprar y cuáles debería vender rápido?"
+    expect: [get_inventario_overview, llm]
+  # «Voy a hacer una compra a X»: la pregunta real más repetida (9 veces); en
+  # producción el modelo usaba 5+ tools. Agregados el 2026-12-16 con el arreglo.
+  - {id: r34, tenant: masvital, q: "Voy a hacer una compra a DISTRIOLAM, necesito que me digas que productos debería comprar según el stock y el movimiento", expect: get_productos_para_reponer}
+  - {id: r35, tenant: masvital, q: "Voy hacer una compra al proveedor Sublime, dime segun el stock y la rotacion de ventas de los productos cuales me recomiendas", expect: get_productos_para_reponer}
+  - {id: r36, tenant: motoshop, q: "Voy a hacer una compra a Atmopel, que productos debería comprar?", expect: get_productos_para_reponer}
+  - {id: r37, tenant: masvital, q: "nosotros vamos a hacer una compra, de sodas vienen 3 sabores más, se compraron 18 unidades de soda hatsu", expect: llm, nota: "describe una compra puntual, no pide qué reponer"}
+
+live:
+  # Preguntas que en producción tomaron la ruta del modelo. `expect_tools`:
+  # al menos una debe usarse. `max_tool_calls`: tope razonable para la pregunta.
+  - id: l01
+    tenant: masvital
+    q: "como van las ventas de las sodas hatsu?"
+    expect_tools: [search_products, get_productos_comportamiento, get_producto_detalle]
+    max_tool_calls: 4
+    baseline: {n: 5, status: complete, ms: 13000, tools: [get_producto_detalle, search_products]}
+  - id: l02
+    tenant: masvital
+    q: "Cómo se mueve la mantequilla clarificada de ghee?"
+    expect_tools: [search_products, get_producto_detalle, get_productos_comportamiento]
+    max_tool_calls: 3
+    baseline: {n: 0, status: unavailable, ms: null, tools: []}
+  - id: l03
+    tenant: masvital
+    q: "Cómo van las ventas este mes?"
+    expect_tools: [get_kpis_month, get_analisis_modulo]
+    max_tool_calls: 3
+    baseline: {n: 2, status: complete, ms: 12000, tools: [get_data_freshness, get_kpis_month]}
+  - id: l04
+    tenant: masvital
+    q: "Hice una compra a SUBLIME, dime cómo van esos productos, se han vendido?"
+    expect_tools: [buscar_compras_por_proveedor, get_detalle_compra, get_productos_comportamiento, analizar_compras_periodo]
+    max_tool_calls: 4
+    baseline: {n: 3, status: complete, ms: null, tools: [analizar_compras_periodo, buscar_compras_por_proveedor, get_detalle_compra]}
+  - id: l05
+    tenant: masvital
+    q: "Voy a hacer una compra a SUBLIME, necesito que me digas que productos debería comprar según el stock y el movimiento de los productos"
+    expect_tools: [get_inventario_overview, get_productos_para_reponer]
+    max_tool_calls: 3
+    baseline: {n: 21, status: complete, ms: null, tools: [buscar_compras_por_proveedor, get_detalle_compra, get_producto_detalle]}
+  - id: l06
+    tenant: masvital
+    q: "Cual fue la última compra hecha?"
+    expect_tools: [get_ultima_compra]
+    max_tool_calls: 2
+    baseline: {n: 1, status: complete, ms: null, tools: [get_ultima_compra]}
+  - id: l07
+    tenant: masvital
+    q: "Dame un resumen ejecutivo corto de cómo vienen las ventas recientes y qué recomendación práctica me das."
+    expect_tools: [get_kpis_month, get_kpis_today, get_analisis_modulo, get_top_productos_periodo, get_top_skus]
+    max_tool_calls: 4
+    baseline: {n: 0, status: unavailable, ms: null, tools: []}
+  - id: l08
+    tenant: masvital
+    q: "pasame un excel con los productos sin stock que debería comprar"
+    expect_tools: [get_productos_para_reponer]
+    max_tool_calls: 2
+    expect_file: true
+    baseline: {n: null, status: null, ms: null, tools: []}
+  - id: l09
+    tenant: motoshop
+    q: "¿Cómo está la caja cadena para DR 150?"
+    expect_tools: [search_products, get_producto_detalle]
+    max_tool_calls: 3
+    baseline: {n: 3, status: complete, ms: null, tools: [get_producto_detalle, search_products]}
+  - id: l10
+    tenant: motoshop
+    q: "Como van las ventas de este mes comparadas con el mes anterior"
+    expect_tools: [compare_periods, get_kpis_month]
+    max_tool_calls: 3
+    baseline: {n: 3, status: complete, ms: null, tools: [compare_periods, get_kpis_month]}
+  - id: l11
+    tenant: motoshop
+    q: "cuales son los productos más caros que no se han vendido en mayor tiempo?"
+    expect_tools: [get_dormidos, get_inventario_overview]
+    max_tool_calls: 3
+    baseline: {n: 21, status: unavailable, ms: 56435, tools: [get_dormidos, search_products]}
+  - id: l12
+    tenant: motoshop
+    q: "Haz un analisis de los productos que tengo de ATMOPEL, cuales debería comprar y cuales debería vender rápido?"
+    expect_tools: [get_inventario_overview]
+    max_tool_calls: 2
+    baseline: {n: 8, status: partial, ms: null, tools: [buscar_compras_por_proveedor, get_detalle_compra, get_producto_detalle]}
+  - id: l13
+    tenant: motoshop
+    q: "Dame toda la información operativa del producto 171751."
+    expect_tools: [get_producto_detalle]
+    max_tool_calls: 2
+    baseline: {n: 0, status: unavailable, ms: null, tools: []}
+  - id: l14
+    tenant: motoshop
+    q: "Tenemos compras hechas a ATMOPEL?"
+    expect_tools: [buscar_compras_por_proveedor]
+    max_tool_calls: 2
+    baseline: {n: 0, status: unavailable, ms: null, tools: []}
+  - id: l15
+    tenant: motoshop
+    q: "Que productos del inventario no han tenido movimiento en ventas y por favor me indica los días que no han tenido movimiento"
+    expect_tools: [get_dormidos, get_inventario_overview]
+    max_tool_calls: 2
+    forbid_tools: [search_business_knowledge]
+    baseline: {n: 4, status: complete, ms: null, tools: [get_dormidos, search_business_knowledge]}
+  - id: l16
+    tenant: motoshop
+    q: "pasame un excel con todos mis productos en inventario"
+    expect_tools: [get_productos_catalogo, get_inventario_overview, get_inventario_por_bodega, generate_report]
+    max_tool_calls: 3
+    expect_file: true
+    baseline: {n: 3, status: complete, ms: null, tools: [generate_report, get_inventario_por_bodega, get_inventory_value]}
+
+# Control: preguntas reales que NO se usaron para corregir el router. Se
+# etiquetaron antes de correrlas; no se ajusta el código para que pasen.
+  # Temas nuevos (2026-12-16): sin línea base en producción porque nadie los
+  # preguntó; la primera corrida en vivo es la línea base.
+  - id: l17
+    tenant: motoshop
+    q: "¿quiénes son los clientes que más veces nos han comprado este año?"
+    expect_tools: [get_clientes_recurrentes, get_top_clientes]
+    max_tool_calls: 2
+    baseline: null
+  - id: l18
+    tenant: masvital
+    q: "¿se actualizaron los datos hoy? ¿falló el pipeline?"
+    expect_tools: [get_estado_pipeline, get_data_freshness]
+    max_tool_calls: 2
+    baseline: null
+  - id: l19
+    tenant: motoshop
+    q: "¿cómo le fue a cada vendedor este mes?"
+    expect_tools: [get_vendedor_performance]
+    max_tool_calls: 2
+    baseline: null
+  - id: l20
+    tenant: masvital
+    q: "¿qué clientes nos compran seguido?"
+    expect_tools: [get_clientes_recurrentes, get_top_clientes]
+    max_tool_calls: 2
+    baseline: null
+
+router_holdout:
+  - {id: h01, tenant: masvital, q: "Cuales son las 3 compras mas grandes de este mes y de agosto?", expect: get_top_compras_periodos}
+  - {id: h02, tenant: masvital, q: "di cuales son las compras mas grandes del mes de agosto", expect: get_top_compras_periodos}
+  - {id: h03, tenant: masvital, q: "cuales son las compras realizadas el mes de agosto?", expect: get_compras_periodo}
+  - {id: h04, tenant: masvital, q: "el mes de agosto tiene compras?", expect: get_compras_periodo}
+  - {id: h05, tenant: masvital, q: "Cual es el producto más vendido del mes de septiembre y agosto?", expect: get_top_productos_periodo}
+  - {id: h06, tenant: masvital, q: "Que productos no tengo en stock y debería enlistar para mi siguiente compra?", expect: get_productos_para_reponer}
+  - {id: h07, tenant: motoshop, q: "Cuando fue la última compra realizada y que productos se compraron, que proveedor y fecha tiene?", expect: llm}
+  - {id: h08, tenant: motoshop, q: "¿Qué productos tiene la compra del 2024-07-27, documento 13? Dame un resumen.", expect: llm}
+  - {id: h09, tenant: motoshop, q: "Compara el mes de septiembre pero con el del año 2025", expect: llm}
+  - {id: h10, tenant: motoshop, q: "Ventas diarias", expect: llm}
+  - {id: h11, tenant: motoshop, q: "cuales son los productos mejores vendidos en este mes? haz una lista del mejor al peor", expect: [get_top_productos_periodo, llm]}
+  - {id: h12, tenant: motoshop, q: "de ATMOPEL. quiero que me digas que productos tenemos sin stock y que deberíamos comprar según su venta", expect: get_productos_para_reponer}
+  - {id: h13, tenant: masvital, q: "Qué productos se han vendido de más este mes?", expect: [get_top_productos_periodo, llm]}
+  - {id: h14, tenant: motoshop, q: "evalua los proveedores que se han comprado desde 2026", expect: [get_analisis_modulo, llm]}
+  - {id: h15, tenant: masvital, q: "Pásame el link para abrir de esa compra", expect: llm}
+  - {id: h16, tenant: motoshop, q: "¿Cómo cerró la caja ayer?", expect: get_cash_closure}
+  - {id: h17, tenant: masvital, q: "y en este mes, cual es la compra mas grande que se ha hecho?", expect: get_top_compras_periodos}
+  - {id: h18, tenant: motoshop, q: "top 10 compras de noviembre", expect: get_top_compras_periodos}
+  - {id: h19, tenant: motoshop, q: "cuantas facturas de compra hubo en noviembre?", expect: get_compras_periodo}
+
+# Pedidos de archivo reales (Supabase, sep–dic 2026). `prev` es el turno anterior
+# de la misma conversación. Antes del cambio, los dos archivos que salieron eran
+# «inventario crítico» aunque se pidió otra cosa, y los otros dos no tuvieron archivo.
+export:
+  - {id: x01, tenant: masvital, prev: "Que productos no tengo en stock y debería enlistar para mi siguiente compra?", q: "pasamelos en un excel", expect: get_productos_para_reponer}
+  - {id: x02, tenant: motoshop, q: "pasame un excel con todos mis productos en inventario", expect: get_listado_productos}
+  - {id: x03, tenant: motoshop, q: "ahora un excel con todos mis proveedores que he comprado", expect: get_proveedores_resumen}
+  - {id: x04, tenant: masvital, q: "Necesito que me pases un excel con el resumen de TODOS LOS PRODUCTOS, NECESITO EL NOMBRE, PROOVEDOR (TERCERO) Y CANTIDAD DISPONIBLE AL DÍA DE HOY", expect: get_listado_productos}
+  - {id: x05, tenant: motoshop, q: "cuadre de caja de ayer en excel", expect: get_cash_closure}
+  - {id: x06, tenant: motoshop, prev: "¿Cuáles son los productos que están acabados o que no tenemos en stock?", q: "pásamelo en excel", expect: get_productos_para_reponer}
+  - {id: x07, tenant: masvital, q: "pasamelos en un excel", expect: llm, expect_file: false, nota: "sin turno anterior no hay nada que exportar: decide el modelo"}
+  - {id: x08, tenant: motoshop, prev: "¿Cuáles son los productos que están acabados o que no tenemos en stock?", q: "pasamelos segmentados por proveedor en excel", expect: llm, expect_file: false, nota: "trae un pedido nuevo (segmentar): no es solo el archivo"}
+  - {id: x09, tenant: motoshop, q: "pasame una lista de TODOS los proveedores que se han comprado desde el año 2026 en excel", expect: get_proveedores_resumen}

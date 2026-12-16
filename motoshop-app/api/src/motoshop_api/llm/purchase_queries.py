@@ -31,7 +31,17 @@ LIST_TERMS = re.compile(
     r"|\bcuales?\b.*\b(?:compras?|facturas?)\b"
     r"|\b(?:compras?|facturas?)\s+(?:del|de)\s+(?:mes|este\s+mes)\b"
 )
-SUMMARY_TERMS = re.compile(r"\b(?:tiene|hay|hubo)\s+compras?\b")
+SUMMARY_TERMS = re.compile(
+    r"\b(?:tiene|hay|hubo)\s+compras?\b|\bcuanto\b.*\bcomprad[oa]s?\b"
+)
+# "última compra" no es un listado por período: la responde get_ultima_compra.
+LAST_PURCHASE = re.compile(r"\bultim[ao]s?\s+(?:compras?|facturas?\s+de\s+compras?)\b")
+# "¿tenemos compras hechas a ATMOPEL?" sin mes es historial del proveedor.
+SUPPLIER_HISTORY = re.compile(
+    r"\bcompras?\s+(?:hechas?\s+|realizadas?\s+)?(?:a|al|con)\s+(?!(?:la|el|los|las)\b)[a-z0-9]"
+)
+# Rankings de productos vendidos son de ventas, aunque digan "top".
+SALES_TERMS = re.compile(r"\bvend\w*\b|\bventas?\b")
 LIST_FOLLOWUP = re.compile(
     r"\b(?:detall\w*|desglos\w*|proveedor|total|esas\s+compras|esas\s+facturas|"
     r"siguientes|otra\s+pagina|pagina\s+\d+)\b"
@@ -194,6 +204,8 @@ def parse_purchase_ranking_request(
     correction = inherited_limit is not None and RANKING_FOLLOWUP.search(text) is not None
     if (not explicit_ranking and not correction) or AUDIT_TERMS.search(text):
         return None
+    if SALES_TERMS.search(text) and not re.search(r"\bcompr\w*\b", text):
+        return None
     periods, clarification = resolve_calendar_months(
         message, purchase_cutoff, domain_label="el ranking de compras"
     )
@@ -220,9 +232,13 @@ def parse_purchase_period_request(
     text = normalize_query_text(message)
     if AUDIT_TERMS.search(text) or SINGLE_INVOICE.search(text):
         return None
-    has_purchase = bool(re.search(r"\b(?:compras?|facturas?)\b", text))
+    has_purchase = bool(re.search(r"\b(?:compras?|facturas?|comprad[oa]s?)\b", text))
     is_summary = has_purchase and SUMMARY_TERMS.search(text) is not None
     has_month = bool(_requested_months(text, parse_cutoff(purchase_cutoff)))
+    if not has_month and not inherited_periods and (
+        LAST_PURCHASE.search(text) or SUPPLIER_HISTORY.search(text)
+    ):
+        return None
     explicit_list = has_purchase and (LIST_TERMS.search(text) is not None or has_month)
     inherit_details = (
         bool(inherited_periods)

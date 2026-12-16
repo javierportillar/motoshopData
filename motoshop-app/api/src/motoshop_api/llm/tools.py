@@ -6,6 +6,7 @@ TOOL_DEFINITIONS exporta specs OpenAI-compatible para function calling.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import re
@@ -23,6 +24,14 @@ except ImportError:
         return f"TRIM(COALESCE({raw_column}, '')) NOT IN ('', '222222222')"
 
 logger = logging.getLogger(__name__)
+
+
+def _fold(text: str) -> str:
+    """Minúsculas sin tildes, para comparar nombres escritos de distintas formas."""
+    return (
+        unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode("ascii")
+        .lower().strip()
+    )
 
 
 def _json_safe(value):
@@ -1466,9 +1475,9 @@ class ToolExecutor:
         }
 
     def get_vendedor_performance(
-        self, vendedor_id: str | None = None, period: str = "month"
+        self, vendedor_id: str | None = None, period: str = "month", limit: int = 50
     ) -> dict:
-        """Performance de vendedores. Si no se especifica ID, top 5.
+        """Performance de vendedores sobre facturas válidas (sin anuladas).
 
         period: 'day' (último día), 'week' (7 días), 'month' (mes actual), 'all' (histórico).
         """
@@ -1486,29 +1495,44 @@ class ToolExecutor:
         else:  # month (default)
             since = d.replace(day=1).isoformat()
 
-        where_v = "AND nit_vendedor = ?" if vendedor_id else ""
+        from motoshop_api.metrics.repo_duckdb import _VALID_SALES_HEADERS_CTE
+
+        limit = max(1, min(int(limit), 200))
+        where_v = "AND TRIM(COALESCE(nit_vendedor, '')) = ?" if vendedor_id else ""
         params: list = [since, d.isoformat()]
         if vendedor_id:
-            params.append(vendedor_id)
+            params.append(str(vendedor_id).strip())
+        params.append(limit)
 
         rows = self._con.execute(
             f"""
-            SELECT COALESCE(NULLIF(nit_vendedor,''),'SIN_ASIGNAR') AS nit,
-                   COALESCE(NULLIF(nombre_vendedor,''),'Sin asignar') AS nombre,
-                   COUNT(*) AS facturas, ROUND(SUM(total_factura),2) AS total
-            FROM silver_fact_ventas
+            WITH validas AS ({_VALID_SALES_HEADERS_CTE})
+            SELECT COALESCE(NULLIF(TRIM(nit_vendedor),''),'SIN_ASIGNAR') AS nit,
+                   COALESCE(MAX(NULLIF(TRIM(nombre_vendedor),'')),'Sin asignar') AS nombre,
+                   COUNT(*) AS facturas, ROUND(SUM(total_factura),2) AS total,
+                   ROUND(SUM(total_factura) / NULLIF(COUNT(*), 0), 2) AS ticket
+            FROM validas
             WHERE business_date >= ? AND business_date <= ? {where_v}
-            GROUP BY nit_vendedor, nombre_vendedor ORDER BY total DESC LIMIT 5
+            GROUP BY 1 ORDER BY total DESC LIMIT ?
         """,
             params,
         ).fetchall()
-        return {
-            "period": period,
-            "vendedores": [
-                {"nit": r[0], "nombre": r[1], "facturas": int(r[2]), "total": float(r[3])}
-                for r in rows
-            ],
+        vendedores = [
+            {"nit": r[0], "nombre": r[1], "facturas": int(r[2]), "total": float(r[3] or 0),
+             "ticket_promedio": float(r[4] or 0)}
+            for r in rows
+        ]
+        total = sum(item["total"] for item in vendedores)
+        sin_asignar = sum(item["total"] for item in vendedores if item["nit"] == "SIN_ASIGNAR")
+        result = {
+            "period": period, "desde": since, "hasta": d.isoformat(), "vendedores": vendedores,
         }
+        if total and sin_asignar / total > 0.5:
+            result["advertencias"] = [
+                f"El {round(sin_asignar / total * 100)}% de las ventas no tiene vendedor "
+                "registrado en la factura; el reparto por vendedor no es representativo."
+            ]
+        return result
 
     def get_inventory_value(self) -> dict:
         """Valor total del inventario, usando último costo de compra disponible."""
@@ -1552,10 +1576,20 @@ class ToolExecutor:
         v2 = float(r2[0] or 0)
         delta = round((v2 - v1) / v1 * 100, 1) if v1 else None
         return {
-            "period_1": {"ventas": v1, "facturas": int(r1[1] or 0)},
-            "period_2": {"ventas": v2, "facturas": int(r2[1] or 0)},
+            "period_1": {"ventas": v1, "facturas": self._month_invoice_count(period_1, r1[1])},
+            "period_2": {"ventas": v2, "facturas": self._month_invoice_count(period_2, r2[1])},
             "delta_pct": delta,
         }
+
+    def _month_invoice_count(self, month: str, mart_fallback) -> int:
+        """Facturas válidas distintas del mes; el mart por SKU solo como respaldo."""
+        try:
+            start = datetime.strptime(f"{month}-01", "%Y-%m-%d").date()
+        except ValueError:
+            return int(mart_fallback or 0)
+        end = (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        counts = self._valid_invoice_counts_by_day(start, end)
+        return sum(counts.values()) if counts is not None else int(mart_fallback or 0)
 
     def get_abc_distribution(self) -> dict:
         """Distribución ABC del último mes."""
@@ -3250,26 +3284,35 @@ class ToolExecutor:
         ).fetchall()
         cat_map = {r[0]: {"nombre": r[1], "precio_venta": float(r[2] or 0), "costo": float(r[3] or 0), "stock_catalogo": float(r[4] or 0)} for r in cat_rows}
 
-        # Alertas de quiebre
-        alert_rows = self._con.execute(
-            f"""
-            SELECT sku, dias_hasta_quiebre, urgencia
-            FROM gold_alertas_quiebre
-            WHERE sku IN ({placeholders})
-        """,
-            skus,
-        ).fetchall()
+        # Alertas y dormidos son complementarios: si una empresa no tiene esas
+        # tablas, la tool sigue respondiendo ventas, stock y catálogo.
+        omitted: list[str] = []
+        try:
+            alert_rows = self._con.execute(
+                f"""
+                SELECT sku, dias_hasta_quiebre, urgencia
+                FROM gold_alertas_quiebre
+                WHERE sku IN ({placeholders})
+            """,
+                skus,
+            ).fetchall()
+        except Exception:
+            alert_rows = []
+            omitted.append("alerta_quiebre")
         alert_map = {r[0]: {"dias_quiebre": int(r[1] or 0), "urgencia": r[2]} for r in alert_rows}
 
-        # Dormidos
-        dorm_rows = self._con.execute(
-            f"""
-            SELECT cod_producto, dias_sin_venta
-            FROM gold_mart_productos_dormidos
-            WHERE cod_producto IN ({placeholders}) AND dias_sin_venta < 5000
-        """,
-            skus,
-        ).fetchall()
+        try:
+            dorm_rows = self._con.execute(
+                f"""
+                SELECT cod_producto, dias_sin_venta
+                FROM gold_mart_productos_dormidos
+                WHERE cod_producto IN ({placeholders}) AND dias_sin_venta < 5000
+            """,
+                skus,
+            ).fetchall()
+        except Exception:
+            dorm_rows = []
+            omitted.append("dias_sin_venta")
         dorm_map = {r[0]: int(r[1] or 0) for r in dorm_rows}
 
         productos = []
@@ -3295,11 +3338,21 @@ class ToolExecutor:
             }
             productos.append(producto)
 
-        return {
+        missing = [sku for sku in skus if sku not in cat_map]
+        result = {
             "period": period,
-            "productos": productos,
-            "total": len(productos),
+            "productos": [item for item in productos if item["codigo"] not in missing],
+            "total": len(productos) - len(missing),
         }
+        if missing:
+            result["codigos_no_encontrados"] = missing
+            result["hint"] = (
+                "Esos códigos no existen en el catálogo: buscalos con search_products "
+                "y volvé a llamar con los códigos exactos."
+            )
+        if omitted:
+            result["campos_no_disponibles"] = omitted
+        return result
 
     def get_top_clientes(self, period: str = "month", limit: int = 10) -> dict:
         """Top clientes identificados por total facturado (day, week, month, all).
@@ -3434,6 +3487,323 @@ class ToolExecutor:
             ],
         }
 
+    # ── Listados completos (exportables) ─────────────────────────────────
+
+    def _range(self, date_from: str, date_to: str, default_days: int) -> tuple[str, str]:
+        """Rango [desde, hasta] validado; por defecto termina en el último dato."""
+        end_default = self._get_max_date() or date.today()
+        end = date.fromisoformat(date_to[:10]) if date_to else end_default
+        start = (
+            date.fromisoformat(date_from[:10]) if date_from
+            else end - timedelta(days=default_days)
+        )
+        if start > end:
+            raise ValueError("date_from no puede ser posterior a date_to.")
+        return start.isoformat(), end.isoformat()
+
+    def get_listado_productos(
+        self,
+        proveedor: str = "",
+        solo_con_stock: bool = False,
+        window_days: int = 180,
+        limit: int = 10000,
+    ) -> dict:
+        """Todos los productos con proveedor, stock, precio y ventas recientes."""
+        from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
+
+        window_days = max(30, min(int(window_days), 730))
+        limit = max(1, min(int(limit), 10000))
+        repo = DuckDBMetricsRepo(db_path=self.duckdb_path, tenant=self.tenant)
+        # Una sola página con todo: MotoShop tiene ~6.700 productos (2026-12-16).
+        data = repo.get_product_analytics(
+            window_days=window_days, page=1, page_size=20000, sort="revenue_win", order="desc"
+        )
+        wanted = _fold(proveedor) if proveedor else ""
+        rows = []
+        for item in data.get("items", []):
+            if item.get("es_servicio"):
+                continue
+            stock = float(item.get("cantidad_actual") or 0)
+            if solo_con_stock and stock <= 0:
+                continue
+            supplier = (item.get("proveedor") or "").strip()
+            if wanted and wanted not in _fold(supplier):
+                continue
+            rows.append({
+                "codigo": str(item.get("cod_producto") or "").strip(),
+                "nombre": item.get("nombre"),
+                "proveedor": supplier or "Sin compras registradas",
+                "stock": round(stock, 2),
+                # Sin costo ni valor de inventario: igual que el catálogo, hasta
+                # que exista el permiso de ver costos en el asistente.
+                "precio_venta": item.get("precio"),
+                "unidades_vendidas_ventana": item.get("unidades_win"),
+                "ultima_venta": item.get("ultima_venta"),
+                "dias_sin_venta": item.get("dias_sin_venta"),
+                "ultima_compra": item.get("ultima_compra"),
+                "abc": item.get("abc"),
+                "estado": item.get("estado"),
+            })
+        total = len(rows)
+        rows = rows[:limit]
+        con_stock = sum(1 for row in rows if row["stock"] > 0)
+        negativos = sum(1 for row in rows if row["stock"] < 0)
+        sin_proveedor = sum(1 for row in rows if row["proveedor"] == "Sin compras registradas")
+        stock_note = (
+            "stock del inventario del ERP"
+            if self.tenant.casefold() == "masvital"
+            else "stock estimado como compras menos ventas"
+        )
+        cutoff = (data.get("data_freshness") or {}).get("sales_cutoff") if isinstance(
+            data.get("data_freshness"), dict
+        ) else None
+        filtro = f" del proveedor «{proveedor}»" if proveedor else ""
+        if not rows:
+            return {
+                "status": "empty",
+                "productos": [],
+                "respuesta_fallback": f"No encontré productos{filtro} con esos filtros.",
+                "sources": [], "freshness": [],
+            }
+        muestra = "\n".join(
+            f"- {row['codigo']} · {row['nombre']} · {row['proveedor']} · stock {row['stock']:g}"
+            for row in rows[:10]
+        )
+        return {
+            "status": "complete",
+            "total_disponible": total,
+            "truncado": total > len(rows),
+            "productos": rows,
+            "advertencias": [
+                f"El proveedor es el de la última compra de cada producto; {stock_note}.",
+                f"Ventas de los últimos {window_days} días.",
+            ] + (
+                [f"{negativos} productos tienen stock negativo: revisalos en el inventario."]
+                if negativos else []
+            ),
+            "respuesta_fallback": (
+                f"Listado de {len(rows)} productos{filtro}: {con_stock} con stock y "
+                f"{sin_proveedor} sin compras registradas. El proveedor es el de la última "
+                f"compra; {stock_note}.\n{muestra}"
+                + ("\n… (pedímelo en Excel para la lista completa)" if len(rows) > 10 else "")
+            ),
+            "sources": [{"source_id": "duckdb-productos", "domain": "inventory", "kind": "duckdb",
+                         "citation": "Catálogo de productos con compras y ventas",
+                         "cutoff_at": cutoff, "status": "used"}],
+            "freshness": [],
+        }
+
+    def get_proveedores_resumen(self, date_from: str = "", date_to: str = "") -> dict:
+        """Todos los proveedores con compras en el rango, sin el tope de 10."""
+        from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
+
+        start, end = self._range(date_from, date_to, 365)
+        repo = DuckDBMetricsRepo(db_path=self.duckdb_path, tenant=self.tenant)
+        data = repo.get_analisis_proveedores(start, end)
+        rows = [
+            {
+                "nit": row.get("nit"),
+                "proveedor": row.get("nombre"),
+                "compras": row.get("num_documentos"),
+                "total_comprado": row.get("total_compras"),
+                "participacion_pct": row.get("pct_del_total"),
+                "primera_compra": row.get("primera_compra"),
+                "ultima_compra": row.get("ultima_compra"),
+                "dias_desde_ultima_compra": row.get("dias_desde_ultima_compra"),
+                "frecuencia_dias_promedio": row.get("frecuencia_dias_promedio"),
+                "ventas_de_sus_productos": row.get("revenue_periodo"),
+                "unidades_vendidas": row.get("unidades_vendidas"),
+                "productos_vendidos": row.get("skus_vendidos"),
+            }
+            for row in data.get("proveedores", [])
+        ]
+        if not rows:
+            return {
+                "status": "empty", "proveedores": [],
+                "respuesta_fallback": f"No hay compras registradas entre {start} y {end}.",
+                "sources": [], "freshness": [],
+            }
+        muestra = "\n".join(
+            f"{index}. {row['proveedor']} · {row['compras']} compras · "
+            f"${row['total_comprado']:,.0f}".replace(",", ".")
+            for index, row in enumerate(rows[:10], start=1)
+        )
+        return {
+            "status": "complete",
+            "desde": start, "hasta": end,
+            "total_proveedores": len(rows),
+            "total_comprado": data.get("total_compras"),
+            "proveedores": rows,
+            "advertencias": [
+                "Las ventas de cada proveedor se atribuyen al último proveedor que trajo "
+                "cada producto; no son las unidades exactas de sus compras.",
+            ],
+            "respuesta_fallback": (
+                f"Entre {start} y {end} le compraste a {len(rows)} proveedores. "
+                f"Los de mayor compra:\n{muestra}"
+                + ("\n… (pedímelo en Excel para la lista completa)" if len(rows) > 10 else "")
+            ),
+            "sources": [{"source_id": "duckdb-compras-proveedor", "domain": "purchases",
+                         "kind": "duckdb", "citation": "Compras por proveedor",
+                         "cutoff_at": end, "status": "used"}],
+            "freshness": [],
+        }
+
+    def get_clientes_recurrentes(
+        self, date_from: str = "", date_to: str = "", min_compras: int = 2, limit: int = 500
+    ) -> dict:
+        """Clientes identificados con al menos `min_compras` facturas en el rango."""
+        from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
+
+        start, end = self._range(date_from, date_to, 365)
+        min_compras = max(1, min(int(min_compras), 100))
+        limit = max(1, min(int(limit), 2000))
+        repo = DuckDBMetricsRepo(db_path=self.duckdb_path, tenant=self.tenant)
+        rows: list[dict] = []
+        summary: dict = {}
+        for page in range(1, 31):
+            data = repo.get_clientes(
+                start, end, page=page, page_size=100, sort_by="facturas", sort_order="desc"
+            )
+            summary = summary or data.get("resumen") or {}
+            items = data.get("items") or []
+            reached_floor = False
+            for item in items:
+                if int(item.get("facturas") or 0) < min_compras:
+                    reached_floor = True
+                    break
+                rows.append({
+                    "nit": item.get("customer_id"),
+                    "cliente": item.get("nombre_canonico"),
+                    "compras": item.get("facturas"),
+                    "total_comprado": item.get("ventas_total"),
+                    "ticket_promedio": item.get("ticket_promedio"),
+                    "primera_compra": item.get("primera_compra"),
+                    "ultima_compra": item.get("ultima_compra"),
+                })
+            if reached_floor or len(rows) >= limit or len(items) < 100:
+                break
+        rows = rows[:limit]
+        ventas = float(summary.get("ventas_totales_validas") or 0)
+        sin_identificar = float(summary.get("ventas_sin_identificar") or 0)
+        pct_sin = round(sin_identificar / ventas * 100, 1) if ventas else None
+        nota = (
+            f"El {pct_sin}% de las ventas del período fue a consumidor final o sin NIT, "
+            "así que esos compradores no se pueden seguir."
+            if pct_sin is not None else ""
+        )
+        if pct_sin is not None and pct_sin >= 90:
+            # MotoShop 2026-12-16: 97,2% a consumidor final y 11 clientes con NIT.
+            nota += (
+                " En este negocio casi nadie factura con NIT: los clientes identificados "
+                "son muy pocos y no representan a la clientela."
+            )
+        if not rows:
+            return {
+                "status": "empty", "clientes": [], "resumen": summary,
+                "respuesta_fallback": (
+                    f"No hay clientes identificados con {min_compras} o más compras entre "
+                    f"{start} y {end}. {nota}"
+                ).strip(),
+                "sources": [], "freshness": [],
+            }
+        muestra = "\n".join(
+            f"{index}. {row['cliente']} · {row['compras']} compras · "
+            f"${row['total_comprado']:,.0f}".replace(",", ".")
+            + f" · última {row['ultima_compra']}"
+            for index, row in enumerate(rows[:10], start=1)
+        )
+        return {
+            "status": "complete",
+            "desde": start, "hasta": end, "min_compras": min_compras,
+            "clientes_identificados_periodo": summary.get("clientes_identificados"),
+            "clientes": rows,
+            "advertencias": [nota] if nota else [],
+            "respuesta_fallback": (
+                f"Entre {start} y {end}, {len(rows)} clientes identificados compraron "
+                f"{min_compras} o más veces. {nota}\n{muestra}"
+                + ("\n… (pedímelo en Excel para la lista completa)" if len(rows) > 10 else "")
+            ),
+            "sources": [{"source_id": "duckdb-clientes", "domain": "sales", "kind": "duckdb",
+                         "citation": "Facturas de venta válidas por cliente",
+                         "cutoff_at": end, "status": "used"}],
+            "freshness": [],
+        }
+
+    def get_estado_pipeline(self) -> dict:
+        """Últimas corridas del pipeline y hasta qué fecha llegan los datos."""
+        freshness = self.get_data_freshness()
+        cutoffs = freshness.get("por_tabla") or {}
+        datos = (
+            f"Ventas hasta {cutoffs.get('silver_fact_ventas') or 'sin dato'}, "
+            f"compras hasta {cutoffs.get('silver_fact_compras') or 'sin dato'}."
+        )
+        try:
+            from motoshop_api.pipeline_runs.repo import PipelineRunsRepo
+
+            repo = PipelineRunsRepo(tenant=self.tenant)
+            runs = repo.list_runs(limit=10)
+        except Exception as exc:
+            logger.warning(
+                "pipeline_status_unavailable tenant=%s error_type=%s",
+                self.tenant, type(exc).__name__,
+            )
+            return {
+                "status": "partial",
+                "corridas": [],
+                "fechas_de_datos": cutoffs,
+                "respuesta_fallback": (
+                    f"No pude leer el historial de corridas del pipeline. {datos}"
+                ),
+                "sources": [], "freshness": [],
+            }
+        corridas = [
+            {
+                "inicio": str(run.get("started_at") or ""),
+                "fin": str(run.get("finished_at") or ""),
+                "estado": run.get("status"),
+                "duracion_segundos": run.get("duration_seconds"),
+                "filas_procesadas": run.get("rows_processed"),
+                "disparada_por": run.get("triggered_by"),
+                "error": (str(run.get("error_message") or "")[:300] or None),
+            }
+            for run in runs
+        ]
+        sales_cutoff = str(cutoffs.get("silver_fact_ventas") or "")[:10]
+        last_start = corridas[0]["inicio"][:10] if corridas else ""
+        historial_atrasado = bool(sales_cutoff and last_start and last_start < sales_cutoff)
+        if not corridas:
+            texto = f"No hay corridas registradas del pipeline. {datos}"
+        elif historial_atrasado:
+            # MotoShop 2026-12-16: datos al día, pero el historial de corridas se
+            # quedó en el 28/11. La fecha de los datos es la referencia confiable.
+            texto = (
+                f"Los datos están actualizados: {datos} Pero el historial de corridas no se "
+                f"actualiza desde {last_start}, así que no puedo decir si la última corrida "
+                "falló. Conviene revisar el registro de corridas en el PC del negocio."
+            )
+        else:
+            last = corridas[0]
+            fallidas = sum(1 for run in corridas if run["estado"] not in {"success", "running"})
+            texto = (
+                f"Última corrida: {last['estado']}, empezó {last['inicio'][:16]}"
+                + (f" y terminó {last['fin'][:16]}" if last["fin"] else "")
+                + f". De las últimas {len(corridas)}, {fallidas} fallaron. {datos}"
+            )
+            last_error = next((run["error"] for run in corridas if run["error"]), None)
+            if last_error:
+                texto += f"\nÚltimo error registrado: {last_error[:200]}"
+        return {
+            "status": "partial" if historial_atrasado else "complete",
+            "historial_atrasado": historial_atrasado,
+            "corridas": corridas,
+            "fechas_de_datos": cutoffs,
+            "respuesta_fallback": texto,
+            "sources": [{"source_id": "pipeline-runs", "domain": "pipeline", "kind": "duckdb",
+                         "citation": "Historial de corridas del pipeline", "status": "used"}],
+            "freshness": [],
+        }
+
     def get_cohortes_clientes(self, limit: int = 6) -> dict:
         """Retención de cohortes de clientes: cuántos compran mes a mes desde su primer compra."""
         limit = max(1, min(int(limit), 12))
@@ -3499,6 +3869,28 @@ class ToolExecutor:
         "quarter": 90,
         "year": 365,
     }
+    _VALID_PERIODS = ("day", "week", "month", "quarter", "year", "all", "custom")
+
+    # Qué contiene cada reporte predefinido; se le devuelve al agente cuando
+    # pide un tipo que no existe, para que no sustituya un pedido por otro.
+    _REPORT_TYPES = {
+        "ventas_resumen": (
+            "ventas por día (por mes si el rango supera 62 días) con facturas y ticket "
+            "promedio, más una hoja con los productos con más ventas"
+        ),
+        "top_productos": "productos con más ventas del período (por valor) con unidad, cantidad y participación",
+        "inventario_critico": "productos en riesgo de quiebre de stock (foto al corte, sin fechas)",
+        "productos_dormidos": "productos con stock y 60 o más días sin venta (foto al corte, sin fechas)",
+    }
+    _REPORT_FORMATS = {
+        "excel": "excel", "xlsx": "excel", "xls": "excel",
+        "pdf": "pdf",
+        "word": "word", "docx": "word", "doc": "word",
+    }
+    # Filas máximas de la tabla principal por formato: un PDF o Word de miles
+    # de filas no se lee; un Excel sí.
+    _REPORT_ROW_CAP = {"excel": 2000, "pdf": 200, "word": 200}
+    _SERIES_DAILY_MAX_DAYS = 62
 
     def _resolve_report_window(
         self,
@@ -3515,6 +3907,10 @@ class ToolExecutor:
         from datetime import datetime
 
         period = str(period or "month").lower().strip()
+        if period not in self._VALID_PERIODS:
+            raise ValueError(
+                f"period '{period}' no es válido. Valores válidos: {', '.join(self._VALID_PERIODS)}."
+            )
 
         def _parse(value: str | None, field: str) -> date | None:
             if not value:
@@ -3553,12 +3949,108 @@ class ToolExecutor:
                 "period='custom' requiere date_from (YYYY-MM-DD). Sin fecha de inicio no puedo acotar el análisis."
             )
 
-        days = self._PERIOD_DAYS.get(period)
-        if days is None:
-            days = self._PERIOD_DAYS["month"]
+        days = self._PERIOD_DAYS[period]
         since = max_date - timedelta(days=days - 1) if days > 1 else max_date
         label = f"{since.isoformat()} a {until.isoformat()} (últimos {days} día{'s' if days > 1 else ''})"
         return since, until, label
+
+    def _valid_invoice_counts_by_day(self, since: date, until: date) -> dict[date, int] | None:
+        """Facturas de venta válidas distintas por día, leídas de Silver.
+
+        No suma ``num_facturas`` del mart por SKU: ese conteo es por día y
+        producto, así que una factura con cinco productos se contaría cinco
+        veces. Excluye anuladas y la clase S16, igual que el mart de ventas.
+        """
+        try:
+            rows = self._con.execute(
+                """
+                SELECT business_date,
+                       COUNT(DISTINCT TRIM(num_documento) || '-' || TRIM(cod_clase))
+                FROM silver_fact_ventas
+                WHERE business_date >= ? AND business_date <= ?
+                  AND UPPER(TRIM(COALESCE(estado_documento, ''))) != 'A'
+                  AND TRIM(COALESCE(cod_clase, '')) NOT IN ('', 'S16')
+                  AND TRIM(COALESCE(num_documento, '')) != ''
+                GROUP BY business_date
+                """,
+                [since.isoformat(), until.isoformat()],
+            ).fetchall()
+        except Exception:
+            logger.warning("report_invoice_count_unavailable tenant=%s", self.tenant)
+            return None
+        return {row[0]: int(row[1] or 0) for row in rows}
+
+    def _report_top_products(
+        self, since_str: str, until_str: str, limit: int, ventas_total: float
+    ) -> tuple[list, list[list], int]:
+        """Productos con más ventas del rango, con su unidad de medida."""
+        from motoshop_api.metrics.repo_duckdb import _presentacion_to_unidad
+        from motoshop_api.reports.generator import ReportColumn
+
+        total = self._con.execute(
+            """
+            SELECT COUNT(DISTINCT cod_producto) FROM gold_mart_ventas_diarias_sku
+            WHERE business_date >= ? AND business_date <= ?
+            """,
+            [since_str, until_str],
+        ).fetchone()
+        total_available = int(total[0] or 0) if total else 0
+        has_unit = True
+        try:
+            db_rows = self._con.execute(
+                """
+                SELECT m.cod_producto, ANY_VALUE(m.nom_producto),
+                       ROUND(SUM(m.cantidad_total), 2), ROUND(SUM(m.valor_total), 2),
+                       ANY_VALUE(dp.presentacion)
+                FROM gold_mart_ventas_diarias_sku m
+                LEFT JOIN (
+                    SELECT cod_producto, ANY_VALUE(presentacion) AS presentacion
+                    FROM silver_dim_producto GROUP BY cod_producto
+                ) dp ON dp.cod_producto = m.cod_producto
+                WHERE m.business_date >= ? AND m.business_date <= ?
+                GROUP BY m.cod_producto
+                ORDER BY 4 DESC LIMIT ?
+                """,
+                [since_str, until_str, limit],
+            ).fetchall()
+        except Exception:
+            has_unit = False
+            db_rows = self._con.execute(
+                """
+                SELECT cod_producto, ANY_VALUE(nom_producto),
+                       ROUND(SUM(cantidad_total), 2), ROUND(SUM(valor_total), 2), NULL
+                FROM gold_mart_ventas_diarias_sku
+                WHERE business_date >= ? AND business_date <= ?
+                GROUP BY cod_producto
+                ORDER BY 4 DESC LIMIT ?
+                """,
+                [since_str, until_str, limit],
+            ).fetchall()
+
+        units = [_presentacion_to_unidad(r[4]) for r in db_rows] if has_unit else []
+        same_unit = has_unit and len(set(units)) == 1
+        columns = [ReportColumn("Código", "text"), ReportColumn("Producto", "text")]
+        if has_unit:
+            columns.append(ReportColumn("Unidad", "text"))
+        columns += [
+            # Solo se totaliza la cantidad si todos los productos comparten unidad.
+            ReportColumn("Cantidad vendida", "quantity", total=same_unit),
+            ReportColumn("Ventas", "money", total=True),
+            ReportColumn("% de las ventas", "percent"),
+        ]
+        rows = []
+        for index, r in enumerate(db_rows):
+            valor = float(r[3] or 0)
+            row = [r[0], r[1]]
+            if has_unit:
+                row.append(units[index])
+            row += [
+                float(r[2] or 0),
+                valor,
+                round(valor / ventas_total * 100, 2) if ventas_total else None,
+            ]
+            rows.append(row)
+        return columns, rows, total_available
 
     def generate_report(
         self,
@@ -3573,13 +4065,16 @@ class ToolExecutor:
 
         El rango de fechas del análisis es explícito: presets (day/week/month/
         quarter/year/all) o fechas exactas vía date_from/date_to (ISO YYYY-MM-DD).
-        El período resuelto se imprime en el documento y se devuelve en el
-        resultado para que el agente lo comunique al usuario.
+        Valores inválidos devuelven un error con las opciones válidas: nunca se
+        sustituye en silencio un reporte por otro.
         """
         from datetime import datetime
 
         from motoshop_api.reports.generator import (
+            ReportColumn,
             ReportData,
+            ReportMetric,
+            ReportTable,
             generate_excel,
             generate_pdf,
             generate_word,
@@ -3587,148 +4082,207 @@ class ToolExecutor:
         from motoshop_api.reports.storage import get_report_storage
         from motoshop_api.tenants import get_tenant_config
 
+        fmt = self._REPORT_FORMATS.get(str(format or "excel").lower().strip())
+        if fmt is None:
+            raise ValueError(f"Formato '{format}' no soportado. Formatos válidos: excel, pdf, word.")
+        report_type = str(report_type or "ventas_resumen").lower().strip()
+        if report_type not in self._REPORT_TYPES:
+            options = "; ".join(f"'{name}' = {desc}" for name, desc in self._REPORT_TYPES.items())
+            raise ValueError(
+                f"Tipo de reporte '{report_type}' no existe. Tipos válidos: {options}. "
+                "Si el usuario pidió otro contenido, no lo reemplaces por uno de estos: usá la "
+                "tool de consulta que devuelve esos datos (el sistema adjunta el archivo con su "
+                "resultado) o decile qué no se puede exportar."
+            )
+        try:
+            requested = int(limit)
+        except (TypeError, ValueError):
+            requested = 25
+        row_cap = self._REPORT_ROW_CAP[fmt]
+        limit = max(1, min(requested, row_cap))
+
         config = get_tenant_config(self.tenant)
         tenant_name = config.nombre if config else self.tenant.capitalize()
         brand_color = config.color_brand if config and config.color_brand else "#7B1818"
-        max_date = self._get_max_date()
-        if max_date is None:
+        snapshot_date = self._get_max_date()
+        if snapshot_date is None:
             return {"status": "empty", "summary": "No hay datos disponibles para generar el reporte."}
+
+        sales_report = report_type in ("ventas_resumen", "top_productos")
+        # Las ventas se anclan al mismo corte válido de Silver que usa el chat.
+        max_date = (self._get_valid_sales_cutoff() or snapshot_date) if sales_report else snapshot_date
         date_str = max_date.isoformat()
-        limit = max(5, min(int(limit), 100))
-
-        fmt = str(format or "excel").lower().strip()
-        if fmt in ("xlsx", "xls"):
-            fmt = "excel"
-        elif fmt == "docx":
-            fmt = "word"
-        if fmt not in ("excel", "pdf", "word"):
-            fmt = "excel"
-
-        report_type = str(report_type or "ventas_resumen").lower().strip()
-        if report_type not in (
-            "ventas_resumen",
-            "top_productos",
-            "inventario_critico",
-            "productos_dormidos",
-        ):
-            report_type = "top_productos"
-
-        # Solo los reportes de ventas tienen ventana temporal; los de
-        # inventario/dormidos son fotos al corte y no filtran por fechas.
-        applies_window = report_type in ("ventas_resumen", "top_productos")
-        period_label = f"foto al corte {date_str}"
+        generated_at = datetime.now().strftime("%d/%m/%Y %H:%M")
         since = until = max_date
-        if applies_window:
+        period_label = f"foto al corte {date_str}"
+        summary_metrics: dict[str, ReportMetric] = {}
+        extra_tables: list[ReportTable] = []
+        notes: list[tuple[str, str]] = [
+            ("Tipo de reporte", f"{report_type}: {self._REPORT_TYPES[report_type]}"),
+        ]
+        warnings: list[str] = []
+
+        if sales_report:
             since, until, period_label = self._resolve_report_window(
                 period, date_from, date_to, max_date
             )
-        since_str, until_str = since.isoformat(), until.isoformat()
-        generated_at = datetime.now().strftime("%d/%m/%Y %H:%M")
-
-        summary_metrics: dict[str, str] = {}
-
-        if report_type in ("ventas_resumen", "top_productos"):
-            title = f"Reporte de Ventas y Productos Más Vendidos — {tenant_name}"
-            subtitle = f"Período analizado: {period_label} · Generado el {generated_at}"
-            columns = [
-                "Código SKU",
-                "Nombre del Producto",
-                "Cantidad Vendida",
-                "Total Facturado (COP)",
-            ]
-
-            kpis = self._con.execute(
+            since_str, until_str = since.isoformat(), until.isoformat()
+            daily = self._con.execute(
                 """
-                SELECT ROUND(COALESCE(SUM(valor_total),0),2),
-                       COALESCE(SUM(num_facturas),0)
+                SELECT business_date, ROUND(COALESCE(SUM(valor_total), 0), 2)
                 FROM gold_mart_ventas_diarias_sku
                 WHERE business_date >= ? AND business_date <= ?
-            """,
+                GROUP BY business_date ORDER BY business_date
+                """,
                 [since_str, until_str],
-            ).fetchone()
-            ventas_total = float(kpis[0] or 0)
-            facturas_total = int(kpis[1] or 0)
+            ).fetchall()
+            sales_by_day = {r[0]: float(r[1] or 0) for r in daily}
+            invoices_by_day = self._valid_invoice_counts_by_day(since, until)
+            if invoices_by_day is None:
+                approx = self._con.execute(
+                    """
+                    SELECT business_date, COALESCE(SUM(num_facturas), 0)
+                    FROM gold_mart_ventas_diarias_sku
+                    WHERE business_date >= ? AND business_date <= ?
+                    GROUP BY business_date
+                    """,
+                    [since_str, until_str],
+                ).fetchall()
+                invoices_by_day = {r[0]: int(r[1] or 0) for r in approx}
+                warnings.append(
+                    "Las facturas son aproximadas: no se pudo leer el encabezado de ventas y una "
+                    "factura con varios productos puede contarse más de una vez."
+                )
+            ventas_total = round(sum(sales_by_day.values()), 2)
+            facturas_total = sum(invoices_by_day.values())
+            ticket = ventas_total / facturas_total if facturas_total else None
+
+            top_columns, top_rows, top_available = self._report_top_products(
+                since_str, until_str, limit, ventas_total
+            )
             summary_metrics = {
-                "Total Ventas Período": f"${ventas_total:,.0f} COP".replace(",", "."),
-                "Total Facturas": f"{facturas_total:,}".replace(",", "."),
-                "Ticket Promedio": f"${(ventas_total / facturas_total if facturas_total else 0):,.0f} COP".replace(
-                    ",", "."
-                ),
-                "Período Analizado": period_label,
-                "Fecha de Corte de Datos": date_str,
+                "Ventas del período": ReportMetric(ventas_total, "money"),
+                "Facturas": ReportMetric(facturas_total, "integer"),
+                "Ticket promedio": ReportMetric(ticket, "money"),
+                "Productos vendidos": ReportMetric(top_available, "integer"),
             }
 
-            db_rows = self._con.execute(
-                """
-                SELECT cod_producto, nom_producto, ROUND(SUM(cantidad_total),2) AS cantidad, ROUND(SUM(valor_total),2) AS valor
-                FROM gold_mart_ventas_diarias_sku
-                WHERE business_date >= ? AND business_date <= ?
-                GROUP BY cod_producto, nom_producto
-                ORDER BY valor DESC LIMIT ?
-            """,
-                [since_str, until_str, limit],
-            ).fetchall()
-            rows = [[r[0], r[1], float(r[2] or 0), float(r[3] or 0)] for r in db_rows]
-
-        elif report_type == "inventario_critico":
-            title = f"Reporte de Inventario Crítico y Quiebre de Stock — {tenant_name}"
-            subtitle = (
-                f"Foto al corte {date_str} (sin ventana temporal) · Generado el {generated_at}"
-            )
-            columns = [
-                "Código SKU",
-                "Producto",
-                "Stock Actual",
-                "Demanda Predicha",
-                "Días Quiebre",
-                "Urgencia",
+            if report_type == "ventas_resumen":
+                monthly = (until - since).days + 1 > self._SERIES_DAILY_MAX_DAYS
+                buckets: dict = {}
+                for day in sorted(set(sales_by_day) | set(invoices_by_day)):
+                    key = day.strftime("%Y-%m") if monthly else day
+                    bucket = buckets.setdefault(key, [0.0, 0])
+                    bucket[0] += sales_by_day.get(day, 0.0)
+                    bucket[1] += invoices_by_day.get(day, 0)
+                columns = [
+                    ReportColumn("Mes", "text") if monthly else ReportColumn("Fecha", "date"),
+                    ReportColumn("Facturas", "integer", total=True),
+                    ReportColumn("Ventas", "money", total=True),
+                    ReportColumn("Ticket promedio", "money"),
+                ]
+                rows = [
+                    [key, int(count), round(value, 2), (value / count) if count else None]
+                    for key, (value, count) in buckets.items()
+                ]
+                total_available = len(rows)
+                extra_tables.append(
+                    ReportTable(
+                        "Top productos",
+                        top_columns,
+                        top_rows,
+                        title=f"Productos con más ventas ({len(top_rows)} de {top_available})",
+                    )
+                )
+                title = f"Resumen de Ventas — {tenant_name}"
+                sheet_name = "Ventas por mes" if monthly else "Ventas por día"
+            else:
+                columns, rows, total_available = top_columns, top_rows, top_available
+                title = f"Productos con Más Ventas — {tenant_name}"
+                sheet_name = "Top productos"
+            subtitle = f"Período analizado: {period_label} · Generado el {generated_at}"
+            notes += [
+                ("Período", period_label),
+                ("Ventas", "Suma del detalle de factura, neta de devoluciones (gold_mart_ventas_diarias_sku)."),
+                ("Facturas", "Facturas de venta válidas distintas, sin anuladas ni clase S16 (silver_fact_ventas)."),
+                ("Cantidades", "Cada producto en su propia unidad; solo se totalizan si todos comparten unidad."),
+                ("Orden", "Productos ordenados por valor vendido."),
             ]
-
+        elif report_type == "inventario_critico":
+            title = f"Inventario Crítico y Quiebre de Stock — {tenant_name}"
+            sheet_name = "Inventario crítico"
+            subtitle = f"Foto al corte {date_str} (sin ventana temporal) · Generado el {generated_at}"
+            columns = [
+                ReportColumn("Código", "text"),
+                ReportColumn("Producto", "text"),
+                ReportColumn("Stock actual", "quantity"),
+                ReportColumn("Demanda predicha", "quantity"),
+                ReportColumn("Días hasta quiebre", "integer"),
+                ReportColumn("Urgencia", "text"),
+            ]
             db_rows = self._con.execute(
                 """
                 SELECT sku, nom_producto, stock_actual, demanda_predicha, dias_hasta_quiebre, urgencia
                 FROM gold_alertas_quiebre
                 ORDER BY dias_hasta_quiebre ASC LIMIT ?
-            """,
+                """,
                 [limit],
             ).fetchall()
             rows = [
-                [
-                    r[0],
-                    r[1],
-                    float(r[2] or 0),
-                    float(r[3] or 0),
-                    int(r[4] or 0),
-                    str(r[5] or "MEDIA"),
-                ]
+                [r[0], r[1], float(r[2] or 0), float(r[3] or 0), int(r[4] or 0), str(r[5] or "MEDIA")]
                 for r in db_rows
             ]
-            summary_metrics = {
-                "SKUs en Riesgo": str(len(rows)),
-                "Fecha de Corte": date_str,
-            }
-
-        elif report_type == "productos_dormidos":
-            title = f"Reporte de Productos Dormidos (Sin Venta) — {tenant_name}"
-            subtitle = (
-                f"Foto al corte {date_str} (sin ventana temporal) · Generado el {generated_at}"
-            )
-            columns = ["Código SKU", "Producto", "Stock Actual", "Días sin Venta"]
-
+            by_urgency = self._con.execute(
+                "SELECT COALESCE(urgencia, 'MEDIA'), COUNT(*) FROM gold_alertas_quiebre GROUP BY 1 ORDER BY 2 DESC"
+            ).fetchall()
+            total_available = sum(int(r[1] or 0) for r in by_urgency)
+            summary_metrics = {"Productos en riesgo": ReportMetric(total_available, "integer")}
+            for urgency, count in by_urgency[:4]:
+                summary_metrics[f"Urgencia {urgency}"] = ReportMetric(int(count or 0), "integer")
+            notes += [
+                ("Corte", f"Foto al {date_str}; este reporte no filtra por fechas."),
+                ("Cantidades", "Stock y demanda en la unidad de cada producto; no se totalizan."),
+                ("Orden", "Primero los productos con menos días hasta el quiebre."),
+            ]
+        else:
+            title = f"Productos Dormidos (Sin Venta) — {tenant_name}"
+            sheet_name = "Productos dormidos"
+            subtitle = f"Foto al corte {date_str} (sin ventana temporal) · Generado el {generated_at}"
+            columns = [
+                ReportColumn("Código", "text"),
+                ReportColumn("Producto", "text"),
+                ReportColumn("Stock actual", "quantity"),
+                ReportColumn("Días sin venta", "integer"),
+            ]
+            where = "WHERE dias_sin_venta >= 60 AND dias_sin_venta < 5000"
             db_rows = self._con.execute(
-                """
+                f"""
                 SELECT cod_producto, nom_producto, stock_actual, dias_sin_venta
-                FROM gold_mart_productos_dormidos
-                WHERE dias_sin_venta >= 60 AND dias_sin_venta < 5000
+                FROM gold_mart_productos_dormidos {where}
                 ORDER BY dias_sin_venta DESC LIMIT ?
-            """,
+                """,
                 [limit],
             ).fetchall()
             rows = [[r[0], r[1], float(r[2] or 0), int(r[3] or 0)] for r in db_rows]
-            summary_metrics = {
-                "Total Dormidos": str(len(rows)),
-                "Fecha de Corte": date_str,
-            }
+            count = self._con.execute(
+                f"SELECT COUNT(*) FROM gold_mart_productos_dormidos {where}"
+            ).fetchone()
+            total_available = int(count[0] or 0) if count else len(rows)
+            summary_metrics = {"Productos dormidos": ReportMetric(total_available, "integer")}
+            notes += [
+                ("Corte", f"Foto al {date_str}; este reporte no filtra por fechas."),
+                ("Criterio", "Productos con 60 o más días sin venta."),
+                ("Orden", "Primero los que llevan más días sin venta."),
+            ]
+
+        truncated = total_available > len(rows)
+        if truncated:
+            warnings.append(
+                f"La tabla principal muestra {len(rows)} de {total_available} filas"
+                + (f" (máximo {row_cap} en {fmt.upper()})." if requested > row_cap else ".")
+            )
+        notes.append(("Filas", f"{len(rows)} de {total_available} en la tabla principal."))
+        notes.extend(("Advertencia", text) for text in warnings)
 
         report_data = ReportData(
             title=title,
@@ -3738,10 +4292,13 @@ class ToolExecutor:
             columns=columns,
             rows=rows,
             summary_metrics=summary_metrics,
+            sheet_name=sheet_name,
+            extra_tables=extra_tables,
+            notes=notes,
         )
 
-        date_clean = date_str.replace("-", "_")
-        base_name = f"reporte_{report_type}_{self.tenant}_{date_clean}"
+        since_str, until_str = since.isoformat(), until.isoformat()
+        base_name = f"reporte_{report_type}_{self.tenant}_{until_str.replace('-', '_')}"
 
         if fmt == "excel":
             file_bytes = generate_excel(report_data)
@@ -3759,6 +4316,13 @@ class ToolExecutor:
         storage = get_report_storage()
         rec = storage.save_report(file_bytes, filename, mime_type, self.tenant, self.user_id)
 
+        summary = (
+            f"Archivo {fmt.upper()} generado: '{rec.filename}' "
+            f"({round(rec.file_size / 1024, 1)} KB). Período analizado: {period_label}. "
+            f"Comunicá este período al usuario."
+        )
+        if warnings:
+            summary += " Advertencias para comunicar: " + " ".join(warnings)
         return {
             "status": "success",
             "format": fmt,
@@ -3766,19 +4330,24 @@ class ToolExecutor:
             "download_url": rec.download_url,
             "file_size_kb": round(rec.file_size / 1024, 1),
             "records_count": len(rows),
+            "total_disponible": total_available,
+            "truncado": truncated,
+            "advertencias": warnings,
             "date_from": since_str,
             "date_to": until_str,
             "period_label": period_label,
             "expires_at": rec.expires_at_iso,
-            "summary": (
-                f"Archivo {fmt.upper()} generado exitosamente: '{rec.filename}' "
-                f"({round(rec.file_size / 1024, 1)} KB). Período analizado: {period_label}. "
-                f"Comunicá este período al usuario."
-            ),
+            "summary": summary,
         }
 
     def run(self, name: str, args: dict) -> dict:
-        """Ejecuta una tool por nombre. Devuelve dict JSON."""
+        """Ejecuta una tool por nombre. Devuelve dict JSON.
+
+        `last_error` guarda el tipo de la última falla para que el loop del
+        agente le explique al modelo qué pasó (contrato de errores), sin
+        cambiar lo que devuelve esta función.
+        """
+        self.last_error = None
         if not getattr(self, "_assistant_enabled", True) or name not in self._allowed_tools:
             logger.warning("tool_denied tenant=%s tool=%s", self.tenant, name)
             return {"error": "Tool not allowed for this tenant"}
@@ -3786,8 +4355,19 @@ class ToolExecutor:
         if not method:
             return {"error": f"Tool '{name}' not found"}
         try:
+            inspect.signature(method).bind(**args)
+        except TypeError:
+            self.last_error = {"type": "ArgumentError", "tool": name}
+            logger.warning(
+                "tool_argument_error tool=%s argument_keys=%s",
+                name,
+                sorted(str(key) for key in args),
+            )
+            return {"error": "Tool execution failed"}
+        try:
             return method(**args)
         except ValueError as exc:
+            self.last_error = {"type": type(exc).__name__, "tool": name}
             logger.warning(
                 "tool_validation_error tool=%s error_type=%s",
                 name,
@@ -3795,6 +4375,7 @@ class ToolExecutor:
             )
             return {"error": str(exc)}
         except Exception as exc:
+            self.last_error = {"type": type(exc).__name__, "tool": name}
             logger.warning(
                 "tool_error tool=%s argument_keys=%s error_type=%s",
                 name,
@@ -3993,12 +4574,17 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "get_vendedor_performance",
-            "description": "Performance de vendedores. Filtrable por período (day, week, month, all) y vendedor_id opcional.",
+            "description": (
+                "Ventas por vendedor (facturas válidas, sin anuladas): facturas, total y ticket "
+                "promedio. Filtrable por período (day, week, month, all) y vendedor_id (NIT). "
+                "Avisa si la mayoría de las facturas no tiene vendedor registrado."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "vendedor_id": {"type": "string"},
                     "period": {"type": "string", "enum": ["day", "week", "month", "all"], "default": "month"},
+                    "limit": {"type": "integer", "default": 50},
                 },
                 "required": [],
             },
@@ -4509,16 +5095,14 @@ TOOL_DEFINITIONS = [
         "function": {
             "name": "generate_report",
             "description": (
-                "Genera un archivo descargable en Excel (.xlsx), PDF (.pdf) o Word (.docx) "
-                "con datos de la empresa. Úsala SOLO cuando el usuario pida EXPLÍCITAMENTE "
-                "un archivo, exportación o descarga ('pasame un excel', 'exportame un pdf', "
-                "'descargame el reporte en word'). NO la uses para responder preguntas de "
-                "datos en el chat ('cuáles son los productos con stock bajo') — para eso usá "
-                "las tools de consulta como get_alerts_by_urgency, get_top_skus o get_dormidos. "
-                "Ante pedidos ambiguos, respondé en el chat con los datos y ofrecé la "
-                "exportación como opción. El documento indica el período analizado; "
-                "comunicáselo siempre al usuario. Los reportes de inventario y dormidos son "
-                "fotos al corte y no filtran por fechas."
+                "Archivo descargable (Excel, PDF o Word) de 4 reportes predefinidos: "
+                "'ventas_resumen' (ventas por día o mes, facturas, ticket y top productos), "
+                "'top_productos' (más vendidos por valor), 'inventario_critico' (riesgo de "
+                "quiebre) y 'productos_dormidos' (60+ días sin venta). Usala SOLO cuando el "
+                "usuario pida EXPLÍCITAMENTE un archivo; NO la uses para responder preguntas de "
+                "datos. Para exportar otros datos (compras, caja, reposición, catálogo, "
+                "vencimientos, clientes) llamá la tool de consulta: el sistema adjunta el "
+                "archivo. Comunicá período, advertencias y si la tabla quedó truncada."
             ),
             "parameters": {
                 "type": "object",
@@ -4557,7 +5141,10 @@ TOOL_DEFINITIONS = [
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Cantidad máxima de registros en la tabla (por defecto 25).",
+                        "description": (
+                            "Filas de la tabla principal (por defecto 25; hasta 2000 en Excel y 200 "
+                            "en PDF/Word). Si hay más, el resultado trae truncado=true y total_disponible."
+                        ),
                     },
                 },
                 "required": ["format"],
@@ -4652,6 +5239,84 @@ TOOL_DEFINITIONS = [
                 },
                 "required": [],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_listado_productos",
+            "description": (
+                "Listado COMPLETO de productos (todos, miles si hace falta): código, nombre, "
+                "proveedor de la última compra, "
+                "stock, precio, ventas recientes, ABC y estado. Usala para 'todos mis "
+                "productos', 'productos con su proveedor y cantidad disponible' o el inventario "
+                "completo de un proveedor. Para rankings usá las tools de ventas."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "proveedor": {"type": "string", "description": "Parte del nombre del proveedor."},
+                    "solo_con_stock": {"type": "boolean", "default": False},
+                    "window_days": {"type": "integer", "default": 180},
+                    "limit": {"type": "integer", "default": 10000},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_proveedores_resumen",
+            "description": (
+                "TODOS los proveedores con compras en un rango (por defecto el último año): "
+                "compras, total comprado, participación, primera y última compra, frecuencia "
+                "y ventas de sus productos. Usala para 'todos mis proveedores', 'a cuántos "
+                "proveedores les compré' o listas completas de proveedores."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "date_to": {"type": "string", "description": "YYYY-MM-DD"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_clientes_recurrentes",
+            "description": (
+                "Clientes identificados (por NIT en la factura) que compraron varias veces en "
+                "un rango: compras, total, ticket, primera y última compra. Excluye consumidor "
+                "final e informa qué parte de las ventas no tiene cliente. Usala para clientes "
+                "recurrentes, frecuentes o fieles, o la lista completa de clientes (min_compras=1)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "date_to": {"type": "string", "description": "YYYY-MM-DD"},
+                    "min_compras": {"type": "integer", "default": 2},
+                    "limit": {"type": "integer", "default": 500},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_estado_pipeline",
+            "description": (
+                "Estado de la actualización de datos: últimas corridas del pipeline (inicio, "
+                "fin, estado, error) y hasta qué fecha llegan ventas y compras. Usala para "
+                "'¿se actualizaron los datos?', '¿falló el pipeline?' o '¿por qué no aparece "
+                "la venta de hoy?'."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
 ]

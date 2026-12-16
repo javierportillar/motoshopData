@@ -24,6 +24,24 @@ from motoshop_api.config import settings
 logger = logging.getLogger(__name__)
 
 
+def _evidence(metadata: dict[str, Any]) -> list[Any]:
+    """Columna `evidence`: las fuentes del turno más la traza del agente.
+
+    La traza va como un elemento con `kind = "agent_trace"` (answer_id, tools
+    con argumentos, tokens por llamada, límites aplicados y cifras sin
+    respaldo). Nadie más lee esta columna, así que no hace falta migración.
+    """
+    evidence = list(metadata.get("sources") or [])
+    trace = metadata.get("trace")
+    if isinstance(trace, dict):
+        # Una traza nunca debe impedir guardar el turno: se fuerza a JSON simple.
+        try:
+            evidence.append(json.loads(json.dumps(trace, default=str)))
+        except (TypeError, ValueError):
+            pass
+    return evidence
+
+
 class ConversationRepository(Protocol):
     def list_conversations(
         self, tenant_id: str, user_id: str, limit: int = 30
@@ -196,6 +214,7 @@ class InMemoryConversationRepository:
                     "freshness": metadata.get("freshness", []),
                     "entity_refs": metadata.get("entity_refs", []),
                     "attachments": metadata.get("attachments", []),
+                    "evidence": _evidence(metadata),
                     "model": metadata.get("model"),
                     "provider": metadata.get("provider"),
                     "tokens_input": metadata.get("tokens_input", 0),
@@ -291,6 +310,7 @@ class SQLiteConversationRepository:
         result["freshness"] = json.loads(result.get("freshness") or "[]")
         result["entity_refs"] = json.loads(result.get("entity_refs") or "[]")
         result["attachments"] = json.loads(result.get("attachments") or "[]")
+        result["evidence"] = json.loads(result.get("evidence") or "[]")
         return result
 
     def list_conversations(
@@ -431,7 +451,7 @@ class SQLiteConversationRepository:
                     metadata.get("status", "success"),
                     metadata.get("error_code"),
                     assistant_at,
-                    json.dumps(metadata.get("sources", [])),
+                    json.dumps(_evidence(metadata), default=str),
                     json.dumps(metadata.get("freshness", [])),
                     json.dumps(metadata.get("entity_refs", [])),
                     json.dumps(metadata.get("attachments", [])),
@@ -617,7 +637,7 @@ class SupabaseConversationRepository:
             "request_id": request_id,
             "tools_used": metadata.get("tools_used", []),
             "sources": metadata.get("sources", []),
-            "evidence": metadata.get("sources", []),
+            "evidence": _evidence(metadata),
             "freshness": metadata.get("freshness", []),
             "entity_refs": metadata.get("entity_refs", []),
             "attachments": metadata.get("attachments", []),

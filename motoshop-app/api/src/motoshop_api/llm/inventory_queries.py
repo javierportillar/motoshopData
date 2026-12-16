@@ -67,7 +67,23 @@ def parse_replenishment_request(message: str) -> ReplenishmentRequest | None:
         r"deberia\s+comprar|debo\s+comprar|comprar|cuales\s+(?:son|hay)?|que\s+productos|mostrar|mostrame|listar|dame)\b",
         text,
     )
-    if no_stock is None or action is None:
+    # "productos para reponer" ya es el pedido completo, sin "sin stock".
+    standalone = re.search(
+        r"\b(?:productos?\s+(?:para|a|por)\s+reponer|que\s+(?:debo|deberia|hay\s+que)\s+reponer)\b",
+        text,
+    )
+    # «Voy a hacer una compra a X, ¿qué productos debería comprar?»: la pregunta
+    # real más repetida; en producción el modelo la resolvía con 5+ tools.
+    planned_order = re.search(
+        r"\b(?:voy|vamos)\s+(?:a\s+)?(?:hacer|realizar)\s+(?:una\s+|un\s+)?(?:compra|pedido)\b",
+        text,
+    ) and re.search(
+        r"\b(?:que|cuales)\s+(?:productos?\s+)?(?:\w+\s+){0,3}?"
+        r"(?:deberia|debo|debemos|deberiamos|conviene|recomiendas?|me\s+recomiendas?)\b"
+        r"|\bsegun\s+(?:el\s+)?(?:stock|movimiento|rotacion)",
+        text,
+    )
+    if standalone is None and not planned_order and (no_stock is None or action is None):
         return None
     target = re.search(r"\b(\d{1,3})\s+dias?\s+(?:de\s+)?cobertura\b", text)
     window = re.search(r"\b(?:ultimos?|ultimas?)\s+(\d{1,3})\s+dias?\b", text)

@@ -64,7 +64,6 @@ def test_chat_tool_catalog_is_scoped_to_tenant(monkeypatch):
         "get_dormidos",
         "get_inventory_value",
         "get_data_freshness",
-        "search_business_knowledge",
         "get_ultima_compra",
         "get_compras_recientes",
         "get_top_compras_periodos",
@@ -73,6 +72,7 @@ def test_chat_tool_catalog_is_scoped_to_tenant(monkeypatch):
         "get_producto_detalle",
         "get_detalle_compra",
         "search_products",
+        "get_productos_comportamiento",
         "analizar_compras_periodo",
         "evaluar_compra_planeada",
         "get_analisis_modulo",
@@ -83,6 +83,11 @@ def test_chat_tool_catalog_is_scoped_to_tenant(monkeypatch):
         "get_cash_closure",
         "get_expiry_alerts",
         "get_inventario_overview",
+        # Listados completos (2026-12-16): productos, proveedores, clientes, pipeline.
+        "get_listado_productos",
+        "get_proveedores_resumen",
+        "get_clientes_recurrentes",
+        "get_estado_pipeline",
     }
 
     moto = qa_module.get_qa_chat("motoshop", "ana", repository=InMemoryConversationRepository())
@@ -572,6 +577,7 @@ def test_qa_chat_returns_governed_envelope_with_per_source_freshness():
         "freshness",
         "entity_refs",
         "attachments",
+        "answer_id",
     }
     assert result["status"] == "complete"
     assert result["tenant_id"] == "motoshop"

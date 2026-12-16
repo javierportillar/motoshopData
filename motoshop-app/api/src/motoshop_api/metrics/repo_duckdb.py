@@ -8023,7 +8023,8 @@ _VALID_SALES_HEADERS_CTE = """
 # real, trackable customer. NIT 222222222 ("CONSUMIDOR FINAL") dominates the
 # raw invoice volume, so treating it as a normal customer would make the whole
 # ranking meaningless. Null/empty identifiers are handled by the SQL predicate.
-_UNIDENTIFIED_CUSTOMER_IDS: tuple[str, ...] = ("222222222",)
+# The POS and the ERP also default to the 12-digit form 222222222222.
+_UNIDENTIFIED_CUSTOMER_IDS: tuple[str, ...] = ("222222222", "222222222222")
 
 
 def _identified_customer_sql(raw_column: str = "nit_cliente") -> str:
