@@ -127,6 +127,7 @@ def build_v3_context(
             history_tools=history_tools,
             plan_tools=plan_tools,
             exclude_example_ids=excluded,
+            families="familias_tools" in active,
         )
         context.tools = selection.tools
         context.trace["seleccion"] = selection.trace()

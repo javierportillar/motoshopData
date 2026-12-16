@@ -197,6 +197,31 @@ def _parse_planned_purchase_lines(message: str) -> list[dict] | None:
     return parsed or None
 
 
+_FULL_LIST_REQUEST = re.compile(
+    r"\b(?:lista|listado|todos los|todas las|cada uno|cada una|cada proveedor|cada producto)\b"
+)
+_UNPARSED_ANALYSIS_PERIOD = re.compile(
+    r"\b(?:este ano|del ano|en el ano|ano pasado|anual|trimestre|semestre"
+    r"|ultimos? \d+ (?:meses|dias|semanas)|esta semana|semana pasada)\b"
+)
+
+
+# v4 `verificar_cifras`: la revisión necesita tiempo para una respuesta completa
+# y no debe recortar contenido.
+FIGURE_CHECK_MIN_SECONDS = 20.0
+FIGURE_CHECK_MIN_LENGTH_RATIO = 0.6
+
+
+def _previous_answers(history: list[dict] | None, limit: int = 2) -> list[str]:
+    """Últimas respuestas del asistente: sus cifras ya se mostraron al usuario."""
+    answers = [
+        str(row.get("content") or "")
+        for row in history or []
+        if isinstance(row, dict) and row.get("role") == "assistant"
+    ]
+    return answers[-limit:]
+
+
 def _analysis_module_request(
     message: str,
     latest_date: str | None = None,
@@ -206,6 +231,14 @@ def _analysis_module_request(
 ) -> dict | None:
     """Recognize dashboard-analysis questions that can use a deterministic fallback."""
     normalized = unicodedata.normalize("NFKD", message).encode("ascii", "ignore").decode("ascii").lower()
+    # El resumen del módulo trae un top corto de un rango de días. Las listas
+    # completas («todos los productos con el proveedor», «la lista de todos los
+    # proveedores») y los períodos que esta regla no lee («este año») quedan
+    # para el modelo, que tiene get_listado_productos y get_proveedores_resumen.
+    if "analisis" not in normalized and _FULL_LIST_REQUEST.search(normalized):
+        return None
+    if _UNPARSED_ANALYSIS_PERIOD.search(normalized):
+        return None
     if any(marker in normalized for marker in (
         "sin stock", "no tenemos en stock", "no hay stock", "stock en 0", "stock cero",
         "agotado", "agotada", "agotados", "agotadas", "acabado", "acabada", "acabados", "acabadas",
@@ -1290,6 +1323,71 @@ class QAChat:
         history = self.repository.list_messages(self.tenant_id, self.user_id, cid, limit=40)
         return cid, row, history
 
+    def _verify_figures(
+        self,
+        messages: list[dict],
+        answer: str,
+        message: str,
+        history: list[dict],
+        llm_kwargs: dict,
+        deadline: float,
+    ) -> tuple[str, dict[str, Any], tuple[int, int]]:
+        """v4 `verificar_cifras`: una revisión cuando quedan cifras que no salen
+        de los datos ni de una cuenta con ellos. Se queda con la respuesta
+        revisada solo si tiene menos cifras sin explicar y no pierde contenido."""
+        from motoshop_api.llm.grounding import check_figures_v4, tool_payloads_for_grounding
+
+        payloads = tool_payloads_for_grounding(messages)
+        previous = _previous_answers(history)
+        before = check_figures_v4(answer, payloads, message, previous)
+        pending = before.get("ejemplos_tras_calculo") or []
+        if not pending:
+            return answer, {}, (0, 0)
+        info: dict[str, Any] = {"antes": len(pending), "cifras": pending[:10]}
+        if deadline - time.monotonic() < FIGURE_CHECK_MIN_SECONDS:
+            info["omitida"] = "sin_tiempo"
+            return answer, info, (0, 0)
+        instruction = (
+            "Revisión de cifras. Estas cifras de tu respuesta no aparecen en los datos de "
+            "las herramientas de este turno ni salen de una cuenta con ellos: "
+            + ", ".join(pending[:10])
+            + ". Para cada una: si la calculaste, rehacé la cuenta con los datos; si no "
+            "está en los datos, quitala o decí que no la tenés. No agregues cifras nuevas. "
+            "Devolvé la respuesta completa corregida, con el mismo formato y sin mencionar "
+            "esta revisión."
+        )
+        started = time.monotonic()
+        try:
+            result = self.llm.complete_with_tools(
+                [*messages, {"role": "assistant", "content": answer},
+                 {"role": "user", "content": instruction}],
+                [],
+                **llm_kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001 - la revisión nunca tumba la respuesta
+            info["error"] = type(exc).__name__
+            return answer, info, (0, 0)
+        tokens = (int(result.get("tokens_input") or 0), int(result.get("tokens_output") or 0))
+        revised = str(result.get("text") or "").strip()
+        info["llamada"] = {
+            "iter": "verificacion_cifras",
+            "ms": int((time.monotonic() - started) * 1000),
+            "tokens_in": tokens[0],
+            "tokens_out": tokens[1],
+            "backend": result.get("backend"),
+            "tool_calls": 0,
+        }
+        after = check_figures_v4(revised, payloads, message, previous) if revised else before
+        info["despues"] = after.get("cifras_sin_respaldo_tras_calculo", len(pending))
+        accepted = (
+            bool(revised)
+            and info["despues"] < len(pending)
+            and len(revised) >= len(answer) * FIGURE_CHECK_MIN_LENGTH_RATIO
+            and time.monotonic() < deadline
+        )
+        info["aceptada"] = accepted
+        return (revised if accepted else answer), info, tokens
+
     def _export_turn_results(
         self, results: list[tuple[str, dict, dict]], message: str
     ) -> tuple[list[dict], str]:
@@ -1866,6 +1964,10 @@ class QAChat:
         response_status = "complete"
         final_text = ""
         deterministic_fallback_text = ""
+        # v4 `respaldo_datos`: resultados de consulta del turno, para mostrarlos
+        # si el modelo se cae después de traer los datos.
+        data_results: list[tuple[str, dict, dict]] = []
+        data_fallback_used = False
         result: dict = {}
         provider_failure: LLMDependencyError | None = None
         guard = ToolCallGuard(enabled_tool_names)
@@ -1896,6 +1998,12 @@ class QAChat:
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )):
                 llm_kwargs["model"] = v3.model
+            if "reintento_modelo" in v3.features and (
+                "retry_transient" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            ):
+                llm_kwargs["retry_transient"] = True
         try:
             for iteration in range(MAX_TOOL_ITERATIONS):
                 if time.monotonic() >= deadline:
@@ -1916,6 +2024,7 @@ class QAChat:
                     "tokens_out": int(result.get("tokens_output") or 0),
                     "backend": result.get("backend"),
                     "tool_calls": len(calls),
+                    **({"reintentado": True} if result.get("reintentado") else {}),
                 })
                 if time.monotonic() >= deadline:
                     raise TransientLLMError("LLM request deadline exceeded")
@@ -1959,6 +2068,13 @@ class QAChat:
                         tool_result = self.executor.run(name, args)
                     tool_ms = int((time.monotonic() - tool_started) * 1000)
                     tool_calls_used.append(name)
+                    if (
+                        "respaldo_datos" in v3.features
+                        and isinstance(tool_result, dict)
+                        and not tool_result.get("error")
+                        and len(data_results) < 6
+                    ):
+                        data_results.append((name, args, tool_result))
                     if isinstance(tool_result, dict):
                         if not deterministic_fallback_text:
                             deterministic_fallback_text = (
@@ -2051,7 +2167,16 @@ class QAChat:
             logger.warning(
                 "qa_provider_error tenant=%s error=%s", self.tenant_id, type(exc).__name__
             )
-            if len(tool_calls_used) == 1 and deterministic_fallback_text:
+            if not deterministic_fallback_text and data_results:
+                with suppress(Exception):
+                    from motoshop_api.llm.data_fallback import data_fallback_text
+
+                    deterministic_fallback_text = data_fallback_text(data_results)
+                data_fallback_used = bool(deterministic_fallback_text)
+            if data_fallback_used:
+                final_text = deterministic_fallback_text
+                response_status = "partial"
+            elif len(tool_calls_used) == 1 and deterministic_fallback_text:
                 final_text = deterministic_fallback_text
                 response_status = "partial"
             elif tool_calls_used and deterministic_fallback_text:
@@ -2068,6 +2193,22 @@ class QAChat:
             logger.exception("qa_chat_error tenant=%s", self.tenant_id)
             final_text = "Error interno al procesar tu consulta. Intentá de nuevo."
             internal_error = True
+
+        figure_check: dict[str, Any] = {}
+        if (
+            "verificar_cifras" in v3.features
+            and provider_failure is None
+            and not internal_error
+            and final_text
+            and tool_calls_used
+        ):
+            final_text, figure_check, extra_tokens = self._verify_figures(
+                messages, final_text, message, history, llm_kwargs, deadline
+            )
+            tokens_input_total += extra_tokens[0]
+            tokens_output_total += extra_tokens[1]
+            if figure_check.get("llamada"):
+                trace_llm.append(figure_check.pop("llamada"))
 
         provider_unrecoverable = provider_failure is not None and not deterministic_fallback_text
         rerun_previous = False
@@ -2134,10 +2275,11 @@ class QAChat:
         error_code = provider_failure_code(provider_failure) if provider_failure else None
         grounding = {"cifras": 0, "cifras_sin_respaldo": 0, "ejemplos": []}
         with suppress(Exception):
-            from motoshop_api.llm.grounding import check_figures, tool_payloads_for_grounding
+            from motoshop_api.llm.grounding import check_figures_v4, tool_payloads_for_grounding
 
-            grounding = check_figures(
-                final_text, tool_payloads_for_grounding(messages), message
+            grounding = check_figures_v4(
+                final_text, tool_payloads_for_grounding(messages), message,
+                _previous_answers(history),
             )
         trace = {
             "kind": "agent_trace",
@@ -2150,6 +2292,7 @@ class QAChat:
             **self._version_fields(base_prompt_version, offered_tools),
             "modelo": result.get("model"),
             "v3": v3.trace,
+            **({"respaldo_datos": True} if data_fallback_used else {}),
             "llm": trace_llm,
             "llm_calls": len(trace_llm),
             "tools": trace_tools,
@@ -2161,6 +2304,12 @@ class QAChat:
             "cifras": grounding["cifras"],
             "cifras_sin_respaldo": grounding["cifras_sin_respaldo"],
             "cifras_sin_respaldo_ejemplos": grounding["ejemplos"],
+            "cifras_derivadas": grounding.get("cifras_derivadas", 0),
+            "cifras_sin_respaldo_tras_calculo": grounding.get(
+                "cifras_sin_respaldo_tras_calculo", 0
+            ),
+            "cifras_tras_calculo_ejemplos": grounding.get("ejemplos_tras_calculo", []),
+            **({"verificacion_cifras": figure_check} if figure_check else {}),
             "error_code": error_code,
             "export_turno_anterior": rerun_previous,
             "ms": latency_ms,

@@ -5,18 +5,18 @@
 # auth/module_access.py (en MasVital get_dormidos y get_drift_alerts quedan
 # bloqueadas porque el tenant no tiene los módulos 'dormidos' ni 'forecast').
 version: 1
-actualizado: 2026-12-16
+actualizado: 2026-12-16  # v4: ventas del día y del mes con la base del tablero
 metricas:
   - id: venta_valida_excluye_anuladas
     nombre: "Venta válida (sin anuladas)"
     alias: ["ventas anuladas", "facturas anuladas", "venta válida", "sin anuladas", "facturas duplicadas"]
     definicion: "Una factura de venta cuenta como válida cuando su estado no es 'A' (anulada). El filtro completo también descarta facturas sin clase o sin número y las que aparecen repetidas con la misma fecha, clase y número."
     formula: "válida = UPPER(TRIM(estado_documento)) != 'A' AND cod_clase != '' AND num_documento != '' AND la combinación (business_date, cod_clase, num_documento) aparece una sola vez"
-    herramientas: [get_top_skus, get_top_productos_periodo, get_productos_para_reponer, get_productos_catalogo, get_vendedor_performance, get_clientes_recurrentes, get_data_freshness]
+    herramientas: [get_kpis_today, get_kpis_month, get_top_skus, get_top_productos_periodo, get_productos_para_reponer, get_productos_catalogo, get_vendedor_performance, get_clientes_recurrentes, get_data_freshness]
     campos: []
     negocios: [motoshop, masvital]
     advertencias:
-      - "No todas las herramientas filtran igual: get_kpis_today, get_kpis_month, get_top_clientes, get_ultima_compra y get_compras_recientes excluyen solo el estado 'A' sin quitar duplicados; get_analisis_modulo (productos, proveedores y el costo del balance) no excluye anuladas."
+      - "No todas las herramientas filtran igual: get_top_clientes, get_ultima_compra y get_compras_recientes excluyen solo el estado 'A' sin quitar duplicados; get_analisis_modulo (productos, proveedores y el costo del balance) no excluye anuladas."
       - "El pipeline solo carga ventas con estado 'A' o 'B'."
     fuente:
       - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:8004-8019"
@@ -26,18 +26,18 @@ metricas:
   - id: ventas_facturadas_dia_mes
     nombre: "Ventas facturadas del día o del mes"
     alias: ["ventas de hoy", "cuánto vendí", "ventas del mes", "total vendido", "facturación", "cuántas facturas hice"]
-    definicion: "Suma del total de cada factura de venta no anulada del día o del mes, con el número de facturas. Por defecto el día es el último con ventas válidas (corte de ventas) y el mes es el de ese corte."
-    formula: "ventas = SUM(total_factura) de silver_fact_ventas WHERE COALESCE(estado_documento,'') != 'A' en el día (o mes YYYY-MM); facturas = COUNT(*) de esas facturas; ticket_promedio = ventas / facturas"
+    definicion: "Ventas netas del día o del mes con la misma base que el tablero: facturas válidas (sin anuladas, sin la clase S16 y sin duplicadas) con las notas de devolución restadas, y el número de esas facturas. Por defecto el día es el último con ventas válidas (corte de ventas) y el mes es el de ese corte."
+    formula: "ventas = SUM(total_factura - devoluciones de la factura) de las facturas válidas sin S16 en el día (o mes YYYY-MM); facturas = COUNT(*) de esas facturas; ticket_promedio = ventas / facturas"
     herramientas: [get_kpis_today, get_kpis_month]
     campos: [fecha, month, ventas, facturas, ticket_promedio]
     negocios: [motoshop, masvital]
     advertencias:
-      - "Usa el total del encabezado y no excluye la clase S16 ni facturas duplicadas; compare_periods y generate_report suman el mart por producto, así que los montos pueden no coincidir."
+      - "Desde 2026-12-16 coincide con el tablero y con compare_periods (antes usaba el total bruto y en MotoShop daba hasta 4 % más); generate_report suma el mart por producto."
       - "Si Silver no tiene facturas para la fecha, cae al mart gold y 'facturas' pasa a ser la suma de num_facturas por producto, que cuenta varias veces una factura con varios productos."
     fuente:
-      - "motoshop-app/api/src/motoshop_api/llm/tools.py:241-251"
-      - "motoshop-app/api/src/motoshop_api/llm/tools.py:264-270"
-      - "motoshop-app/api/src/motoshop_api/llm/tools.py:280-292"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:261-301"
+      - "motoshop-app/api/src/motoshop_api/llm/tools.py:304-344"
+      - "motoshop-app/api/src/motoshop_api/metrics/repo_duckdb.py:7998-8028"
 
   - id: ventas_mart_por_producto
     nombre: "Ventas del mart diario por producto"
