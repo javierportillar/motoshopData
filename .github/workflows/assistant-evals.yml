@@ -1,0 +1,38 @@
+name: Barrera de evaluación del asistente
+on:
+  pull_request:
+    paths:
+      - "motoshop-app/api/src/motoshop_api/llm/**"
+      - "motoshop-app/api/knowledge/**"
+      - "motoshop-app/api/evals/**"
+  push:
+    branches: [main, "feat/asistente-*"]
+    paths:
+      - "motoshop-app/api/src/motoshop_api/llm/**"
+      - "motoshop-app/api/knowledge/**"
+      - "motoshop-app/api/evals/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Evaluación offline v2 y v3 (sin modelo)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: motoshop-app/api
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalar dependencias
+        run: |
+          pip install --no-cache-dir uv
+          uv sync --frozen --extra dev
+      - name: Pruebas del asistente v3
+        run: uv run pytest -q tests/test_assistant_v3.py tests/test_assistant_tool_registry_complete.py tests/test_expiry_alerts_columns.py
+      - name: Barrera (falla si una métrica empeora contra evals/results/gate-baseline.json)
+        run: uv run python evals/gate.py

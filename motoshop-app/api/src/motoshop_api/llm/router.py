@@ -333,6 +333,23 @@ class MessageResponse(BaseModel):
     freshness: list[dict] = Field(default_factory=list)
     entity_refs: list[dict] = Field(default_factory=list)
     attachments: list[dict] = Field(default_factory=list)
+    # Solo en respuestas del asistente: id para calificar y calificación vigente.
+    answer_id: str | None = None
+    feedback: dict | None = None
+
+
+class FeedbackRequest(BaseModel):
+    rating: str = Field(pattern="^(up|down)$")
+    reason: str | None = Field(
+        default=None, pattern="^(dato_incorrecto|no_entendio|incompleta|lenta|otro)$"
+    )
+    comment: str | None = Field(default=None, max_length=500)
+
+
+class FeedbackResponse(BaseModel):
+    status: str = "ok"
+    answer_id: str
+    rating: str
 
 
 class ConversationPatch(BaseModel):
@@ -572,7 +589,49 @@ async def list_chat_messages(
             for ref in [*stored_non_product_refs, *backfilled_purchase_refs, *refreshed_product_refs]
         }
         row["entity_refs"] = list(unique_refs.values())
+    from motoshop_api.llm.feedback import feedback_for_answers
+
+    answer_ids = [str(row.get("request_id")) for row in assistant_rows if row.get("request_id")]
+    ratings = await run_in_threadpool(
+        feedback_for_answers, repo, tenant, user.username, answer_ids
+    )
+    for row in assistant_rows:
+        answer_id = row.get("request_id")
+        row["answer_id"] = str(answer_id) if answer_id else None
+        row["feedback"] = ratings.get(str(answer_id)) if answer_id else None
     return [MessageResponse(**row) for row in rows]
+
+
+@router.post("/chat/answers/{answer_id}/feedback", response_model=FeedbackResponse)
+@limiter.limit("60/minute")
+async def rate_chat_answer(
+    request: Request,
+    answer_id: str,
+    body: FeedbackRequest,
+    user: User = Depends(get_current_user),
+    tenant: str = Depends(get_tenant),
+) -> FeedbackResponse:
+    """👍/👎 de una respuesta propia del asistente; volver a calificar la reemplaza."""
+    from motoshop_api.llm.conversations.repository import get_conversation_repository
+    from motoshop_api.llm.feedback import AnswerNotFound, FeedbackUnavailable, save_feedback
+
+    repo = get_conversation_repository()
+    try:
+        saved = await run_in_threadpool(
+            save_feedback, repo, tenant, user.username, answer_id,
+            body.rating, body.reason, body.comment,
+        )
+    except AnswerNotFound:
+        raise HTTPException(status_code=404, detail="Respuesta no encontrada") from None
+    except FeedbackUnavailable:
+        raise HTTPException(status_code=503, detail="feedback_unavailable") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    logger.info(
+        "assistant_feedback tenant=%s answer_id=%s rating=%s reason=%s",
+        tenant, saved["answer_id"], saved["rating"], saved.get("reason"),
+    )
+    return FeedbackResponse(answer_id=saved["answer_id"], rating=saved["rating"])
 
 
 @router.patch("/chat/conversations/{conversation_id}", response_model=ConversationResponse)
