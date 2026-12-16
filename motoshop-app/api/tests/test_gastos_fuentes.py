@@ -13,7 +13,9 @@ from motoshop_api.gastos import router as gastos_router  # noqa: F401 — regist
 from motoshop_api.gastos.clasificacion import (
     MOTIVO_COSTO,
     MOTIVO_DUENOS,
+    MOTIVO_MISMA_CUENTA,
     MOTIVO_SIN_CUENTA,
+    MOTIVO_TERCERO,
     MOTIVO_TRASLADO,
     clasificar_cuenta,
 )
@@ -105,7 +107,9 @@ def test_reglas_del_negocio_ganan_y_el_prefijo_mas_largo_manda() -> None:
 # ─── agrupación y combinación ──────────────────────────────────────────
 
 
-def _egreso(numero, dia, lineas, *, estado="B", total=None) -> Egreso:
+def _egreso(
+    numero, dia, lineas, *, estado="B", total=None, nit="100", tercero="FAMILIA MASVITAL"
+) -> Egreso:
     lineas_obj = [
         Linea(item=i, cuenta=c, nombre_cuenta=n, detalle="", debito=Decimal(d),
               credito=Decimal(h), nit="100")
@@ -113,8 +117,8 @@ def _egreso(numero, dia, lineas, *, estado="B", total=None) -> Egreso:
     ]
     suma = sum((linea.debito for linea in lineas_obj), Decimal("0"))
     return Egreso(
-        numero=numero, prefijo="CE", fecha_hora=None, fecha=dia, nit="100",
-        tercero="FAMILIA MASVITAL", concepto="", total=Decimal(total) if total else suma,
+        numero=numero, prefijo="CE", fecha_hora=None, fecha=dia, nit=nit,
+        tercero=tercero, concepto="", total=Decimal(total) if total else suma,
         forma_pago="", caja="", estado=estado, fuente="respaldo", lineas=lineas_obj,
     )
 
@@ -146,6 +150,88 @@ def test_agrupar_suma_lineas_debito_y_omite_anulados() -> None:
     # El anulado (CE 4) no aparece en ninguna cuenta.
     assert agrupado.cuentas["513530"].total == Decimal("200000")
     assert agrupado.cuentas[""].clasificacion.motivo == MOTIVO_SIN_CUENTA
+    assert agrupado.cuentas[""].editable is False
+    assert agrupado.cuentas["513530"].editable is True
+
+
+LUX = "890301884"
+
+# Vistos en MasVital: egresos que salen y entran a la misma caja (CE38: pedido
+# de agua a Gaseosas Lux; CE39: compra de plásticos), un pedido de gaseosas
+# registrado como flete (CE43, 523550) y un traslado real de banco a caja.
+EGRESOS_CAJA = [
+    _egreso("38", date(2026, 10, 19), [("11050501", "CAJA GENERAL", "14000", "0"),
+                                       ("11050501", "CAJA GENERAL", "0", "14000")],
+            nit=LUX, tercero="GASESOSAS LUX SAS"),
+    _egreso("39", date(2026, 10, 20), [("11050501", "", "14300", "0"),
+                                       ("11050501", "", "0", "14300")],
+            nit="59312669", tercero="JENNY  ARMERO"),
+    _egreso("43", date(2026, 11, 3), [("523550", "TRANSPORTE, FLETES Y ACARREOS", "44499", "0"),
+                                      ("11050501", "CAJA GENERAL", "0", "44499")],
+            nit=LUX, tercero="GASESOSAS LUX SAS"),
+    _egreso("47", date(2026, 11, 12), [("523550", "TRANSPORTE, FLETES Y ACARREOS", "44900", "0"),
+                                       ("11050501", "CAJA GENERAL", "0", "44900")],
+            nit="777", tercero="yen  alimentos"),
+    _egreso("50", date(2026, 11, 20), [("11050501", "CAJA GENERAL", "500000", "0"),
+                                       ("111005", "BANCOS", "0", "500000")], nit=""),
+]
+
+
+def test_lo_que_sale_y_entra_a_la_misma_caja_queda_por_clasificar() -> None:
+    agrupado = fuentes.agrupar_egresos(EGRESOS_CAJA, {})
+    assert agrupado.por_clasificar_por_mes["2026-10"] == Decimal("28300")
+    misma = agrupado.cuentas["misma:11050501"]
+    assert misma.cuenta == "11050501"
+    assert misma.nombre == "CAJA GENERAL"
+    assert misma.clasificacion.motivo == MOTIVO_MISMA_CUENTA
+    assert misma.editable is False  # una regla de cuenta no sirve: va por tercero
+    # El traslado real de banco a caja sigue sin ser gasto, en su propia fila.
+    traslado = agrupado.cuentas["11050501"]
+    assert traslado.clasificacion.motivo == MOTIVO_TRASLADO
+    assert traslado.total == Decimal("500000")
+    assert agrupado.terceros["59312669"].por_clasificar_por_mes == {"2026-10": Decimal("14300")}
+    # Sin NIT no hay fila de tercero.
+    assert "" not in agrupado.terceros
+
+
+def test_cuenta_lo_que_cada_cuenta_recibe_neto() -> None:
+    egreso = _egreso("9", date(2026, 11, 2), [("11050501", "CAJA", "100", "0"),
+                                              ("523550", "FLETES", "50", "0"),
+                                              ("11050501", "CAJA", "0", "150")])
+    agrupado = fuentes.agrupar_egresos([egreso], {})
+    assert agrupado.por_mes_categoria["2026-11"] == {"transporte": Decimal("50")}
+    assert agrupado.por_clasificar_por_mes == {}
+    assert set(agrupado.cuentas) == {"523550"}
+
+
+def test_la_regla_del_tercero_gana_sobre_la_cuenta() -> None:
+    agrupado = fuentes.agrupar_egresos(
+        EGRESOS_CAJA, {"523550": "transporte"}, {LUX: "no_gasto", "59312669": "otros"}
+    )
+    # Los pedidos de Lux (en caja→caja y en "fletes") no son gasto: mercancía.
+    assert agrupado.no_gasto_por_mes["2026-10"] == Decimal("14000")
+    assert agrupado.no_gasto_por_mes["2026-11"] == Decimal("544499")
+    assert agrupado.por_mes_categoria["2026-10"] == {"otros": Decimal("14300")}
+    # El flete real de otro tercero sigue en transporte.
+    assert agrupado.por_mes_categoria["2026-11"] == {"transporte": Decimal("44900")}
+    assert "2026-10" not in agrupado.por_clasificar_por_mes
+    # Lo que decide un tercero no se suma en las cuentas.
+    assert agrupado.cuentas["523550"].total == Decimal("44900")
+    assert "misma:11050501" not in agrupado.cuentas
+    lux = agrupado.terceros[LUX]
+    assert lux.regla == "no_gasto"
+    assert lux.clasificacion.motivo == MOTIVO_TERCERO
+    assert lux.total == Decimal("58499")
+    assert lux.por_mes == {"2026-10": Decimal("14000"), "2026-11": Decimal("44499")}
+    assert lux.por_clasificar_por_mes == {}
+    assert fuentes.tercero_a_json(lux)["valor"] == "no_gasto"
+    assert fuentes.tercero_a_json(agrupado.terceros["777"])["valor"] is None
+
+
+def test_una_regla_de_tercero_invalida_no_rompe() -> None:
+    agrupado = fuentes.agrupar_egresos(EGRESOS_CAJA, {}, {LUX: "inexistente"})
+    assert agrupado.terceros[LUX].regla is None
+    assert agrupado.por_mes_categoria["2026-11"]["transporte"] == Decimal("89399")
 
 
 def test_combinar_usa_una_sola_fuente_por_mes_y_categoria() -> None:
@@ -273,6 +359,9 @@ def test_fuentes_endpoint(client, admin_token, tenant_masvital, monkeypatch) -> 
     assert body["cuentas"][0]["tipo"] == "por_clasificar"
     assert {c["cuenta"]: c["tipo"] for c in body["cuentas"]}["220505"] == "no_gasto"
     assert body["fuentes_categoria"]["arriendo"] == "auto"
+    assert {c["clave"]: c["editable"] for c in body["cuentas"]}[""] is False
+    assert body["terceros"][0]["nit"] == "100"
+    assert body["terceros"][0]["valor"] is None
 
 
 def test_fuentes_endpoint_valida_el_rango(client, admin_token, tenant_masvital) -> None:
@@ -301,6 +390,11 @@ def test_reglas_solo_admin_o_gerente(client, vendedor_token, tenant_masvital) ->
         ({"tipo": "categoria", "clave": "Nomina", "valor": "manual"},
          ("categoria", "nomina", "manual")),
         ({"tipo": "categoria", "clave": "nomina", "valor": "auto"}, ("categoria", "nomina", None)),
+        ({"tipo": "tercero", "clave": " 890301884 ", "valor": "no_gasto"},
+         ("tercero", "890301884", "no_gasto")),
+        ({"tipo": "tercero", "clave": "890301884-1", "valor": "transporte"},
+         ("tercero", "890301884-1", "transporte")),
+        ({"tipo": "tercero", "clave": "890301884", "valor": None}, ("tercero", "890301884", None)),
     ],
 )
 def test_reglas_guardan(
@@ -331,6 +425,8 @@ def test_reglas_guardan(
         {"tipo": "categoria", "clave": "inventada", "valor": "manual"},
         {"tipo": "categoria", "clave": "nomina", "valor": "excel"},
         {"tipo": "otro", "clave": "nomina", "valor": "manual"},
+        {"tipo": "tercero", "clave": "GASESOSAS LUX", "valor": "no_gasto"},
+        {"tipo": "tercero", "clave": "890301884", "valor": "manual"},
     ],
 )
 def test_reglas_rechazan_valores_invalidos(client, admin_token, tenant_masvital, payload) -> None:
