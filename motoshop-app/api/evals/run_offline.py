@@ -3,6 +3,7 @@
 Uso (desde motoshop-app/api):
     .venv/Scripts/python.exe evals/run_offline.py --out evals/results/offline-<etiqueta>.json
     .venv/Scripts/python.exe evals/run_offline.py --compare evals/results/offline-antes.json
+    .venv/Scripts/python.exe evals/run_offline.py --features all     # asistente v3
 """
 
 from __future__ import annotations
@@ -39,6 +40,12 @@ def _flat(report: dict) -> dict[str, float | int | str | None]:
                     "chars_al_modelo_total", "chars_ultima_llamada", "status", "error_code",
                     "cifras_sin_respaldo", "tiene_traza"):
             flat[f"{item['id']}.{key}"] = item[key]
+    for section, metrics in (report.get("v3") or {}).items():
+        if not isinstance(metrics, dict):
+            continue
+        for key, value in metrics.items():
+            if key != "fallos" and isinstance(value, (int, float, str)) and value is not None:
+                flat[f"v3.{section}.{key}"] = value
     return flat
 
 
@@ -46,10 +53,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path)
     parser.add_argument("--compare", type=Path)
+    parser.add_argument("--features", default="none",
+                        help="Interruptores v3: none (v2), all, o lista separada por comas")
     args = parser.parse_args()
     logging.disable(logging.WARNING)
 
-    report = offline_report()
+    report = offline_report(args.features)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str),

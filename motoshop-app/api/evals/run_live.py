@@ -7,6 +7,17 @@ Se corre en un nodo (donde están la DuckDB y las credenciales del modelo):
     .venv/Scripts/python.exe evals/run_live.py --tenant masvital --reps 3 \
         --compare evals/results/live-masvital-<fecha-anterior>.json
 
+A/B del asistente v3 (misma DuckDB, mismo modelo, solo cambian los interruptores):
+
+    .venv/Scripts/python.exe evals/run_live.py --tenant motoshop --conjunto todo --reps 2 \
+        --features none --out evals/results/ab-motoshop-v2.json
+    .venv/Scripts/python.exe evals/run_live.py --tenant motoshop --conjunto todo --reps 2 \
+        --features all --out evals/results/ab-motoshop-v3.json \
+        --compare evals/results/ab-motoshop-v2.json
+
+--conjunto ciego corre además las preguntas ciegas de evals/holdout_v3.yaml
+(las de seguimiento hacen primero la pregunta previa en la misma conversación).
+
 - Copia la DuckDB del negocio a una carpeta temporal y consulta la copia: no
   compite con la API ni con el pipeline.
 - Guarda las conversaciones en memoria: no escribe en Supabase ni en SQLite.
@@ -76,18 +87,49 @@ def _copy_duckdb(tenant: str, workdir: Path) -> Path:
     return target
 
 
-def run_case(case: dict, duckdb_path: Path) -> dict[str, Any]:
+def _holdout_cases(tenant: str) -> list[dict]:
+    """Preguntas ciegas en el formato de los casos en vivo."""
+    import yaml
+
+    path = Path(__file__).resolve().parent / "holdout_v3.yaml"
+    if not path.exists():
+        return []
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    out = []
+    for case in data.get("casos", []):
+        if case.get("tenant") != tenant:
+            continue
+        out.append({
+            "id": case["id"], "tenant": tenant, "q": case["q"],
+            "expect_tools": case.get("acceptable") or [],
+            "previa": case.get("previa"), "tipo": case.get("tipo"),
+        })
+    return out
+
+
+def run_case(case: dict, duckdb_path: Path, features: str = "none") -> dict[str, Any]:
     executor = _RecordingToolExecutor(duckdb_path=str(duckdb_path), tenant=case["tenant"])
     llm = _CountingLLM(get_llm_client())
     repo = InMemoryConversationRepository()
     chat = QAChat(
         llm, ConversationManager(), executor, harness.tenant_tool_defs(case["tenant"]),
-        tenant_id=case["tenant"], user_id="eval-live", repository=repo,
+        tenant_id=case["tenant"], user_id="eval-live", repository=repo, features=features,
     )
+    conversation_id = None
+    if case.get("previa"):
+        # Seguimiento: primero la pregunta previa, en la misma conversación.
+        try:
+            first = chat.chat(case["previa"])
+            conversation_id = first.get("conversation_id")
+        except Exception:  # noqa: BLE001 - se mide la segunda pregunta
+            conversation_id = None
+        executor.calls.clear()
+        llm.calls = llm.tokens_in = llm.tokens_out = 0
     started = time.monotonic()
     error = None
     try:
-        reply = chat.chat(case["q"])
+        reply = (chat.chat(case["q"], conversation_id=conversation_id)
+                 if conversation_id else chat.chat(case["q"]))
     except Exception as exc:  # proveedor caído: cuenta como no disponible
         reply = {"status": "unavailable", "text": "", "attachments": []}
         error = type(exc).__name__
@@ -155,19 +197,25 @@ def main() -> int:
     parser.add_argument("--case", action="append", help="id de caso; se puede repetir")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--compare", type=Path)
+    parser.add_argument("--features", default="none",
+                        help="Interruptores v3: none (v2), all, o lista separada por comas")
+    parser.add_argument("--conjunto", choices=["live", "ciego", "todo"], default="live",
+                        help="live = casos de golden_v0; ciego = holdout_v3; todo = ambos")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
-    cases = [
-        case for case in harness.load_golden()["live"]
-        if case["tenant"] == args.tenant and (not args.case or case["id"] in args.case)
-    ]
+    pool: list[dict] = []
+    if args.conjunto in {"live", "todo"}:
+        pool += [c for c in harness.load_golden()["live"] if c["tenant"] == args.tenant]
+    if args.conjunto in {"ciego", "todo"}:
+        pool += _holdout_cases(args.tenant)
+    cases = [case for case in pool if not args.case or case["id"] in args.case]
     with tempfile.TemporaryDirectory(prefix="eval-live-") as workdir:
         duckdb_path = _copy_duckdb(args.tenant, Path(workdir))
         results = []
         for rep in range(args.reps):
             for case in cases:
-                result = run_case(case, duckdb_path)
+                result = run_case(case, duckdb_path, args.features)
                 result["rep"] = rep
                 results.append(result)
                 print(f"[{rep}] {case['id']} {result['status']:<12} puntaje={result['puntaje']} "
@@ -176,6 +224,8 @@ def main() -> int:
     report = {
         "generado": time.strftime("%Y-%m-%d %H:%M:%S"),
         "tenant": args.tenant,
+        "interruptores": args.features,
+        "conjunto": args.conjunto,
         "resumen": summarize(results),
         "resultados": results,
         "baseline_produccion": {case["id"]: case.get("baseline") for case in cases},

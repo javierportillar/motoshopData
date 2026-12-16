@@ -1,0 +1,10 @@
+{
+  "nota": "Primer pase sobre holdout_v3.yaml (set ciego) ANTES de cualquier ajuste del selector, planificador o seguimientos. Después de este punto el set dejó de ser ciego para esos componentes.",
+  "fecha": "2026-12-16",
+  "seleccion_ciego": {"casos": 64, "cobertura": 0.953, "cobertura_requeridas": 0.8, "top1_ranking": 0.547, "herramientas_ofrecidas_prom": 10.2, "tokens_llamada_v2_prom": 11710, "tokens_llamada_v3_prom": 5305},
+  "seleccion_ciego_sin_ejemplos": {"cobertura": 0.891, "cobertura_requeridas": 0.8, "top1_ranking": 0.516},
+  "seguimientos_sin_reescritura": {"casos": 8, "cobertura": 0.75, "top1_ranking": 0.125},
+  "seguimientos_con_reescritura": {"casos": 8, "cobertura": 0.875, "top1_ranking": 0.625},
+  "planificador": {"analisis_detectadas": "7/10", "simples_marcadas_por_error": "13/46"},
+  "seguimientos": {"seguimientos_detectados": "6/8", "preguntas_completas_marcadas_por_error": "3/56"}
+}

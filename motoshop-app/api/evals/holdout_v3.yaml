@@ -1,0 +1,345 @@
+version: 1
+creado: 2026-12-16
+descripcion: "Set ciego: escrito sin ver el selector de herramientas ni sus ejemplos."
+casos:
+  # ---------------------------------------------------------------- MotoShop
+  - id: h001
+    tenant: motoshop
+    q: "Buenas, ¿cuánto llevamos vendido hoy y cuántas facturas van?"
+    acceptable: [get_kpis_today, get_cash_closure]
+    tipo: simple
+  - id: h002
+    tenant: motoshop
+    q: "compárame noviembre de este año con noviembre del año pasado, ¿crecimos o nos fue peor?"
+    acceptable: [compare_periods, get_kpis_month]
+    tipo: simple
+  - id: h003
+    tenant: motoshop
+    q: "cuales son los 15 repuestos q mas se han vendido en lo que va del año"
+    acceptable: [get_top_skus, get_top_productos_periodo]
+    tipo: simple
+  - id: h004
+    tenant: motoshop
+    q: "tenemos llanta 90/90-18 pa la pulsar? cuantas quedan"
+    acceptable: [search_products]
+    tipo: simple
+  - id: h005
+    tenant: motoshop
+    q: "como está el 04-118? cuánto se vende al mes y qué margen nos deja"
+    acceptable: [get_producto_detalle]
+    tipo: simple
+  - id: h006
+    tenant: motoshop
+    q: "qué se nos agotó que sí se vende? pa armar el pedido de esta semana y no quedarnos sin lo que más rota"
+    acceptable: [get_productos_para_reponer, get_inventario_overview, get_alerts_by_urgency]
+    tipo: simple
+  - id: h007
+    tenant: motoshop
+    q: "alertas de quiebre urgencia alta"
+    acceptable: [get_alerts_by_urgency]
+    tipo: simple
+  - id: h008
+    tenant: motoshop
+    q: "de qué estamos sobrados? hay mercancía que tengo de más y quiero saber cuánta plata hay ahí embolatada"
+    acceptable: [get_inventario_overview]
+    tipo: simple
+  - id: h009
+    tenant: motoshop
+    q: "que repuestos llevan mas de 6 meses sin venderse ni uno"
+    acceptable: [get_dormidos]
+    tipo: simple
+  - id: h010
+    tenant: motoshop
+    q: "¿cuánta plata tengo metida en mercancía ahorita?"
+    acceptable: [get_inventory_value, get_inventario_por_bodega]
+    tipo: simple
+  - id: h011
+    tenant: motoshop
+    q: "cuando fue la ultima compra que entró y a quien se le compró"
+    acceptable: [get_ultima_compra, get_compras_recientes]
+    tipo: simple
+  - id: h012
+    tenant: motoshop
+    q: "¿le hemos comprado alguna vez a Distrimotos?"
+    acceptable: [buscar_compras_por_proveedor]
+    tipo: simple
+  - id: h013
+    tenant: motoshop
+    q: "q trajo la factura de compra 3321"
+    acceptable: [get_detalle_compra]
+    tipo: simple
+  - id: h014
+    tenant: motoshop
+    q: "qué tan amarrados estamos a Auteco? o sea qué porcentaje de lo que compramos y de lo que vendemos es de ellos"
+    acceptable: [get_analisis_modulo, get_proveedores_resumen]
+    tipo: simple
+  - id: h015
+    tenant: motoshop
+    q: "quiénes son los talleres que más nos compran este mes?"
+    acceptable: [get_top_clientes, get_clientes_recurrentes]
+    tipo: simple
+  - id: h016
+    tenant: motoshop
+    q: "de los clientes nuevos que llegaron en los últimos meses, cuántos volvieron a comprar al mes siguiente?"
+    acceptable: [get_cohortes_clientes]
+    tipo: simple
+  - id: h017
+    tenant: motoshop
+    q: "quien de los muchachos ha vendido mas este mes y con que ticket promedio"
+    acceptable: [get_vendedor_performance]
+    tipo: simple
+  - id: h018
+    tenant: motoshop
+    q: "vamos a cuadrar caja: cuánto fue en efectivo, cuánto por datáfono y cuánto por transferencia hoy?"
+    acceptable: [get_cash_closure]
+    tipo: simple
+  - id: h019
+    tenant: motoshop
+    q: "según el pronóstico, cómo viene la demanda por categoría? lo real contra lo que se esperaba"
+    acceptable: [get_forecast_summary]
+    tipo: simple
+  - id: h020
+    tenant: motoshop
+    q: "hasta que dia estan cargadas las ventas y las compras en el sistema?"
+    acceptable: [get_data_freshness, get_estado_pipeline]
+    tipo: simple
+  - id: h021
+    tenant: motoshop
+    q: "mandame en excel el top de productos mas vendidos del mes"
+    acceptable: [generate_report, get_top_skus]
+    tipo: simple
+  - id: h022
+    tenant: motoshop
+    q: "que quiere decir 'zombie con stock' en lo de inventario? cuantos tenemos asi?"
+    acceptable: [get_inventario_overview]
+    tipo: simple
+  - id: h023
+    tenant: motoshop
+    q: "¿cuántos productos tengo en clase A, B y C y cuánta plata representa cada grupo?"
+    acceptable: [get_abc_distribution]
+    tipo: simple
+  - id: h024
+    tenant: motoshop
+    q: "cuantos productos son clase A pero se venden de forma muy irregular, que un mes sale harto y otro nada"
+    acceptable: [get_abc_xyz_distribution]
+    tipo: simple
+  - id: h025
+    tenant: motoshop
+    q: "¿Por qué vendimos menos en noviembre que en octubre? quiero saber qué productos fueron los que se cayeron"
+    acceptable: [compare_periods, get_kpis_month, get_top_productos_periodo]
+    required: [compare_periods, get_top_productos_periodo]
+    tipo: causal
+  - id: h026
+    tenant: motoshop
+    q: "pasame el cuadre de caja de ayer y lo que vendió cada vendedor"
+    acceptable: [get_cash_closure, get_vendedor_performance]
+    required: [get_cash_closure, get_vendedor_performance]
+    tipo: compuesta
+  - id: h027
+    tenant: motoshop
+    q: "Revisá la compra 1873 que nos llegó de Auteco y decime cómo se han movido esos repuestos desde que llegaron, si se vendieron o siguen ahí"
+    acceptable: [get_detalle_compra]
+    required: [get_detalle_compra, get_productos_comportamiento]
+    tipo: compuesta
+  - id: h028
+    tenant: motoshop
+    q: "Le voy a pedir a Auteco 20 kits de arrastre de Boxer CT100 y 30 bujías NGK, ¿esa cantidad está bien? y qué más le debería meter al pedido de ellos que se nos esté acabando"
+    acceptable: [evaluar_compra_planeada, get_inventario_overview, get_productos_para_reponer]
+    required: [evaluar_compra_planeada, get_inventario_overview]
+    tipo: compuesta
+  - id: h029
+    tenant: motoshop
+    q: "¿Qué productos de Suzuki llevan más de 4 meses quietos? y cuándo fue la última vez que le compramos a ellos"
+    acceptable: [get_dormidos, get_inventario_overview, buscar_compras_por_proveedor]
+    required: [get_dormidos, buscar_compras_por_proveedor]
+    tipo: compuesta
+  - id: h030
+    tenant: motoshop
+    q: "y a Incolmotos?"
+    acceptable: [get_inventario_overview, get_productos_para_reponer]
+    tipo: seguimiento
+    previa: "¿qué le tengo que pedir a Auteco esta semana?"
+  - id: h031
+    tenant: motoshop
+    q: "y ayer?"
+    acceptable: [get_cash_closure]
+    tipo: seguimiento
+    previa: "¿cuánto vendimos hoy?"
+  - id: h032
+    tenant: motoshop
+    q: "solo las 5 más grandes"
+    acceptable: [get_top_compras_periodos]
+    tipo: seguimiento
+    previa: "muéstrame las compras de noviembre"
+  - id: h033
+    tenant: motoshop
+    q: "y eso ya se vendió o sigue en bodega?"
+    acceptable: [get_productos_comportamiento]
+    tipo: seguimiento
+    previa: "dame el detalle de la compra 512"
+
+  # ---------------------------------------------------------------- MasVital
+  - id: h034
+    tenant: masvital
+    q: "cuanto se a vendido hoy?"
+    acceptable: [get_kpis_today, get_cash_closure]
+    tipo: simple
+  - id: h035
+    tenant: masvital
+    q: "cómo nos fue en noviembre? cuánto vendimos, cuántas facturas y el ticket promedio"
+    acceptable: [get_kpis_month]
+    tipo: simple
+  - id: h036
+    tenant: masvital
+    q: "cual es el suplemento que mas se vende en lo que va del año, y cual es el que sale en mas facturas"
+    acceptable: [get_top_skus]
+    tipo: simple
+  - id: h037
+    tenant: masvital
+    q: "a cómo estamos vendiendo la creatina de 300 gramos?"
+    acceptable: [search_products]
+    tipo: simple
+  - id: h038
+    tenant: masvital
+    q: "como se han movido estos este mes: 2201, 2202, 2205 y 3110"
+    acceptable: [get_productos_comportamiento]
+    tipo: simple
+  - id: h039
+    tenant: masvital
+    q: "qué hay que pedirle a Funat? lo que esté por acabarse o ya esté en cero"
+    acceptable: [get_inventario_overview, get_productos_para_reponer]
+    tipo: simple
+  - id: h040
+    tenant: masvital
+    q: "qué deberíamos sacar en promoción para salir de eso? lo que no rota y nos tiene la plata quieta"
+    acceptable: [get_inventario_overview, get_dormidos]
+    tipo: simple
+  - id: h041
+    tenant: masvital
+    q: "cuanta mercancia hay en cada bodega y cuanto vale"
+    acceptable: [get_inventario_por_bodega]
+    tipo: simple
+  - id: h042
+    tenant: masvital
+    q: "cuales fueron las 3 compras mas grandes de octubre y de noviembre?"
+    acceptable: [get_top_compras_periodos]
+    tipo: simple
+  - id: h043
+    tenant: masvital
+    q: "cuánto le compramos a Naturfar en noviembre?"
+    acceptable: [get_compras_periodo, get_top_compras_periodos, buscar_compras_por_proveedor]
+    tipo: simple
+  - id: h044
+    tenant: masvital
+    q: "las compras que hicimos en noviembre sí eran necesarias o surtimos de más? quiero ver qué se compró sin que se estuviera vendiendo"
+    acceptable: [analizar_compras_periodo]
+    tipo: simple
+  - id: h045
+    tenant: masvital
+    q: "dame la lista de todos los proveedores a los que les hemos comprado este año y cuánto a cada uno"
+    acceptable: [get_proveedores_resumen]
+    tipo: simple
+  - id: h046
+    tenant: masvital
+    q: "cuáles clientes son fieles, los que vuelven a comprar seguido?"
+    acceptable: [get_clientes_recurrentes]
+    tipo: simple
+  - id: h047
+    tenant: masvital
+    q: "qué lotes se vencen antes de que termine el año?"
+    acceptable: [get_expiry_alerts]
+    tipo: simple
+  - id: h048
+    tenant: masvital
+    q: "si seguimos así, ¿a cuánto vamos a cerrar diciembre en ventas?"
+    acceptable: [get_analisis_modulo]
+    tipo: simple
+  - id: h049
+    tenant: masvital
+    q: "se actualizaron los datos? no me aparecen las ventas de esta mañana"
+    acceptable: [get_estado_pipeline, get_data_freshness]
+    tipo: simple
+  - id: h050
+    tenant: masvital
+    q: "exportame a excel los productos que se vencen en los próximos 60 días"
+    acceptable: [get_expiry_alerts]
+    tipo: simple
+  - id: h051
+    tenant: masvital
+    q: "¿cómo calculan la utilidad neta en el balance? ¿ahí ya están descontados los gastos del local?"
+    acceptable: [get_analisis_modulo]
+    tipo: simple
+  - id: h052
+    tenant: masvital
+    q: "necesito todos los productos con el proveedor y cuánto hay de cada uno, todos todos"
+    acceptable: [get_listado_productos]
+    tipo: simple
+  - id: h053
+    tenant: masvital
+    q: "dame los productos tipo A, con cuánto stock tienen y qué acción sugiere el sistema"
+    acceptable: [get_productos_catalogo]
+    tipo: simple
+  - id: h054
+    tenant: masvital
+    q: "pásame en pdf el reporte de ventas de noviembre"
+    acceptable: [generate_report]
+    tipo: simple
+  - id: h055
+    tenant: masvital
+    q: "¿Qué tengo por vencer en los próximos dos meses y de eso qué sí se está vendiendo? para no seguir pidiendo de lo que no sale"
+    acceptable: [get_expiry_alerts]
+    required: [get_expiry_alerts, get_productos_comportamiento]
+    tipo: compuesta
+  - id: h056
+    tenant: masvital
+    q: "cuál fue la última compra que hicimos y ya se vendió algo de lo que llegó?"
+    acceptable: [get_ultima_compra]
+    required: [get_ultima_compra, get_productos_comportamiento]
+    tipo: compuesta
+  - id: h057
+    tenant: masvital
+    q: "El colágeno hidrolizado de 500 gr casi no se vendió este mes, ¿fue porque estuvo agotado o porque la gente dejó de pedirlo?"
+    acceptable: [search_products]
+    required: [search_products, get_producto_detalle]
+    tipo: causal
+  - id: h058
+    tenant: masvital
+    q: "noviembre estuvo más flojo que octubre, por qué? qué productos dejaron de venderse?"
+    acceptable: [get_kpis_month, get_top_productos_periodo]
+    required: [get_kpis_month, get_top_productos_periodo]
+    tipo: causal
+  - id: h059
+    tenant: masvital
+    q: "qué productos están quietos hace más de 3 meses y además se vencen pronto? pa armar una promo y no perder esa plata"
+    acceptable: [get_dormidos, get_expiry_alerts, get_inventario_overview]
+    required: [get_dormidos, get_expiry_alerts]
+    tipo: compuesta
+  - id: h060
+    tenant: masvital
+    q: "y en los próximos 3 meses?"
+    acceptable: [get_expiry_alerts]
+    tipo: seguimiento
+    previa: "¿qué productos se me vencen este mes?"
+  - id: h061
+    tenant: masvital
+    q: "y a Naturfar?"
+    acceptable: [buscar_compras_por_proveedor]
+    tipo: seguimiento
+    previa: "¿qué compras le hemos hecho a Funat?"
+  - id: h062
+    tenant: masvital
+    q: "y por plata?"
+    acceptable: [get_top_productos_periodo]
+    tipo: seguimiento
+    previa: "¿cuál fue el producto más vendido en noviembre?"
+  - id: h063
+    tenant: masvital
+    q: "cuánto fue por Nequi?"
+    acceptable: [get_cash_closure]
+    tipo: seguimiento
+    previa: "¿cómo cerró la caja ayer?"
+  - id: h064
+    tenant: masvital
+    q: "hay alguna categoría que se esté vendiendo muy distinto a lo que se tenía pronosticado? algo que se haya disparado o caído"
+    acceptable: [get_drift_alerts]
+    tipo: simple
