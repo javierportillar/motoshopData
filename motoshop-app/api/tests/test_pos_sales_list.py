@@ -36,7 +36,9 @@ def engine(tmp_path, monkeypatch):
             CREATE TABLE facventas (
                 numfven TEXT, codclas TEXT, prefven TEXT, fecfven TEXT, nitter TEXT,
                 clifven TEXT, nitvend TEXT, codcaj TEXT, codpag TEXT, totfven REAL,
-                estfven TEXT
+                estfven TEXT,
+                -- El listado también lee el vendedor y el operador (cajero elegido).
+                venfven TEXT DEFAULT '', codemp TEXT DEFAULT ''
             )"""))
         conn.execute(text("""
             CREATE TABLE detfventas (
@@ -60,7 +62,9 @@ def engine(tmp_path, monkeypatch):
             ":t,'E01','javier','sale-1',NULL,NULL,'2026-11-05 10:00:00',NULL)"
         ), {"t": TENANT})
         conn.execute(text(
-            "INSERT INTO facventas VALUES ('3782','S15','FVP','2026-11-05 10:00:00',"
+            "INSERT INTO facventas (numfven, codclas, prefven, fecfven, nitter, clifven, "
+            "nitvend, codcaj, codpag, totfven, estfven) VALUES "
+            "('3782','S15','FVP','2026-11-05 10:00:00',"
             "'222222222','CONSUMIDOR','1151970853','C1','F01',100,'B')"
         ))
         conn.execute(text(
@@ -118,7 +122,9 @@ def test_lista_tambien_las_facturas_hechas_en_sghermes(engine) -> None:
     """
     with engine.begin() as conn:
         conn.execute(text(
-            "INSERT INTO facventas VALUES ('9999','S15','FVP','2026-11-05 11:00:00',"
+            "INSERT INTO facventas (numfven, codclas, prefven, fecfven, nitter, clifven, "
+            "nitvend, codcaj, codpag, totfven, estfven) VALUES "
+            "('9999','S15','FVP','2026-11-05 11:00:00',"
             "'222222222','MANUAL','1151970853','C1','F01',50,'B')"
         ))
         conn.execute(text(
@@ -142,15 +148,21 @@ def test_no_lista_notas_de_devolucion_ni_otros_estados(engine) -> None:
     """Mismo criterio que las ventas del día: vigentes (B) y sin notas S16."""
     with engine.begin() as conn:
         conn.execute(text(
-            "INSERT INTO facventas VALUES ('120','S16','NC','2026-11-05 12:00:00',"
+            "INSERT INTO facventas (numfven, codclas, prefven, fecfven, nitter, clifven, "
+            "nitvend, codcaj, codpag, totfven, estfven) VALUES "
+            "('120','S16','NC','2026-11-05 12:00:00',"
             "'222222222','DEVOLUCION','1151970853','C1','F01',-50,'B')"
         ))
         conn.execute(text(
-            "INSERT INTO facventas VALUES ('9997','S15','FVP','2026-11-05 12:30:00',"
+            "INSERT INTO facventas (numfven, codclas, prefven, fecfven, nitter, clifven, "
+            "nitvend, codcaj, codpag, totfven, estfven) VALUES "
+            "('9997','S15','FVP','2026-11-05 12:30:00',"
             "'222222222','SIN TERMINAR','1151970853','C1','F01',70,'P')"
         ))
         conn.execute(text(
-            "INSERT INTO facventas VALUES ('9996','S15','FVP','2026-11-04 12:30:00',"
+            "INSERT INTO facventas (numfven, codclas, prefven, fecfven, nitter, clifven, "
+            "nitvend, codcaj, codpag, totfven, estfven) VALUES "
+            "('9996','S15','FVP','2026-11-04 12:30:00',"
             "'222222222','AYER','1151970853','C1','F01',70,'B')"
         ))
 
@@ -188,7 +200,9 @@ def test_lista_anulacion_pos_por_fecha_de_anulacion_sin_duplicar_journal(engine)
 def test_lista_anulacion_manual_de_sghermes_por_fecha_de_auditoria(engine) -> None:
     with engine.begin() as conn:
         conn.execute(text(
-            "INSERT INTO facventas VALUES ('9998','S15','FVP','2026-11-04 11:00:00',"
+            "INSERT INTO facventas (numfven, codclas, prefven, fecfven, nitter, clifven, "
+            "nitvend, codcaj, codpag, totfven, estfven) VALUES "
+            "('9998','S15','FVP','2026-11-04 11:00:00',"
             "'222222222','PRUEBA HERMES','1151970853','C1','F01',50,'A')"
         ))
         conn.execute(text(
