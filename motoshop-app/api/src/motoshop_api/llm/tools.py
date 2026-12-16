@@ -3890,9 +3890,13 @@ class ToolExecutor:
                    COUNT(DISTINCT nit_cliente) AS clientes,
                    ROUND(AVG(ticket_promedio),2) AS ticket_promedio
             FROM gold_mart_cohortes_clientes
-            WHERE mes_cohorte >= (
-                SELECT MAX(mes_cohorte) FROM gold_mart_cohortes_clientes
-            ) - INTERVAL '?' MONTH
+            -- mes_cohorte es texto 'AAAA-MM-01': se compara como texto contra
+            -- el mes de la última cohorte menos (limit - 1) meses.
+            WHERE mes_cohorte >= STRFTIME(
+                CAST((SELECT MAX(mes_cohorte) FROM gold_mart_cohortes_clientes) AS DATE)
+                - to_months(CAST(? AS INTEGER) - 1),
+                '%Y-%m-01'
+            )
             GROUP BY mes_cohorte, business_month
             ORDER BY mes_cohorte, business_month
         """,
