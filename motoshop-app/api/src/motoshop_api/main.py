@@ -46,6 +46,9 @@ from motoshop_api.erp.invoicing.router import router as erp_invoicing_router
 from motoshop_api.erp.masters.router import router as erp_masters_router
 from motoshop_api.erp.pos.router import router as erp_pos_router
 from motoshop_api.erp.pos.ventas_abiertas_router import router as erp_pos_ventas_abiertas_router
+from motoshop_api.erp.pos.ventas_pendientes_router import (
+    router as erp_pos_ventas_pendientes_router,
+)
 from motoshop_api.erp.router import router as erp_router
 from motoshop_api.expiry.router import router as expiry_router
 from motoshop_api.forecast.router import router as forecast_router
@@ -374,6 +377,7 @@ app.include_router(erp_annulment_router, prefix="/api", dependencies=module_acce
 app.include_router(erp_bank_router, prefix="/api", dependencies=module_access)
 app.include_router(erp_pos_router, dependencies=module_access)
 app.include_router(erp_pos_ventas_abiertas_router, dependencies=module_access)
+app.include_router(erp_pos_ventas_pendientes_router, dependencies=module_access)
 app.include_router(dian_router, prefix="/api/erp/dian")
 
 # Plano de control del nodo de verificacion bancaria (F0/F1). No lleva

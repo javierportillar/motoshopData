@@ -33,6 +33,9 @@ is marked FAILED, so the retry contract is a clean retryable 503.
 from __future__ import annotations
 
 import logging
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -311,6 +314,36 @@ class InvoicesRepo(Protocol):
     ) -> dict: ...
 
 
+#: Una entrada por clave en curso: ``[candado, cuántos lo usan]``.
+_claves_en_curso: dict[str, list] = {}
+_claves_lock = threading.Lock()
+
+
+@contextmanager
+def _una_a_la_vez(clave: str | None) -> Iterator[None]:
+    """Serializa los guardados con la misma clave de idempotencia.
+
+    La repetición se detecta al leer la clave y ésta se guarda al terminar: dos
+    envíos simultáneos de la misma venta (la caja que reintenta y el admin que
+    la envía desde su PC) creaban dos facturas. El segundo espera al primero y
+    recibe su factura. Basta con el proceso: cada PC corre una sola API.
+    """
+    if not clave:
+        yield
+        return
+    with _claves_lock:
+        turno = _claves_en_curso.setdefault(clave, [threading.Lock(), 0])
+        turno[1] += 1
+    try:
+        with turno[0]:
+            yield
+    finally:
+        with _claves_lock:
+            turno[1] -= 1
+            if turno[1] == 0:
+                _claves_en_curso.pop(clave, None)
+
+
 class _BaseInvoicesRepo:
     """Shared save sequence for the fake and the real repo."""
 
@@ -332,6 +365,26 @@ class _BaseInvoicesRepo:
     # ─── public API ───────────────────────────────────────────────
 
     def create(
+        self,
+        body: InvoiceCreate,
+        *,
+        tenant: str,
+        empresa: str,
+        actor: str,
+        request_id: str,
+        idempotency_key: str | None,
+    ) -> dict:
+        with _una_a_la_vez(idempotency_key):
+            return self._create(
+                body,
+                tenant=tenant,
+                empresa=empresa,
+                actor=actor,
+                request_id=request_id,
+                idempotency_key=idempotency_key,
+            )
+
+    def _create(
         self,
         body: InvoiceCreate,
         *,
