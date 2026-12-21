@@ -413,6 +413,19 @@ class PermisosBd(BaseModel):
     fecha: str | None = None
 
 
+class Vigilancia(BaseModel):
+    """Última vuelta de `infra/vigia_nodo.ps1`, que corre cada 5 minutos en la PC."""
+
+    #: Si es vieja, el vigía dejó de correr.
+    fecha: str | None = None
+    #: ok | arrancado | descongelado | no_arranca | desactivado | sin_tarea
+    guardian: str | None = None
+    #: ok | bloqueada | version_con_error | api_no_volvio | sin_datos
+    versiones: str | None = None
+    #: ok | fallando | reiniciado | no_reinicia | sin_internet | sin_api
+    tunel: str | None = None
+
+
 class HealthResponse(BaseModel):
     status: str
     version: str
@@ -423,6 +436,8 @@ class HealthResponse(BaseModel):
     node_tenant: str | None = None
     #: Permisos MySQL de app_writer según el último arranque (None = sin dato).
     permisos_bd: PermisosBd | None = None
+    #: Quién cuida la PC y si está al día (None = sin vigía instalado o en la nube).
+    vigilancia: Vigilancia | None = None
     #: Estado del proveedor del modelo según las llamadas reales desde el
     #: arranque (ok | degradado | caido | sin_datos). Sin secretos.
     llm: dict | None = None
@@ -440,6 +455,15 @@ def _permisos_bd() -> PermisosBd | None:
             fecha=datos.get("fecha"),
         )
     except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def _vigilancia() -> Vigilancia | None:
+    """Lee el resultado que deja el vigía; nunca rompe el /health."""
+    ruta = Path(__file__).resolve().parents[4] / "infra" / "logs" / "vigia_estado.json"
+    try:
+        return Vigilancia.model_validate(json.loads(ruta.read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError):
         return None
 
 
@@ -467,6 +491,7 @@ def health() -> HealthResponse:
         deployed_commit=_deployed_commit(),
         node_tenant=_node_tenant(),
         permisos_bd=_permisos_bd(),
+        vigilancia=_vigilancia(),
         llm=_llm_health(),
     )
 

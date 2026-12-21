@@ -17,6 +17,7 @@ import ctypes
 import logging
 import os
 import socket
+import subprocess
 import sys
 import time
 from logging.handlers import RotatingFileHandler
@@ -223,6 +224,28 @@ def _sincronizar_permisos(log: logging.Logger) -> None:
         log.exception("permisos: no se pudieron revisar; la API arranca igual")
 
 
+def _asegurar_vigia(log: logging.Logger) -> None:
+    """Registra la tarea que levanta al guardian y al tunel si se caen (nunca frena)."""
+    # Ruta completa: desde la tarea programada powershell.exe puede no estar en el PATH.
+    raiz = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    powershell = Path(raiz) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    orden = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+    orden += ["-File", str(INFRA / "asegurar_vigia.ps1"), "-Nodo", "motoshop"]
+    try:
+        hecho = subprocess.run(
+            orden,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        log.info("vigia: %s", (hecho.stdout or hecho.stderr).strip()[:300])
+    except Exception:
+        log.exception("vigia: no se pudo registrar; la API arranca igual")
+
+
 def main() -> int:
     log = _configurar_logs()
     try:
@@ -239,6 +262,7 @@ def main() -> int:
         _liberar_puerto(log)
         _sincronizar_dependencias(log)
         _sincronizar_permisos(log)
+        _asegurar_vigia(log)
         import uvicorn
 
         # log_config=None: sin dictConfig, los loggers de uvicorn propagan al
