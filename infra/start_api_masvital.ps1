@@ -96,6 +96,13 @@ if (Test-Path $grants) {
   Start-Process -FilePath $pythonw -ArgumentList "`"$grants`"" -Wait -WindowStyle Hidden -WorkingDirectory $Api
 }
 
+# --- vigia: la tarea que levanta al guardian y al tunel si se caen -------------
+# Llega con el despliegue normal. Nunca frena el arranque.
+$vigia = Join-Path $PSScriptRoot "asegurar_vigia.ps1"
+if (Test-Path $vigia) {
+  try { Log "vigia: $(& $vigia -Nodo masvital)" } catch { Log "vigia: $($_.Exception.Message)" }
+}
+
 # --- arranque con vigilante ---------------------------------------------------
 for ($intento = 1; $intento -le $Intentos; $intento++) {
   Matar-Instancia -Id 0

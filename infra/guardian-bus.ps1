@@ -133,6 +133,7 @@ function Minutos-Sin-Dev {
   return [int]((Get-Date) - $ultimo.LastWriteTime).TotalMinutes
 }
 
+$hashPropio = (Get-FileHash -LiteralPath $PSCommandPath).Hash
 Log "guardian arriba: repo=$Repo cada ${IntervaloSeg}s"
 
 # Post-autologon: dar tiempo a que la sesion y la tarea de API arranquen antes del primer ciclo
@@ -326,6 +327,19 @@ while ($true) {
     Log "latido SEQ $seq enviado (push code=$($p.code)), silencio dev=${silencio}m"
   } else {
     Log "no pude sincronizar el worktree del bus: latido no enviado"
+  }
+
+  # El proceso sigue con el guardian viejo aunque el pull traiga uno nuevo. Si
+  # cambio en disco y compila, termina aca: el vigia lo arranca en unos minutos.
+  if ((Get-FileHash -LiteralPath $PSCommandPath).Hash -ne $hashPropio -and
+      (Get-ScheduledTask -TaskName "MotoShopVigia" -ErrorAction SilentlyContinue)) {
+    $erroresNuevo = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$null, [ref]$erroresNuevo)
+    if (@($erroresNuevo).Count -eq 0) {
+      Log "guardian: hay version nueva en disco; termino para que el vigia la arranque"
+      exit 0
+    }
+    Log "guardian: la version nueva no compila; sigo con la actual"
   }
 
   Start-Sleep -Seconds $IntervaloSeg
