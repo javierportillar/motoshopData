@@ -345,7 +345,7 @@ def _tercero_de_sghermes(terceros: Any, nit: str) -> dict | None:
     return None
 
 
-def _usuario_del_negocio(usuario: User, tenant_id: str) -> bool:
+def usuario_del_negocio(usuario: User, tenant_id: str) -> bool:
     """¿El usuario entra a este negocio? (YAML heredado sin lista: a todos)."""
     if usuario.source == "legacy" and not usuario.tenants_allowed:
         return True
@@ -359,7 +359,7 @@ def _usuarios_con_nit(tenant_id: str) -> dict[str, User]:
         nit = usuario.hermes_nit(tenant_id)
         if not nit or nit in por_nit or not usuario.active:
             continue
-        if _usuario_del_negocio(usuario, tenant_id):
+        if usuario_del_negocio(usuario, tenant_id):
             por_nit[nit] = usuario
     return por_nit
 
@@ -483,6 +483,35 @@ def create_pos_sale(
         # The POS ids are UUIDs, but the screen may use another shape: the
         # engine only needs a stable, non-empty key for the replay.
         key = key or None
+    return registrar_venta_pos(
+        sale,
+        key,
+        tenant=tenant,
+        user=user,
+        vendedor=user,
+        repo=repo,
+        ventas_abiertas=ventas_abiertas,
+        terceros=terceros,
+    )
+
+
+def registrar_venta_pos(
+    sale: PosSaleCreate,
+    key: str | None,
+    *,
+    tenant: Tenant,
+    user: User,
+    vendedor: User,
+    repo: Any,
+    ventas_abiertas: AlmacenVentasAbiertas | None,
+    terceros: Any,
+) -> dict:
+    """Factura la venta en SgHermes y arma la respuesta que imprime la tirilla.
+
+    ``user`` es quien la registra (queda en la auditoría) y ``vendedor`` quien
+    la cobró (queda en la factura). Son el mismo en la caja; distintos cuando
+    el admin envía una venta pendiente de otra caja.
+    """
     if not sale.items:
         raise HTTPException(
             status_code=HTTP_422,
@@ -497,7 +526,7 @@ def create_pos_sale(
     # authenticated user, or from `cajero_nit` once the server checks that
     # NIT is an active seller or employee of this business in SgHermes.
     seller = _resolve_pos_seller(
-        repo, user, tenant, cajero_nit=sale.cajero_nit, terceros=terceros
+        repo, vendedor, tenant, cajero_nit=sale.cajero_nit, terceros=terceros
     )
     invoice = _to_invoice(
         sale,
@@ -507,7 +536,7 @@ def create_pos_sale(
         codcaj=codcaj,
         repo=repo,
     )
-    venta_abierta = _reservar_venta_abierta(ventas_abiertas, tenant, sale, user)
+    venta_abierta = _reservar_venta_abierta(ventas_abiertas, tenant, sale, vendedor)
     try:
         response = _crear_factura(
             repo, invoice, tenant, user, sale, key, ventas_abiertas, venta_abierta
@@ -541,7 +570,7 @@ def create_pos_sale(
             "nombre": (
                 _nombre_del_cajero(seller.nitvend, seller.venfven, _usuarios_con_nit(tenant.id))
                 if seller.elegido
-                else _cashier_label(user.username)
+                else _cashier_label(vendedor.username)
             ),
             "elegido": seller.elegido,
         },

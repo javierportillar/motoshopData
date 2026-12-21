@@ -44,6 +44,7 @@ __all__ = [
     "require_erp_egresos_read",
     "require_erp_masters_write",
     "require_erp_tenant",
+    "require_erp_tenant_any_node",
     "require_erp_write",
 ]
 
@@ -81,6 +82,11 @@ ERP_ROUTE_MODULES: dict[tuple[str, str], tuple[str, ...]] = {
     ("PUT", "/api/pos/ventas-abiertas/mias"): ("erp-invoicing",),
     ("GET", "/api/pos/ventas-abiertas"): ("erp-invoicing",),
     ("POST", "/api/pos/ventas-abiertas/{venta_id}/traer"): ("erp-invoicing",),
+    # Ventas cobradas sin confirmar; ver y enviar las de otras cajas es sólo admin.
+    ("PUT", "/api/pos/ventas-pendientes/mias"): ("erp-invoicing",),
+    ("GET", "/api/pos/ventas-pendientes"): ("erp-invoicing",),
+    ("POST", "/api/pos/ventas-pendientes/estado"): ("erp-invoicing",),
+    ("POST", "/api/pos/ventas-pendientes/{venta_id}/enviar"): ("erp-invoicing",),
     ("POST", "/api/pos/sales/{cod_clase}/{num_documento}/comprobante-foto"): ("erp-invoicing",),
     ("GET", "/api/pos/comprobantes-foto"): ("pos", "ventas-summary", "erp-cash"),
     ("GET", "/api/pos/sales/{cod_clase}/{num_documento}/comprobante-foto"): (
@@ -369,6 +375,17 @@ async def require_erp_bank_verification(
 
 async def require_erp_tenant(tenant_id: str = Depends(get_tenant)) -> Tenant:
     """Only tenants with erp.enabled=true reach the engine (WF-3s1)."""
+    tenant = await require_erp_tenant_any_node(tenant_id)
+    exigir_nodo_del_tenant(tenant_id)
+    return tenant
+
+
+async def require_erp_tenant_any_node(tenant_id: str = Depends(get_tenant)) -> Tenant:
+    """Same tenant gate, for data that is NOT in this node's MySQL.
+
+    The other business' PC and Render can serve it when the business' own PC
+    is down (e.g. the cloud copy of the pending POS sales).
+    """
     config = _erp_configs().get(tenant_id)
     if config is None or not config.enabled:
         raise HTTPException(
@@ -376,7 +393,6 @@ async def require_erp_tenant(tenant_id: str = Depends(get_tenant)) -> Tenant:
             detail=f"El tenant '{tenant_id}' no está habilitado para escrituras "
             "transaccionales ERP",
         )
-    exigir_nodo_del_tenant(tenant_id)
     return _tenant_model(tenant_id)
 
 
