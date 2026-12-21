@@ -8,11 +8,9 @@
 #   2. Compara HEAD local vs origin/main
 #   3. Si difieren, hace git pull + detecta qué cambió
 #   4. Si cambió motoshop-app/api/** → restart API
-#   5. Si cambió notebooks/gold/** → sync notebooks a Databricks
-#   6. Si cambió infra/create_full_workflow.py → re-deploy workflow
-#   7. Si cambia el ETL local → reconstruir DuckDB, publicar a R2 y refrescar APIs
-#   8. Si hay migrations SQL nuevas (F7-* o F8-*) → log WARNING (humano debe aplicar manual)
-#   9. Log resultado a infra\logs\auto_pull.log
+#   5. Si cambia el ETL local → reconstruir DuckDB, publicar a R2 y refrescar APIs
+#   6. Si hay migrations SQL nuevas (F7-* o F8-*) → log WARNING (humano debe aplicar manual)
+#   7. Log resultado a infra\logs\auto_pull.log
 #
 # Disparado por Scheduled Task cada 5 min con catch-up.
 # Configuración en infra\AUTO_PULL_SETUP.md
@@ -183,10 +181,6 @@ try {
     }
 
     $apiChanged = $changedFiles | Where-Object { $_ -match "^motoshop-app/api/" }
-    $notebooksChanged = $changedFiles | Where-Object { $_ -match "^notebooks/(bronze|silver|gold)/" }
-    $fullWorkflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_full_workflow\.py$" }
-    $twoStageWorkflowChanged = $changedFiles | Where-Object { $_ -match "^infra/create_gold_workflow\.py$" }
-    $workflowChanged = @($fullWorkflowChanged) + @($twoStageWorkflowChanged)
     $dataPipelineChanged = $changedFiles | Where-Object {
         $_ -match '^pipeline/(?!tests/).+\.(py|sql)$' -or
         $_ -match '^scripts/(upload_duckdb_to_r2|build_metrics_duckdb|validate_sales_returns)\.py$' -or
@@ -199,7 +193,7 @@ try {
     $migrationsNew = $changedFiles | Where-Object { $_ -match "^infra/migrations/F[7-9]-\d+.*\.sql$" }
     $scriptsChanged = $changedFiles | Where-Object { $_ -match "^infra/(start_|check_|auto_).*\.ps1$" }
 
-    Log "INFO" "Changed files: $($changedFiles.Count). API=$($apiChanged.Count), notebooks=$($notebooksChanged.Count), workflow=$($workflowChanged.Count), pipeline=$($dataPipelineChanged.Count), migrations=$($migrationsNew.Count), scripts=$($scriptsChanged.Count)"
+    Log "INFO" "Changed files: $($changedFiles.Count). API=$($apiChanged.Count), pipeline=$($dataPipelineChanged.Count), migrations=$($migrationsNew.Count), scripts=$($scriptsChanged.Count)"
 
     if ($DryRun) {
         Log "INFO" "DryRun mode. No changes applied."
@@ -382,40 +376,6 @@ try {
             }
         } else {
             & "$RepoRoot\infra\start_tunnel.ps1"
-        }
-    }
-
-    # ─── Sync notebooks si cambió bronze/, silver/ o gold/ ───
-
-    if ($notebooksChanged.Count -gt 0) {
-        Log "INFO" "Notebook changes detected ($($notebooksChanged.Count) files). Syncing to Databricks..."
-        $syncOutput = python "$RepoRoot\infra\upload_all_notebooks.py" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Log "ERROR" "upload_all_notebooks.py falló: $syncOutput"
-        } else {
-            Log "INFO" "Notebooks sync OK"
-        }
-    }
-
-    # ─── Redeploy workflows si cambió su definición ─────────
-
-    if ($fullWorkflowChanged.Count -gt 0) {
-        Log "INFO" "Unified workflow definition changed. Redeploying..."
-        $deployOutput = python "$RepoRoot\infra\create_full_workflow.py" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Log "ERROR" "create_full_workflow.py falló: $deployOutput"
-        } else {
-            Log "INFO" "Unified workflow redeploy OK"
-        }
-    }
-
-    if ($twoStageWorkflowChanged.Count -gt 0) {
-        Log "INFO" "Bronze/Silver and Gold workflows changed. Redeploying active two-job workflow..."
-        $deployOutput = python "$RepoRoot\infra\create_gold_workflow.py" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Log "ERROR" "create_gold_workflow.py falló: $deployOutput"
-        } else {
-            Log "INFO" "Active two-job workflow redeploy OK"
         }
     }
 

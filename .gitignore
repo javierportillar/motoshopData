@@ -53,8 +53,9 @@ secrets/
 *.sql
 *.sql.gz
 *.dump
-# Notebooks SQL del proyecto (excepción a *.sql) — sí se versionan.
-!notebooks/**/*.sql
+# Salidas de análisis puntuales: no se versionan.
+/tmp/
+/outputs/
 # Migrations SQL (executables, no son dumps) — sí se versionan.
 !infra/migrations/*.sql
 

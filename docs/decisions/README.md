@@ -2,6 +2,8 @@
 
 Cada decisión técnica importante del proyecto vive aquí como un archivo Markdown corto. La tabla resumen está en [SEGUIMIENTO.md → Bitácora de decisiones](../../SEGUIMIENTO.md#bitácora-de-decisiones).
 
+> Los ADR enlazan evidencias de `notebooks/` y scripts de Databricks que ya no están en `main`. Se consultan en la etiqueta de git `archivo-databricks`.
+
 ## Formato
 
 ```

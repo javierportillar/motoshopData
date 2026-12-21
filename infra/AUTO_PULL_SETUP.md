@@ -15,9 +15,6 @@ Cada 5 min, un Scheduled Task en Windows ejecuta `infra\auto_pull_and_apply.ps1`
    - `git pull --ff-only origin main`
    - Detecta qué cambió (paths)
    - Si cambió `motoshop-app/api/**` → **reinicia API automáticamente**
-   - Si cambió `notebooks/bronze/**`, `notebooks/silver/**` o `notebooks/gold/**` → **sync notebooks a Databricks**
-   - Si cambió `infra/create_full_workflow.py` → **re-deploya el workflow unificado**
-   - Si cambió `infra/create_gold_workflow.py` → **re-deploya los dos workflows activos**
    - Si hay migrations SQL nuevas (`F7-*` o `F8-*`) → **WARN al log** (humano debe aplicar manual con backup)
 4. Logea resultado en `infra\logs\auto_pull.log`
 
@@ -86,7 +83,7 @@ Register-ScheduledTask `
     -Trigger $trigger `
     -Principal $principal `
     -Settings $settings `
-    -Description "Auto-pull + restart API + sync notebooks cada 5 min cuando hay cambios en main"
+    -Description "Auto-pull + restart API cada 5 min cuando hay cambios en main"
 ```
 
 ### 4. Verificar Scheduled Task
@@ -184,9 +181,8 @@ Cuando un commit cambia `pipeline/`, `scripts/upload_duckdb_to_r2.py`,
 actual a staging, reconstruye Bronze/Silver/Gold y exige que existan tanto la
 referencia S16 en `detcuentas` como sus líneas enlazadas antes de publicar. Luego
 publica el snapshot completo a R2 y solicita el refresh de las APIs local y cloud.
-Si falla, publica solo el estado de la corrida, nunca un snapshot parcial. Los
-cambios de notebooks y Jobs siguen sincronizándose con Databricks. El resultado
-queda en `infra/logs/refresh_v15.log`.
+Si falla, publica solo el estado de la corrida, nunca un snapshot parcial. El
+resultado queda en `infra/logs/refresh_v15.log`.
 
 ### Captura de ventas de día (MotoShop)
 
@@ -343,17 +339,3 @@ Get-Content infra\logs\api.log -Tail 50  # si existe
 cd motoshop-app\api
 uvicorn motoshop_api.main:app --host 0.0.0.0 --port 8000  # ver errores en consola
 ```
-
-### Notebooks sync falla
-
-```powershell
-# Verificar token
-python -c "
-from databricks.sdk import WorkspaceClient
-import os
-w = WorkspaceClient(host=os.environ['DATABRICKS_HOST'], token=os.environ['DATABRICKS_TOKEN'])
-print(w.current_user.me().user_name)
-"
-```
-
-Si falla, token expirado. Generar nuevo PAT en Databricks UI y actualizar `motoshop-app\api\.env`.

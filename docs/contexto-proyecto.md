@@ -1,5 +1,7 @@
 # Contexto del Proyecto MotoShop · Snapshot 2026-05-30
 
+> **Documento histórico.** Describe la etapa con Databricks, que ya no se usa. Los notebooks y scripts que menciona están en la etiqueta de git `archivo-databricks`.
+
 > **Para qué sirve este documento.** Capturar en un solo archivo todo lo que se ha hecho desde el inicio hasta hoy, el pipeline operativo actual, los archivos clave y el estado de cada deuda. Es el "estado del arte" del proyecto al cierre de Fase 1. Útil para retomar contexto, presentar al curso, o hacer auditoría externa.
 >
 > No reemplaza a `PLAN.md` (visión y arquitectura), `SEGUIMIENTO.md` (bitácora viva) ni `PENDIENTES.md` (tareas humanas). Los referencia.

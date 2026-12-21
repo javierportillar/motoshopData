@@ -141,16 +141,12 @@ Resumen — detalle en [`SEGUIMIENTO.md`](../SEGUIMIENTO.md) §Tablero y [`docs/
 
 ## 7 · Archivo histórico
 
-[`docs/archive/`](archive/) · planes cerrados, handoffs históricos, reportes puntuales. Útiles como audit trail. NO se actualizan.
+Los planes cerrados (`docs/archive/`), los notebooks y los scripts de Databricks se retiraron de `main` en la limpieza de 2026-12-21. Databricks ya no se usa: bronze, silver y gold los construye `pipeline/` sobre DuckDB. Todo sigue en la etiqueta de git `archivo-databricks`:
 
-| Categoría | Archivos |
-|-----------|----------|
-| Planes históricos | `plan-f1.md`, `plan-f1-fix1.md`, `plan-f1-fix2.md`, `plan-f1-hardening.md`, `plan-f1-9.md`, `plan-f2.md`, `plan-f2-fix1.md`, `plan-f3.md`, `plan-f3-5.md`, `plan-f4.md`, `plan-f4-b.md` |
-| Handoffs | `handoff-f1.md`, `handoff-f2.md` |
-| Prompts F4-B | `prompt-dev-a-f4b.md`, `prompt-dev-b-f4b.md` |
-| Reports F3 | `gold/auditoria-f3.md`, `gold/cierre-f3.md`, `gold/refresh_plan.md` |
-| Reports F4 | `v6_forecast_match.md` |
-| Bootstrap legacy | `AGENT_PROMPT.md` (reemplazado por INICIAR_AGENTE.md) |
+```bash
+git show archivo-databricks:notebooks/gold/16_forecast_baseline_sku.py   # ver un archivo
+git checkout archivo-databricks -- notebooks                             # recuperar una carpeta
+```
 
 ---
 
@@ -163,8 +159,6 @@ Resumen — detalle en [`SEGUIMIENTO.md`](../SEGUIMIENTO.md) §Tablero y [`docs/
 | [`infra/infollm.md`](../infra/infollm.md) | Guía de conexión MySQL (host, puerto, driver, JDBC URI, SQLAlchemy) |
 | [`infra/rotate_mysql_passwords.md`](../infra/rotate_mysql_passwords.md) | Procedimiento de rotación de passwords MySQL |
 | [`infra/setup_cloudflare_tunnel.md`](../infra/setup_cloudflare_tunnel.md) | Setup túnel Cloudflare |
-| [`infra/setup_sql_warehouse.md`](../infra/setup_sql_warehouse.md) | Setup SQL Warehouse Databricks |
-| [`infra/setup_uc_volume.md`](../infra/setup_uc_volume.md) | Setup UC Volume Databricks |
 
 ---
 
@@ -178,6 +172,6 @@ Resumen — detalle en [`SEGUIMIENTO.md`](../SEGUIMIENTO.md) §Tablero y [`docs/
 | Auditar la fase activa | `INICIAR_REVIEWER.md` + `docs/plan-f4-fix1.md` |
 | Ejecutar como dev | `INICIAR_AGENTE.md` + `docs/plan-f4-fix1.md` §8 (handoffs) |
 | Onboardear a un nuevo dev | `README.md` → `docs/contexto-proyecto.md` → `INICIAR_AGENTE.md` |
-| Ver el audit trail completo | `docs/archive/` + `SEGUIMIENTO.md` §Notas de sesión |
+| Ver el audit trail completo | etiqueta `archivo-databricks` + `SEGUIMIENTO.md` §Notas de sesión |
 | Conectarme a la BD | `infra/infollm.md` |
 | Ver decisiones técnicas | `docs/decisions/` o §5 de este archivo |
