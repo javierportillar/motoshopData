@@ -5087,7 +5087,7 @@ class DuckDBMetricsRepo:
 
     def get_purchases_day_detail(self, date: str) -> dict:
         """Retorna todas las compras de un día específico (plano — legacy V1)."""
-        rows = self._query("""
+        rows = self._query(f"""
             SELECT
                 cd.num_documento,
                 cd.cod_producto,
@@ -5096,7 +5096,7 @@ class DuckDBMetricsRepo:
                 ROUND(cd.valor_unitario, 2) AS valor_unitario,
                 ROUND(cd.costo_producto, 2) AS costo_producto,
                 ROUND(cd.total_detalle, 2) AS total
-            FROM silver_fact_compras_detalle cd
+            FROM ({_COMPRAS_DETALLE_REALES_CTE}) cd
             LEFT JOIN silver_dim_producto dp ON cd.cod_producto = dp.cod_producto
             WHERE cd.business_date = ?
             ORDER BY cd.num_documento, cd.cod_producto
@@ -5123,20 +5123,21 @@ class DuckDBMetricsRepo:
         respectivos. Cada documento es UNA factura del proveedor.
         """
         # Headers del día (uno por documento) — para nit/nombre proveedor
-        headers_rows = self._query("""
+        headers_rows = self._query(f"""
             SELECT
                 num_documento,
                 cod_clase,
                 nit_proveedor,
                 nombre_proveedor,
+                cod_formapago,
                 ROUND(total_factura, 2) AS total_factura
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE business_date = ?
             ORDER BY num_documento
         """, [date])
 
         # Items con detalle de producto
-        items_rows = self._query("""
+        items_rows = self._query(f"""
             SELECT
                 cd.num_documento,
                 cd.cod_clase,
@@ -5147,7 +5148,7 @@ class DuckDBMetricsRepo:
                 ROUND(cd.costo_producto, 2) AS costo_producto,
                 ROUND(cd.total_detalle, 2) AS total,
                 dp.presentacion
-            FROM silver_fact_compras_detalle cd
+            FROM ({_COMPRAS_DETALLE_REALES_CTE}) cd
             LEFT JOIN silver_dim_producto dp ON cd.cod_producto = dp.cod_producto
             WHERE cd.business_date = ?
             ORDER BY cd.num_documento, cd.cod_producto
@@ -5177,6 +5178,7 @@ class DuckDBMetricsRepo:
                 "cod_clase": h["cod_clase"],
                 "nit_proveedor": h["nit_proveedor"],
                 "nombre_proveedor": h["nombre_proveedor"] or "?",
+                **_forma_pago_compra(h["cod_formapago"]),
                 "total_factura": float(h["total_factura"] or 0),
                 "num_items": len(items),
                 "items": items,
@@ -5190,6 +5192,7 @@ class DuckDBMetricsRepo:
                     "cod_clase": cod_clase,
                     "nit_proveedor": None,
                     "nombre_proveedor": "? (sin header)",
+                    **_forma_pago_compra(None),
                     "total_factura": sum(i["total"] for i in items),
                     "num_items": len(items),
                     "items": items,
@@ -5216,14 +5219,15 @@ class DuckDBMetricsRepo:
         top 10 mensual o histórico.
         """
         # Headers del proveedor en el rango
-        headers_rows = self._query("""
+        headers_rows = self._query(f"""
             SELECT
                 num_documento,
                 cod_clase,
                 CAST(business_date AS VARCHAR) AS fecha,
                 ROUND(total_factura, 2) AS total_factura,
-                nombre_proveedor
-            FROM silver_fact_compras
+                nombre_proveedor,
+                cod_formapago
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE nit_proveedor = ?
               AND business_date BETWEEN ? AND ?
             ORDER BY business_date DESC, num_documento
@@ -5244,7 +5248,7 @@ class DuckDBMetricsRepo:
         nombre_prov = headers_rows[0]["nombre_proveedor"] or "?"
 
         # Items del proveedor en el rango
-        items_rows = self._query("""
+        items_rows = self._query(f"""
             SELECT
                 cd.num_documento,
                 cd.cod_clase,
@@ -5255,8 +5259,8 @@ class DuckDBMetricsRepo:
                 ROUND(cd.valor_unitario, 2) AS valor_unitario,
                 ROUND(cd.total_detalle, 2) AS total,
                 dp.presentacion
-            FROM silver_fact_compras_detalle cd
-            LEFT JOIN silver_fact_compras h
+            FROM ({_COMPRAS_DETALLE_REALES_CTE}) cd
+            LEFT JOIN ({_COMPRAS_REALES_CTE}) h
               ON h.num_documento = cd.num_documento AND h.cod_clase = cd.cod_clase
             LEFT JOIN silver_dim_producto dp ON cd.cod_producto = dp.cod_producto
             WHERE h.nit_proveedor = ?
@@ -5285,6 +5289,7 @@ class DuckDBMetricsRepo:
                 "num_documento": h["num_documento"],
                 "cod_clase": h["cod_clase"],
                 "fecha": h["fecha"],
+                **_forma_pago_compra(h["cod_formapago"]),
                 "total_factura": float(h["total_factura"] or 0),
                 "num_items": len(items),
                 "items": items,
@@ -5333,7 +5338,7 @@ class DuckDBMetricsRepo:
         page_size: int = 20,
     ) -> dict | None:
         """Return bounded actual purchase history and estimated SKU attribution."""
-        valid_headers_cte = _VALID_PURCHASE_HEADERS_CTE
+        valid_headers_cte = _COMPRAS_REALES_CTE
         provider_rows = self._query(
             """
             SELECT COALESCE(
@@ -5603,7 +5608,7 @@ class DuckDBMetricsRepo:
         page_size = max(1, min(int(page_size), 100))
 
         ctes = f"""
-            WITH valid_purchase_headers AS ({_VALID_PURCHASE_HEADERS_CTE}),
+            WITH valid_purchase_headers AS ({_COMPRAS_REALES_CTE}),
             matched_products AS (
                 SELECT DISTINCT
                        h.business_date,
@@ -7108,7 +7113,7 @@ class DuckDBMetricsRepo:
 
         # V1.22: compras del período por producto (independiente de si vendió)
         compras_rows = self._query(
-            """
+            f"""
             SELECT
                 cd.cod_producto,
                 COALESCE(dp.nombre_producto, ANY_VALUE(cd.nombre_detalle), 'SIN NOMBRE') AS nom_producto,
@@ -7116,7 +7121,7 @@ class DuckDBMetricsRepo:
                 ROUND(SUM(cd.total_detalle), 2) AS valor_comprado,
                 COUNT(DISTINCT cd.num_documento) AS num_docs_compra,
                 dp.presentacion
-            FROM silver_fact_compras_detalle cd
+            FROM ({_COMPRAS_DETALLE_REALES_CTE}) cd
             LEFT JOIN silver_dim_producto dp ON dp.cod_producto = cd.cod_producto
             WHERE cd.business_date BETWEEN ? AND ?
             GROUP BY cd.cod_producto, dp.nombre_producto, dp.presentacion
@@ -7291,7 +7296,7 @@ class DuckDBMetricsRepo:
         compra. Identifica dependencias excesivas.
         """
         prov_rows = self._query(
-            """
+            f"""
             SELECT
                 nit_proveedor,
                 COALESCE(MAX(nombre_proveedor), '?') AS nombre,
@@ -7300,7 +7305,7 @@ class DuckDBMetricsRepo:
                 CAST(MIN(business_date) AS VARCHAR) AS primera_compra,
                 CAST(MAX(business_date) AS VARCHAR) AS ultima_compra,
                 CAST(MAX(business_date) AS DATE) AS ultima_compra_dt
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE business_date BETWEEN ? AND ?
               AND nit_proveedor IS NOT NULL
               AND TRIM(nit_proveedor) != ''
@@ -7337,8 +7342,8 @@ class DuckDBMetricsRepo:
                 SELECT
                     d.cod_producto,
                     ARG_MAX(h.nit_proveedor, d.business_date) AS nit_proveedor
-                FROM silver_fact_compras_detalle d
-                LEFT JOIN silver_fact_compras h
+                FROM ({_COMPRAS_DETALLE_REALES_CTE}) d
+                LEFT JOIN ({_COMPRAS_REALES_CTE}) h
                     ON h.num_documento = d.num_documento AND h.cod_clase = d.cod_clase
                 WHERE h.nit_proveedor IS NOT NULL
                   AND TRIM(h.nit_proveedor) != ''
@@ -7506,38 +7511,38 @@ class DuckDBMetricsRepo:
         month: formato YYYY-MM
         """
         # 1. KPIs y serie diaria del mes
-        kpis_row = self._query("""
+        kpis_row = self._query(f"""
             SELECT
                 ROUND(COALESCE(SUM(total_factura), 0), 2) AS total_compras,
                 COUNT(*) AS total_documentos,
                 COUNT(DISTINCT nit_proveedor) AS proveedores_unicos,
                 ROUND(COALESCE(AVG(total_factura), 0), 2) AS ticket_promedio
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE STRFTIME(business_date, '%Y-%m') = ?
         """, [month])
         k = kpis_row[0] if kpis_row else {}
 
         # 2. Compras por día del mes (para calendario)
-        dias_rows = self._query("""
+        dias_rows = self._query(f"""
             SELECT
                 CAST(business_date AS VARCHAR) AS date,
                 EXTRACT(day FROM business_date)::INTEGER AS day,
                 ROUND(SUM(total_factura), 2) AS total,
                 COUNT(*) AS num_documentos
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE STRFTIME(business_date, '%Y-%m') = ?
             GROUP BY business_date
             ORDER BY business_date
         """, [month])
 
         # 3. Top proveedores del mes
-        top_prov_rows = self._query("""
+        top_prov_rows = self._query(f"""
             SELECT
                 nit_proveedor,
                 nombre_proveedor,
                 COUNT(*) AS num_documentos,
                 ROUND(SUM(total_factura), 2) AS total_compras
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE STRFTIME(business_date, '%Y-%m') = ?
               AND nit_proveedor IS NOT NULL
             GROUP BY nit_proveedor, nombre_proveedor
@@ -7546,14 +7551,14 @@ class DuckDBMetricsRepo:
         """, [month])
 
         # 4. Top productos del mes (por valor comprado)
-        top_prod_rows = self._query("""
+        top_prod_rows = self._query(f"""
             SELECT
                 cd.cod_producto,
                 COALESCE(dp.nombre_producto, ANY_VALUE(cd.nombre_detalle), 'SIN NOMBRE') AS nom_producto,
                 ROUND(SUM(cd.cantidad), 2) AS cantidad_total,
                 ROUND(SUM(cd.total_detalle), 2) AS valor_total,
                 dp.presentacion
-            FROM silver_fact_compras_detalle cd
+            FROM ({_COMPRAS_DETALLE_REALES_CTE}) cd
             LEFT JOIN silver_dim_producto dp ON cd.cod_producto = dp.cod_producto
             WHERE STRFTIME(cd.business_date, '%Y-%m') = ?
             GROUP BY cd.cod_producto, dp.nombre_producto, dp.presentacion
@@ -7603,28 +7608,28 @@ class DuckDBMetricsRepo:
         y productos del histórico completo. Para el gráfico de tendencia,
         comparativo año-vs-año y vistas agregadas.
         """
-        rows = self._query("""
+        rows = self._query(f"""
             SELECT
                 STRFTIME(business_date, '%Y-%m') AS mes,
                 ROUND(SUM(total_factura), 2) AS total,
                 COUNT(*) AS num_documentos,
                 COUNT(DISTINCT nit_proveedor) AS proveedores_unicos
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             GROUP BY mes
             ORDER BY mes
         """)
-        totals = self._query("""
+        totals = self._query(f"""
             SELECT
                 ROUND(SUM(total_factura), 2) AS total_compras,
                 COUNT(*) AS total_documentos,
                 COUNT(DISTINCT nit_proveedor) AS proveedores_totales,
                 CAST(MIN(business_date) AS VARCHAR) AS fecha_primera_compra,
                 CAST(MAX(business_date) AS VARCHAR) AS fecha_ultima_compra
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
         """)
 
         # V1.20: top proveedores histórico (con primera/última compra)
-        top_provs = self._query("""
+        top_provs = self._query(f"""
             SELECT
                 nit_proveedor,
                 COALESCE(MAX(nombre_proveedor), '?') AS nombre,
@@ -7632,7 +7637,7 @@ class DuckDBMetricsRepo:
                 ROUND(SUM(total_factura), 2) AS total_compras,
                 CAST(MIN(business_date) AS VARCHAR) AS primera_compra,
                 CAST(MAX(business_date) AS VARCHAR) AS ultima_compra
-            FROM silver_fact_compras
+            FROM ({_COMPRAS_REALES_CTE}) compras
             WHERE nit_proveedor IS NOT NULL
             GROUP BY nit_proveedor
             ORDER BY total_compras DESC
@@ -7640,7 +7645,7 @@ class DuckDBMetricsRepo:
         """)
 
         # V1.20: top productos histórico
-        top_prods = self._query("""
+        top_prods = self._query(f"""
             SELECT
                 cd.cod_producto,
                 COALESCE(dp.nombre_producto, ANY_VALUE(cd.nombre_detalle), 'SIN NOMBRE') AS nom_producto,
@@ -7648,7 +7653,7 @@ class DuckDBMetricsRepo:
                 ROUND(SUM(cd.total_detalle), 2) AS valor_total,
                 COUNT(DISTINCT cd.num_documento) AS veces_comprado,
                 dp.presentacion
-            FROM silver_fact_compras_detalle cd
+            FROM ({_COMPRAS_DETALLE_REALES_CTE}) cd
             LEFT JOIN silver_dim_producto dp ON cd.cod_producto = dp.cod_producto
             GROUP BY cd.cod_producto, dp.nombre_producto, dp.presentacion
             ORDER BY valor_total DESC
@@ -7704,7 +7709,7 @@ class DuckDBMetricsRepo:
         """Agrupado por proveedor en un rango de fechas. Cada proveedor con
         # documentos, total y top productos que les compraste.
         """
-        prov_rows = self._query("""
+        prov_rows = self._query(f"""
             SELECT
                 h.nit_proveedor AS nit,
                 COALESCE(MAX(h.nombre_proveedor), '?') AS nombre,
@@ -7712,7 +7717,7 @@ class DuckDBMetricsRepo:
                 ROUND(SUM(h.total_factura), 2) AS total_compras,
                 CAST(MIN(h.business_date) AS VARCHAR) AS primera_compra,
                 CAST(MAX(h.business_date) AS VARCHAR) AS ultima_compra
-            FROM silver_fact_compras h
+            FROM ({_COMPRAS_REALES_CTE}) h
             WHERE h.business_date BETWEEN ? AND ?
               AND h.nit_proveedor IS NOT NULL
             GROUP BY h.nit_proveedor
@@ -8014,6 +8019,25 @@ def _formapago_label(cod: str) -> str:
     return _FORMAPAGO_LABELS.get(cod, cod or "Sin clasificar")
 
 
+#: Nombre que se muestra cuando la compra no trae forma de pago en SgHermes.
+FORMA_PAGO_SIN_REGISTRAR = "Sin registrar"
+
+
+def _forma_pago_compra(cod: Any) -> dict[str, str]:
+    """Código y nombre de la forma de pago de una compra (``compras.codpag``).
+
+    Vacío → "Sin registrar"; un código sin nombre conocido se muestra tal cual.
+    Nunca se supone efectivo.
+    """
+    codigo = str(cod or "").strip().upper()
+    if not codigo:
+        return {"cod_formapago": "", "nombre_formapago": FORMA_PAGO_SIN_REGISTRAR}
+    return {
+        "cod_formapago": codigo,
+        "nombre_formapago": _FORMAPAGO_LABELS.get(codigo, codigo),
+    }
+
+
 # ── Helper compartido: costo de referencia (V1.10.3) ──────────────────────
 #
 # Costo de la ULTIMA compra de cada producto. Se usa como fallback del
@@ -8148,6 +8172,30 @@ _VALID_PURCHASE_HEADERS_CTE = """
     WHERE identity_count = 1
 """
 
+
+#: Clases de la tabla de compras de SgHermes que son una compra real. En esa
+#: misma tabla viven otros documentos que NO son compra: S09 (cotización: no
+#: mueve inventario ni plata; en MotoShop casi todas van a "CONSUMIDOR FINAL")
+#: y S12. Contarlos inflaba Movimientos → Compras.
+CLASES_COMPRA = ("S18",)
+
+#: Encabezados de compras reales: válidos (no anulados, identidad única; ver
+#: ``_VALID_PURCHASE_HEADERS_CTE``) y de una clase de ``CLASES_COMPRA``.
+_COMPRAS_REALES_CTE = f"""
+    SELECT *
+    FROM ({_VALID_PURCHASE_HEADERS_CTE}) encabezados_validos
+    WHERE cod_clase IN ({", ".join(repr(clase) for clase in CLASES_COMPRA)})
+"""
+
+#: Líneas de las compras reales (mismas columnas que silver_fact_compras_detalle).
+_COMPRAS_DETALLE_REALES_CTE = f"""
+    SELECT detalle.*
+    FROM silver_fact_compras_detalle detalle
+    INNER JOIN ({_COMPRAS_REALES_CTE}) compras_reales
+        ON detalle.business_date = compras_reales.business_date
+       AND detalle.cod_clase = compras_reales.cod_clase
+       AND detalle.num_documento = compras_reales.num_documento
+"""
 
 COSTO_REF_CTE = """
     SELECT cod_producto, costo_producto FROM (
