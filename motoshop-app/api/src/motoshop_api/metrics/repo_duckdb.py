@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from math import floor
 from pathlib import Path
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -588,6 +588,15 @@ _connection_proxies: dict[str, SharedDuckDBConnection] = {}
 _retired_connections: list[_ConnectionSlot] = []
 _shared_connections_lock = threading.Lock()
 
+#: En Windows un archivo que alguien lee no se puede abrir para escribir. La API
+#: dejaba abierto el gold y la captura de ventas de MotoShop fallaba hasta el
+#: siguiente reinicio (181 de 274 corridas el 2026-12-21). Por eso allí lee de
+#: una copia propia. Un enlace duro no sirve: es el mismo archivo.
+_LEER_DE_COPIA = os.name == "nt"
+
+#: Pausas (s) para reemplazar el archivo si justo lo tiene la captura.
+_ESPERAS_REEMPLAZO: tuple[float, ...] = (0.3, 0.7, 1.0, 2.0) if _LEER_DE_COPIA else ()
+
 
 class DuckDBNotReadyError(Exception):
     """The tenant's DuckDB file is not available yet.
@@ -611,14 +620,73 @@ def _open_connection(physical_path: Path, logical_key: str) -> duckdb.DuckDBPyCo
         ) from exc
 
 
+def _ruta_de_copia(db_path: Path) -> Path:
+    return db_path.with_name(f".{db_path.stem}.snapshot-{uuid4().hex}{db_path.suffix}")
+
+
+def _borrar_copias_huerfanas_locked(db_path: Path) -> None:
+    """Borra las copias que dejó un proceso de la API que terminó sin cerrarlas."""
+    en_uso = {
+        slot.physical_path.resolve()
+        for slot in [*_shared_connections.values(), *_retired_connections]
+    }
+    for copia in db_path.parent.glob(f".{db_path.stem}.snapshot-*{db_path.suffix}"):
+        if copia.resolve() not in en_uso:
+            # Si la usa otro proceso, Windows no deja borrarla.
+            with contextlib.suppress(OSError):
+                copia.unlink()
+
+
+def _abrir_copia_locked(key: str, mtime: float) -> _ConnectionSlot | None:
+    """Abre una copia propia del archivo. ``None`` si no se pudo hacer la copia.
+
+    ``DuckDBNotReadyError`` si otro proceso lo está escribiendo: Windows no deja
+    copiarlo a medias.
+    """
+    db_path = Path(key)
+    _borrar_copias_huerfanas_locked(db_path)
+    copia = _ruta_de_copia(db_path)
+    try:
+        shutil.copy2(db_path, copia)
+        connection = _open_connection(copia, key)
+    except PermissionError as exc:
+        copia.unlink(missing_ok=True)
+        raise DuckDBNotReadyError(f"DuckDB en uso por otro proceso: {key}") from exc
+    except OSError as exc:
+        copia.unlink(missing_ok=True)
+        logger.warning("No se pudo copiar %s (%s); se lee el original", key, exc)
+        return None
+    except Exception:
+        copia.unlink(missing_ok=True)
+        raise
+    return _ConnectionSlot(
+        logical_key=key,
+        physical_path=copia,
+        connection=connection,
+        delete_on_close=True,
+        mtime=mtime,
+    )
+
+
 def _ensure_current_slot_locked(key: str) -> _ConnectionSlot:
     slot = _shared_connections.get(key)
     physical_path = Path(key)
     current_mtime = physical_path.stat().st_mtime if physical_path.exists() else 0.0
+    if slot is not None and slot.mtime >= current_mtime:
+        return slot
 
-    if slot is not None and getattr(slot, "mtime", 0.0) < current_mtime:
+    nuevo: _ConnectionSlot | None = None
+    if _LEER_DE_COPIA and physical_path.exists():
+        try:
+            nuevo = _abrir_copia_locked(key, current_mtime)
+        except DuckDBNotReadyError:
+            if slot is None:
+                raise
+            # Lo están escribiendo: se sigue con la copia anterior.
+            return slot
+
+    if slot is not None:
         _retire_slot_locked(slot)
-        slot = None
         try:
             from motoshop_api.metrics.router import _metrics_cache
             _metrics_cache.clear()
@@ -630,15 +698,15 @@ def _ensure_current_slot_locked(key: str) -> _ConnectionSlot:
             current_mtime,
         )
 
-    if slot is None:
-        slot = _ConnectionSlot(
+    if nuevo is None:
+        nuevo = _ConnectionSlot(
             logical_key=key,
             physical_path=physical_path,
             connection=_open_connection(physical_path, key),
             mtime=current_mtime,
         )
-        _shared_connections[key] = slot
-    return slot
+    _shared_connections[key] = nuevo
+    return nuevo
 
 
 def _acquire_current_slot(key: str) -> _ConnectionSlot:
@@ -778,6 +846,17 @@ def get_shared_connection(db_path: str | Path) -> SharedDuckDBConnection:
         return proxy
 
 
+def _reemplazar(tmp_path: Path, db_path: Path) -> None:
+    """``replace`` que espera un momento si otro proceso tiene tomado el archivo."""
+    for espera in _ESPERAS_REEMPLAZO:
+        try:
+            tmp_path.replace(db_path)
+            return
+        except PermissionError:
+            sleep(espera)
+    tmp_path.replace(db_path)
+
+
 def publish_duckdb_snapshot(tmp_path: Path, db_path: Path) -> None:
     """Publish a new physical snapshot without closing active readers.
 
@@ -803,25 +882,28 @@ def publish_duckdb_snapshot(tmp_path: Path, db_path: Path) -> None:
             old_slot = None
 
         source = db_path
+        version_path = _ruta_de_copia(db_path)
         try:
-            tmp_path.replace(db_path)
-        except PermissionError:
-            # A reader still holds the logical file (Windows only). Serve the
-            # new snapshot from a private copy; the logical file catches up on
-            # the next publication.
-            logger.warning(
-                "No se pudo reemplazar %s (archivo en uso); se publica desde una copia", db_path
-            )
-            source = tmp_path
-
-        version_path = db_path.with_name(
-            f".{db_path.stem}.snapshot-{uuid4().hex}{db_path.suffix}"
-        )
-        try:
+            if _LEER_DE_COPIA:
+                # Before the replace: right after it, the sales capture may
+                # already hold the logical file.
+                shutil.copy2(tmp_path, version_path)
             try:
-                os.link(source, version_path)
-            except OSError:
-                shutil.copy2(source, version_path)
+                _reemplazar(tmp_path, db_path)
+            except PermissionError:
+                # Another process still holds the logical file (Windows only).
+                # Serve the new snapshot from a private copy; the logical file
+                # catches up on the next publication.
+                logger.warning(
+                    "No se pudo reemplazar %s (archivo en uso); se publica desde una copia",
+                    db_path,
+                )
+                source = tmp_path
+            if not _LEER_DE_COPIA:
+                try:
+                    os.link(source, version_path)
+                except OSError:
+                    shutil.copy2(source, version_path)
             new_connection = _open_connection(version_path, key)
         except Exception:
             version_path.unlink(missing_ok=True)

@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -58,6 +59,23 @@ def base_del_tenant_coincide(tenant: str | None = None, base: str | None = None)
         base = os.environ.get("MYSQL_DATABASE", "motoshop2024")
     esperada = BASE_POR_TENANT.get(tenant)
     return esperada is None or base.strip().lower() == esperada
+
+
+#: Pausas (s) mientras otro proceso tiene tomado el DuckDB (la API lo copia, las
+#: evaluaciones de compras lo leen unos segundos).
+ESPERAS_ARCHIVO_OCUPADO = (1, 2, 4, 8)
+
+
+def _abrir_para_escribir(path: Path) -> duckdb.DuckDBPyConnection:
+    """Abre el DuckDB para escribir; si está ocupado, reintenta unos segundos."""
+    for espera in ESPERAS_ARCHIVO_OCUPADO:
+        try:
+            return duckdb.connect(str(path))
+        except duckdb.IOException as exc:
+            logger.info("DuckDB ocupado, reintento en %ss: %s", espera, exc)
+            time.sleep(espera)
+    return duckdb.connect(str(path))
+
 
 # ── Heler: comparar timestamps ───────────────────────────────────────────────
 
@@ -449,7 +467,7 @@ def main() -> int:
         if not DB_PATH.exists():
             logger.warning("DuckDB no encontrado en %s", DB_PATH)
         else:
-            con = duckdb.connect(str(DB_PATH))
+            con = _abrir_para_escribir(DB_PATH)
             try:
                 max_ts = _get_max_silver_ts(con)
                 logger.info("Silver max fecha_documento_ts: %s", max_ts)
@@ -559,11 +577,13 @@ def main() -> int:
 
         return count
 
-    except Exception:
+    except Exception as exc:
         # Marcar como failed si el run existe y todavía está running
         if stats_run_id is not None:
             try:
-                complete_stats_run(stats_run_id, "failed")
+                complete_stats_run(
+                    stats_run_id, "failed", error_message=f"{type(exc).__name__}: {exc}"
+                )
                 _upload_pipeline_runs()
             except Exception:
                 pass
