@@ -311,6 +311,7 @@ class InvoicesRepo(Protocol):
         actor: str,
         request_id: str,
         idempotency_key: str | None,
+        cobrada_en: datetime | None = None,
     ) -> dict: ...
 
 
@@ -373,7 +374,9 @@ class _BaseInvoicesRepo:
         actor: str,
         request_id: str,
         idempotency_key: str | None,
+        cobrada_en: datetime | None = None,
     ) -> dict:
+        """Guarda la factura con la hora actual, o con ``cobrada_en`` si viene."""
         with _una_a_la_vez(idempotency_key):
             return self._create(
                 body,
@@ -382,6 +385,7 @@ class _BaseInvoicesRepo:
                 actor=actor,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
+                cobrada_en=cobrada_en,
             )
 
     def _create(
@@ -393,6 +397,7 @@ class _BaseInvoicesRepo:
         actor: str,
         request_id: str,
         idempotency_key: str | None,
+        cobrada_en: datetime | None = None,
     ) -> dict:
         if idempotency_key:
             stored = self.idempotency.get(idempotency_key)
@@ -429,7 +434,9 @@ class _BaseInvoicesRepo:
 
         written: list[tuple[str, dict]] = []
         try:
-            self._persist(body, computed, number, pref, actor, empresa, written)
+            self._persist(
+                body, computed, number, pref, actor, empresa, written, cobrada_en=cobrada_en
+            )
         except Exception as exc:
             for table, row in reversed(written):
                 self.store.discard(table, row)
@@ -595,6 +602,7 @@ class _BaseInvoicesRepo:
         actor: str,
         empresa: str,
         written: list[tuple[str, dict]],
+        cobrada_en: datetime | None = None,
     ) -> None:
         """Write the legacy rows using the REAL MySQL 5.0.45 column names.
 
@@ -628,7 +636,7 @@ class _BaseInvoicesRepo:
         # facventas.codpag is NOT NULL without a default: mirror the first
         # payment's form ("01" when the sale has no payment rows).
         header_pag = str(body.payments[0].codpag if body.payments else "01")[:4]
-        now_dt = datetime.now()
+        now_dt = cobrada_en or datetime.now()
         # SgHermes keeps the seller's NIT and name in the header and the
         # operator's NIT in every row's codemp; empty venfven made the sale show
         # "(sin asignar)" in SgHermes and Movimientos.

@@ -8,9 +8,11 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -27,6 +29,7 @@ from motoshop_api.erp.idempotency import FakeIdempotencyRepo, get_idempotency_re
 from motoshop_api.erp.invoicing import repo as invoicing_repo
 from motoshop_api.erp.invoicing.repo import FakeInvoicesRepo, FakeInvoiceStore, get_invoices_repo
 from motoshop_api.erp.journal import FakeJournalRepo
+from motoshop_api.erp.pos import router as pos_router_mod
 from motoshop_api.erp.pos.router import router as pos_router
 from motoshop_api.erp.pos.ventas_pendientes import (
     BUCKET,
@@ -397,3 +400,86 @@ def test_supabase_caido_es_un_error_y_no_una_lista_vacia(_supabase: None) -> Non
 def test_una_venta_enorme_no_se_guarda() -> None:
     with pytest.raises(PendienteNoValida):
         AlmacenPendientesMemoria().guardar("masvital", "a", {"x": "y" * 400_000})
+
+
+# ── la hora de la factura ────────────────────────────────────────────────
+
+
+def _iso(momento: datetime.datetime) -> str:
+    """Como lo manda el navegador: UTC con Z."""
+    utc = momento.astimezone(datetime.UTC).isoformat(timespec="milliseconds")
+    return utc.replace("+00:00", "Z")
+
+
+@pytest.fixture
+def tarde(monkeypatch: pytest.MonkeyPatch) -> datetime.datetime:
+    """Son las 6:56 p. m.: fija el reloj para no depender de la medianoche."""
+    ahora = datetime.datetime(2026, 12, 21, 18, 56, 10)
+
+    class _Reloj(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206
+            return ahora if tz is None else ahora.astimezone(tz)
+
+    monkeypatch.setattr(invoicing_repo, "datetime", _Reloj)
+    monkeypatch.setattr(
+        pos_router_mod, "datetime", SimpleNamespace(**{**vars(datetime), "datetime": _Reloj})
+    )
+    return ahora
+
+
+_COBRO = datetime.datetime(2026, 12, 21, 16, 50, 17)
+
+
+def _vender(caja: _Caja, venta: dict) -> dict:
+    r = caja.http.post(
+        "/api/pos/sales", json=venta, headers={**_karo(), "Idempotency-Key": venta["id"]}
+    )
+    assert r.status_code == 201, r.text
+    return caja.store.facventas[0]
+
+
+@pytest.mark.parametrize("camino", ["caja", "admin"])
+def test_la_pendiente_del_dia_lleva_la_hora_en_que_se_cobro(
+    caja: _Caja, tarde: datetime.datetime, camino: str
+) -> None:
+    venta = _venta(createdAt=_iso(_COBRO), offline=True)
+    if camino == "caja":
+        _vender(caja, venta)
+    else:
+        _dejar(caja, venta, _karo())
+        assert caja.http.post(f"{_RUTA}/{_ID}/enviar", headers=_admin()).status_code == 201
+    factura = caja.store.facventas[0]
+    assert factura["fecfven"] == _COBRO
+    # El pago y el asiento van con la misma hora que la factura.
+    assert {p["fecdoc"] for p in caja.store.detapago} == {_COBRO}
+    assert {a["fecdoc"] for a in caja.store.detcuentas} == {_COBRO}
+    assert not factura["obsfven"]
+
+
+def test_la_de_otro_dia_lleva_la_fecha_del_envio_y_dice_cuando_se_cobro(
+    caja: _Caja, tarde: datetime.datetime
+) -> None:
+    ayer = _COBRO - datetime.timedelta(days=1)
+    factura = _vender(caja, _venta(createdAt=_iso(ayer), offline=True, notes="Para llevar"))
+    assert factura["fecfven"] == tarde
+    assert factura["obsfven"] == "Cobrada el 20/12/2026 16:50. Para llevar"
+
+
+@pytest.mark.parametrize(
+    "cambios",
+    [
+        # Venta normal: manda el reloj de la PC aunque el de la caja esté atrasado.
+        {"createdAt": _iso(_COBRO)},
+        {"createdAt": _iso(_COBRO), "offline": False},
+        # Reloj de la caja adelantado, o dato ilegible.
+        {"createdAt": _iso(_COBRO + datetime.timedelta(hours=5)), "offline": True},
+        {"createdAt": "ayer", "offline": True},
+        {"createdAt": "2026-12-21T16:50:17", "offline": True},
+        {"createdAt": None, "offline": True},
+    ],
+)
+def test_en_los_demas_casos_lleva_la_hora_de_la_pc(
+    caja: _Caja, tarde: datetime.datetime, cambios: dict
+) -> None:
+    assert _vender(caja, _venta(**cambios))["fecfven"] == tarde
