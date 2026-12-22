@@ -51,7 +51,8 @@ def test_una_corrida_fallida_guarda_el_motivo(tmp_path: Path, monkeypatch) -> No
     gold = tmp_path / "motoshop_gold.duckdb"
     duckdb.connect(str(gold)).close()
     monkeypatch.setattr(captura, "DB_PATH", gold)
-    monkeypatch.setattr(captura, "_upload_pipeline_runs", lambda: None)
+    publicado: list[dict] = []
+    monkeypatch.setattr(captura, "_publicar_historial", lambda **kw: publicado.append(kw))
 
     def ocupado(_path: Path) -> None:
         raise duckdb.IOException("IO Error: Cannot open file: en uso por otro proceso")
@@ -66,3 +67,5 @@ def test_una_corrida_fallida_guarda_el_motivo(tmp_path: Path, monkeypatch) -> No
     assert corridas == [
         ("failed", "IOException: IO Error: Cannot open file: en uso por otro proceso")
     ]
+    # Una falla se publica ya, sin esperar los 10 minutos.
+    assert publicado == [{"subir_ya": True}]

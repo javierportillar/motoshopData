@@ -40,7 +40,7 @@ def test_con_la_base_de_otro_negocio_no_captura_ni_publica(monkeypatch) -> None:
     monkeypatch.setenv("MYSQL_DATABASE", "masvital")
     llamadas: list[str] = []
     monkeypatch.setattr(captura, "_upload_to_r2", lambda: llamadas.append("r2"))
-    monkeypatch.setattr(captura, "_upload_pipeline_runs", lambda: llamadas.append("runs"))
+    monkeypatch.setattr(captura, "_publicar_historial", lambda **_: llamadas.append("runs"))
     monkeypatch.setattr(captura, "_refresh_api", lambda: llamadas.append("refresh"))
 
     assert captura.main() == 0

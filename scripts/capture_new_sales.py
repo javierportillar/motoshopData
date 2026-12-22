@@ -366,27 +366,36 @@ def _rebuild_gold(con: duckdb.DuckDBPyConnection) -> None:
 
 # ── Paso 4: Upload + Refresh ────────────────────────────────────────────────
 
-PIPELINE_DB_PATH = Path("out/pipeline_runs.duckdb")
+#: Última vez que se subió el historial de corridas.
+MARCA_HISTORIAL = Path("out/pipeline_runs_ultima_subida.txt")
+HISTORIAL_CADA_MINUTOS = 10
 
 
-def _upload_pipeline_runs() -> None:
-    """Sube solo pipeline_runs.duckdb a R2 (para reflejar estado temprano)."""
-    if not PIPELINE_DB_PATH.exists():
-        return
-    import boto3
-    r2_endpoint = os.environ.get("R2_ENDPOINT")
-    r2_key = os.environ.get("R2_ACCESS_KEY_ID")
-    r2_secret = os.environ.get("R2_SECRET_ACCESS_KEY")
-    r2_bucket = os.environ.get("R2_BUCKET", "motoshop-gold")
-    if not all([r2_endpoint, r2_key, r2_secret]):
-        logger.warning("R2 credentials no configuradas, saltando upload de pipeline_runs")
-        return
-    s3 = boto3.client("s3", endpoint_url=r2_endpoint,
-                      aws_access_key_id=r2_key,
-                      aws_secret_access_key=r2_secret,
-                      region_name="auto")
-    s3.upload_file(str(PIPELINE_DB_PATH), r2_bucket, "pipeline_runs.duckdb")
-    logger.info("pipeline_runs.duckdb subido a R2")
+def _publicar_historial(*, subir_ya: bool = False) -> None:
+    """Deja el historial al día en esta PC y lo sube a R2 cada 10 min.
+
+    Con ``subir_ya`` (la corrida falló) no espera. Nunca lanza: un corte de
+    internet no puede marcar como fallida una captura que salió bien.
+    """
+    try:
+        from pipeline import egresos
+        from scripts import upload_duckdb_to_r2 as subida
+        from scripts.pipeline_runs_db import preparar_publicacion
+
+        if not subir_ya and not egresos.toca_refrescar(
+            MARCA_HISTORIAL, cada_minutos=HISTORIAL_CADA_MINUTOS
+        ):
+            preparar_publicacion(TENANT)
+            return
+        s3 = subida.cliente_r2()
+        if s3 is None:
+            logger.warning("R2 credentials no configuradas, no se sube el historial")
+            preparar_publicacion(TENANT)
+            return
+        subida.subir_historial(s3)
+        egresos.marcar_refresco(MARCA_HISTORIAL)
+    except Exception as exc:
+        logger.warning("No se pudo publicar el historial de corridas: %s", exc)
 
 
 def _upload_to_r2() -> None:
@@ -454,8 +463,6 @@ def main() -> int:
     try:
         stats_run_id = start_stats_run("capture_new_sales")
         logger.info("Pipeline run #%s started", stats_run_id)
-        # Upload temprano: R2 ve status "running" → el front lo muestra
-        _upload_pipeline_runs()
     except Exception as exc:
         logger.warning("Pipeline run init falló: %s — continuando sin tracking", exc)
 
@@ -557,9 +564,6 @@ def main() -> int:
                     except Exception as exc:
                         logger.warning("Stats capture %s falló: %s", layer, exc)
 
-            # Upload pipeline_runs con status final (siempre, aunque count=0)
-            _upload_pipeline_runs()
-
         # ── 8. Upload gold + Refresh (solo si hay datos nuevos) ────────────
         if count > 0 or egresos_cambiaron:
             import shutil
@@ -572,8 +576,10 @@ def main() -> int:
                     except Exception as e:
                         logger.warning("No se pudo copiar a %s: %s", target_file, e)
 
-            _upload_to_r2()    # sube gold + pipeline_runs (el último está ok)
+            _upload_to_r2()    # también sube el historial de corridas
             _refresh_api()
+        else:
+            _publicar_historial()
 
         return count
 
@@ -584,9 +590,9 @@ def main() -> int:
                 complete_stats_run(
                     stats_run_id, "failed", error_message=f"{type(exc).__name__}: {exc}"
                 )
-                _upload_pipeline_runs()
             except Exception:
                 pass
+            _publicar_historial(subir_ya=True)
         raise
 
 
