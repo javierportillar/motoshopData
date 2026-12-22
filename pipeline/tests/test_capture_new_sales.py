@@ -51,9 +51,9 @@ def test_la_captura_pide_subir_solo_el_artefacto(monkeypatch) -> None:
     pedidos: list[dict] = []
     monkeypatch.setattr(subida, "main", lambda **kw: pedidos.append(kw))
 
-    captura._upload_to_r2()
+    captura._upload_to_r2(7)
 
-    assert pedidos == [{"solo_artefacto": True}]
+    assert pedidos == [{"solo_artefacto": True, "run_id": 7}]
 
 
 class _S3Falso:

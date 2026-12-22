@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 # ── R2 config desde entorno (mismas vars que Render) ────────────────────
@@ -50,14 +51,16 @@ def cliente_r2():
     )
 
 
-def _upload_file(s3, local_path: Path, r2_key: str) -> None:
+def _upload_file(s3, local_path: Path, r2_key: str) -> str:
+    """Sube un archivo y devuelve qué se subió ("" si no existe)."""
     if not local_path.exists():
         print(f"[SKIP] {local_path} no existe, saltando {r2_key}")
-        return
+        return ""
     size_mb = local_path.stat().st_size / (1024 * 1024)
     print(f"Subiendo {local_path} ({size_mb:.0f} MB) -> s3://{R2_BUCKET}/{r2_key}")
     s3.upload_file(str(local_path), R2_BUCKET, r2_key)
     print(f"[OK] {r2_key}")
+    return f"{r2_key} ({size_mb:.1f} MB)"
 
 
 def _construir_artefacto_chico() -> Path | None:
@@ -81,6 +84,25 @@ def _construir_artefacto_chico() -> Path | None:
         return None
 
 
+def _historial():
+    """Módulo del historial, también cuando este archivo corre como script."""
+    raiz = str(Path(__file__).resolve().parent.parent)
+    if raiz not in sys.path:
+        sys.path.insert(0, raiz)
+    from scripts import pipeline_runs_db
+
+    return pipeline_runs_db
+
+
+def _registrar_envio(inicio: datetime, **datos) -> None:
+    """Anota el envío en el historial; si no se puede, sólo avisa."""
+    try:
+        if PIPELINE_DB_PATH.exists():
+            _historial().registrar_envio(inicio, **datos)
+    except Exception as exc:
+        print(f"[WARN] no se pudo anotar el envío en el historial: {exc}")
+
+
 def subir_historial(s3) -> None:
     """Sube el historial de corridas compacto (``{tenant}_pipeline_runs.duckdb``).
 
@@ -93,12 +115,7 @@ def subir_historial(s3) -> None:
         return
     ruta = PIPELINE_DB_PATH
     try:
-        raiz = str(Path(__file__).resolve().parent.parent)
-        if raiz not in sys.path:
-            sys.path.insert(0, raiz)
-        from scripts.pipeline_runs_db import preparar_publicacion
-
-        ruta = preparar_publicacion(TENANT)
+        ruta = _historial().preparar_publicacion(TENANT)
     except Exception as exc:  # nunca romper el pipeline por esto
         print(f"[WARN] no se pudo compactar el historial: {exc}")
     _upload_file(s3, ruta, f"{TENANT}_pipeline_runs.duckdb")
@@ -106,7 +123,7 @@ def subir_historial(s3) -> None:
 
 # ── Subir ───────────────────────────────────────────────────────────────
 
-def main(solo_artefacto: bool = False):
+def main(solo_artefacto: bool = False, run_id: int | None = None):
     """Publica el DuckDB en R2.
 
     ``solo_artefacto=True`` (la captura incremental) sube sólo el artefacto
@@ -114,6 +131,8 @@ def main(solo_artefacto: bool = False):
     artefacto no se pudo construir. Render toma el artefacto mientras el gold
     de R2 no sea más nuevo (ver ``_bootstrap_duckdb_from_r2``), así que no
     hace falta resubir el gold en cada factura.
+
+    ``run_id`` es la corrida del historial donde se anota el envío.
     """
     if not R2_KEY or not R2_SECRET:
         print("ERROR: R2_ACCESS_KEY_ID y R2_SECRET_ACCESS_KEY requeridas en entorno.")
@@ -132,21 +151,23 @@ def main(solo_artefacto: bool = False):
         subir_historial(s3)
         return
 
-    if solo_artefacto:
-        metrics_path = _construir_artefacto_chico()
-        if metrics_path is not None:
-            _upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb")
-        else:
-            print("[WARN] sin artefacto chico: se sube el gold completo")
-            _upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb")
-    else:
-        _upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb")
-
+    inicio = datetime.now()
+    enviados: list[str] = []
+    try:
+        if not solo_artefacto:
+            enviados.append(_upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb"))
         # Artefacto chico para el backend (Render lo prefiere con
         # R2_METRICS_ARTIFACT=1). Misma frescura, ~10x menos bytes y memoria.
         metrics_path = _construir_artefacto_chico()
         if metrics_path is not None:
-            _upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb")
+            enviados.append(_upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb"))
+        elif solo_artefacto:
+            print("[WARN] sin artefacto chico: se sube el gold completo")
+            enviados.append(_upload_file(s3, DB_PATH, f"{TENANT}_gold.duckdb"))
+    except Exception as exc:
+        _registrar_envio(inicio, error=f"{type(exc).__name__}: {exc}", run_id=run_id)
+        raise
+    _registrar_envio(inicio, enviado=", ".join(filter(None, enviados)), run_id=run_id)
     subir_historial(s3)
 
 

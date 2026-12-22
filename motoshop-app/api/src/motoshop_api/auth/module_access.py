@@ -117,6 +117,7 @@ ROUTE_MODULES: dict[RouteKey, tuple[str, ...]] = {
         "/api/admin/pipeline/runs",
         "/api/admin/pipeline/runs/{run_id}",
         "/api/admin/pipeline/summary",
+        "/api/admin/pipeline/actividad",
         "/api/admin/data/status",
     ),
     # Product, stock, expiry and inventory analysis

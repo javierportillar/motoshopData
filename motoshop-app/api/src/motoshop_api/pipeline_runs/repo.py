@@ -19,6 +19,7 @@ from motoshop_api.metrics.repo_duckdb import (
     get_shared_connection,
     publish_duckdb_snapshot,
 )
+from motoshop_api.pipeline_runs.actividad import Filtro, armar_actividad
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +244,14 @@ class PipelineRunsRepo:
         cols = ["id", "pipeline_name", "started_at", "finished_at", "status",
                 "duration_seconds", "rows_processed", "triggered_by", "error_message"]
         return [dict(zip(cols, row)) for row in rows]
+
+    def actividad(self, filtro: Filtro = "todas", limite: int = 30) -> dict:
+        """Una fila por carga, con lo que llegó nuevo y el envío a la nube."""
+        return armar_actividad(
+            lambda sql, params=None: self._con.execute(sql, params or []).fetchall(),
+            filtro=filtro,
+            limite=limite,
+        )
 
     def get_run(self, run_id: int) -> dict | None:
         row = self._con.execute("""
