@@ -11,12 +11,70 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import sys
+import time
 from pathlib import Path
 
 import duckdb
 
 DB_PATH = Path("out/pipeline_runs.duckdb")
+
+#: Lo que se publica. ``app_pipeline_runs`` y ``app_pipeline_steps`` las lee la app.
+TABLAS_HISTORIAL = ("app_pipeline_runs", "app_pipeline_steps", "app_pipeline_table_stats")
+#: Donde la API de esta misma PC busca el historial.
+API_OUT_DIR = Path("motoshop-app/api/out")
+#: Windows no deja reemplazar un archivo mientras otro lo lee (la API lo copia).
+ESPERAS_REEMPLAZO = (0.2, 0.5, 1, 2)
+
+
+def _reemplazar(origen: Path, destino: Path) -> None:
+    for espera in ESPERAS_REEMPLAZO:
+        try:
+            origen.replace(destino)
+            return
+        except PermissionError:
+            time.sleep(espera)
+    origen.replace(destino)
+
+
+def preparar_publicacion(tenant: str) -> Path:
+    """Escribe una copia compacta del historial y devuelve su ruta.
+
+    El original no se toca. Pesaba 60 MB con 2 MB de datos (2026-12-22): el
+    resto son los índices de las claves primarias y bloques libres, que quien
+    sólo lee no necesita. También la deja donde la lee la API de esta PC, que
+    puede no tener credenciales de R2 para bajarla: la página Pipeline de
+    MotoShop mostraba corridas del 2026-11-28.
+    """
+    destino = DB_PATH.with_name(f"{tenant}_pipeline_runs.duckdb")
+    temporal = destino.with_name(f".{destino.name}.{os.getpid()}.tmp")
+    temporal.unlink(missing_ok=True)
+    try:
+        con = _get_conn()
+        try:
+            ruta = str(temporal).replace("'", "''")
+            con.execute(f"ATTACH '{ruta}' AS publicacion")
+            for tabla in TABLAS_HISTORIAL:
+                con.execute(f"CREATE TABLE publicacion.{tabla} AS SELECT * FROM {tabla}")
+            con.execute("DETACH publicacion")
+        finally:
+            con.close()
+        _reemplazar(temporal, destino)
+    finally:
+        temporal.unlink(missing_ok=True)
+
+    if API_OUT_DIR.is_dir():
+        para_api = API_OUT_DIR / f".{destino.name}.{os.getpid()}.tmp"
+        try:
+            shutil.copyfile(destino, para_api)
+            _reemplazar(para_api, API_OUT_DIR / destino.name)
+        except OSError as exc:
+            print(f"[WARN] no se pudo dejar el historial en {API_OUT_DIR}: {exc}")
+        finally:
+            para_api.unlink(missing_ok=True)
+    return destino
 
 
 def get_conn() -> duckdb.DuckDBPyConnection:
@@ -27,7 +85,6 @@ def get_conn() -> duckdb.DuckDBPyConnection:
 def _get_conn() -> duckdb.DuckDBPyConnection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     # Reintentar si el archivo está bloqueado por otro proceso (dump, etc.)
-    import time
     for attempt in range(3):
         try:
             con = duckdb.connect(str(DB_PATH))

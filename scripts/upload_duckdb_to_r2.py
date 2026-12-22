@@ -35,6 +35,21 @@ BUILD_METRICS_SCRIPT = (
 )
 
 
+def cliente_r2():
+    """Cliente S3 de R2, o ``None`` si faltan las credenciales."""
+    if not R2_KEY or not R2_SECRET:
+        return None
+    import boto3
+
+    return boto3.client(
+        "s3",
+        endpoint_url=R2_ENDPOINT,
+        aws_access_key_id=R2_KEY,
+        aws_secret_access_key=R2_SECRET,
+        region_name="auto",
+    )
+
+
 def _upload_file(s3, local_path: Path, r2_key: str) -> None:
     if not local_path.exists():
         print(f"[SKIP] {local_path} no existe, saltando {r2_key}")
@@ -66,6 +81,29 @@ def _construir_artefacto_chico() -> Path | None:
         return None
 
 
+def subir_historial(s3) -> None:
+    """Sube el historial de corridas compacto (``{tenant}_pipeline_runs.duckdb``).
+
+    Antes se subían 60 MB dos veces: también como ``pipeline_runs.duckdb``, que
+    la API sólo lee si no existe el del negocio. Si no se puede compactar, se
+    sube el original.
+    """
+    if not PIPELINE_DB_PATH.exists():
+        print(f"[SKIP] {PIPELINE_DB_PATH} no existe, no hay historial que subir")
+        return
+    ruta = PIPELINE_DB_PATH
+    try:
+        raiz = str(Path(__file__).resolve().parent.parent)
+        if raiz not in sys.path:
+            sys.path.insert(0, raiz)
+        from scripts.pipeline_runs_db import preparar_publicacion
+
+        ruta = preparar_publicacion(TENANT)
+    except Exception as exc:  # nunca romper el pipeline por esto
+        print(f"[WARN] no se pudo compactar el historial: {exc}")
+    _upload_file(s3, ruta, f"{TENANT}_pipeline_runs.duckdb")
+
+
 # ── Subir ───────────────────────────────────────────────────────────────
 
 def main(solo_artefacto: bool = False):
@@ -88,18 +126,10 @@ def main(solo_artefacto: bool = False):
         print("Corré primero: python -m pipeline.run_all")
         sys.exit(1)
 
-    import boto3
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=R2_ENDPOINT,
-        aws_access_key_id=R2_KEY,
-        aws_secret_access_key=R2_SECRET,
-        region_name="auto",
-    )
+    s3 = cliente_r2()
 
     if pipeline_only:
-        _upload_file(s3, PIPELINE_DB_PATH, f"{TENANT}_pipeline_runs.duckdb")
-        _upload_file(s3, PIPELINE_DB_PATH, "pipeline_runs.duckdb")
+        subir_historial(s3)
         return
 
     if solo_artefacto:
@@ -117,9 +147,7 @@ def main(solo_artefacto: bool = False):
         metrics_path = _construir_artefacto_chico()
         if metrics_path is not None:
             _upload_file(s3, metrics_path, f"{TENANT}_metrics.duckdb")
-    # Pipeline runs: subir como tenant-specific + legacy para transición
-    _upload_file(s3, PIPELINE_DB_PATH, f"{TENANT}_pipeline_runs.duckdb")
-    _upload_file(s3, PIPELINE_DB_PATH, "pipeline_runs.duckdb")
+    subir_historial(s3)
 
 
 if __name__ == "__main__":
