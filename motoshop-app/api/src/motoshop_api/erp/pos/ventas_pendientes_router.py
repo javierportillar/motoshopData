@@ -227,7 +227,10 @@ def enviar_pendiente(
             },
         )
     try:
-        venta = PosSaleCreate.model_validate({**(copia.get("venta") or {}), "id": venta_id})
+        # offline: es una pendiente, así que la factura lleva la hora en que se cobró.
+        venta = PosSaleCreate.model_validate(
+            {**(copia.get("venta") or {}), "id": venta_id, "offline": True}
+        )
     except ValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

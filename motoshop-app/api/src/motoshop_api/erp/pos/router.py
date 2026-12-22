@@ -168,6 +168,45 @@ class PosSaleCreate(BaseModel):
     #: Pestaña de la caja de donde sale la venta (ver `ventas_abiertas.py`):
     #: si el admin se la llevó a su caja, aquí ya no se factura.
     venta_abierta_id: str | None = None
+    #: Hora de la caja al cobrar (ISO). Sólo cuenta si la venta quedó pendiente.
+    createdAt: str | None = None
+    #: La caja lo pone al dejarla en "Ventas pendientes de envío".
+    offline: bool | None = None
+
+
+def _hora_de_cobro(sale: PosSaleCreate) -> datetime.datetime | None:
+    """Cuándo se cobró una venta que quedó pendiente, en la hora de esta PC.
+
+    ``None`` en una venta normal: esa lleva la hora de la PC, como siempre, y
+    no depende del reloj de la caja.
+    """
+    if not sale.offline or not sale.createdAt:
+        return None
+    try:
+        cobrada = datetime.datetime.fromisoformat(sale.createdAt.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if cobrada.tzinfo is None:
+        return None
+    return cobrada.astimezone().replace(tzinfo=None, microsecond=0)
+
+
+def _fechar(
+    sale: PosSaleCreate, invoice: InvoiceCreate, ahora: datetime.datetime
+) -> tuple[InvoiceCreate, datetime.datetime | None]:
+    """La factura y la hora que debe llevar (``None`` = la actual).
+
+    Una pendiente que se envía el mismo día lleva la hora en que se cobró. Si
+    se envía otro día queda con la fecha del envío, para no meter ventas en un
+    día que ya se cerró, y la hora real va en las observaciones.
+    """
+    cobrada = _hora_de_cobro(sale)
+    if cobrada is None or cobrada > ahora:
+        return invoice, None
+    if cobrada.date() == ahora.date():
+        return invoice, cobrada
+    nota = f"Cobrada el {cobrada:%d/%m/%Y %H:%M}. {invoice.obsfven or ''}".strip()[:120]
+    return invoice.model_copy(update={"obsfven": nota}), None
 
 
 def _sku_of(item: PosSaleItem) -> str:
@@ -536,10 +575,11 @@ def registrar_venta_pos(
         codcaj=codcaj,
         repo=repo,
     )
+    invoice, cobrada_en = _fechar(sale, invoice, datetime.datetime.now())
     venta_abierta = _reservar_venta_abierta(ventas_abiertas, tenant, sale, vendedor)
     try:
         response = _crear_factura(
-            repo, invoice, tenant, user, sale, key, ventas_abiertas, venta_abierta
+            repo, invoice, tenant, user, sale, key, ventas_abiertas, venta_abierta, cobrada_en
         )
     except LegacyValidationError as exc:
         raise HTTPException(status_code=HTTP_422, detail=exc.detail()) from exc
@@ -696,6 +736,7 @@ def _crear_factura(
     key: str | None,
     almacen: AlmacenVentasAbiertas | None,
     venta_abierta: str | None,
+    cobrada_en: datetime.datetime | None = None,
 ) -> dict:
     """Factura y deja la pestaña cobrada (o libre si la factura no salió)."""
     try:
@@ -708,6 +749,7 @@ def _crear_factura(
             actor=user.username,
             request_id=sale.id or "pos",
             idempotency_key=key,
+            cobrada_en=cobrada_en,
         )
     except BaseException:
         if almacen is not None and venta_abierta:

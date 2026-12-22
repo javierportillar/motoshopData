@@ -78,8 +78,26 @@ def _get_max_silver_ts(con: duckdb.DuckDBPyConnection):
     return row[0] if row and row[0] else "2020-01-01 00:00:00"
 
 
+def _solo_las_que_faltan(con: duckdb.DuckDBPyConnection, headers: list[dict]) -> list[dict]:
+    """Quita las facturas que silver ya tiene."""
+    if not headers:
+        return []
+    desde = min(str(h["fecfven"])[:10] for h in headers)
+    ya = set(con.execute(
+        "SELECT num_documento, cod_clase FROM silver_fact_ventas WHERE business_date >= CAST(? AS DATE)",
+        [desde],
+    ).fetchall())
+    return [h for h in headers if (h["numfven"].strip(), h["codclas"].strip()) not in ya]
+
+
 def _fetch_new_headers(mysql_cur, since_ts: str) -> list[dict]:
-    """Lee facventas nuevas desde MySQL (mayor al timestamp dado)."""
+    """Lee las facventas del día de ``since_ts`` en adelante.
+
+    Se relee el día completo: una venta que quedó pendiente entra con la hora
+    en que se cobró, anterior a la última capturada, y comparando sólo contra
+    ese máximo no llegaría a la nube hasta la carga de la madrugada. Las
+    repetidas las quita ``_solo_las_que_faltan``.
+    """
     rows = _fetchall_dict(mysql_cur, """
         SELECT
             numfven, codclas, prefven,
@@ -91,12 +109,12 @@ def _fetch_new_headers(mysql_cur, since_ts: str) -> list[dict]:
             obsfven, estfven, codsuc,
             codemp, codres
         FROM facventas
-        WHERE fecfven > %s
+        WHERE fecfven >= %s
           AND estfven IN ('A', 'B')
           AND fecfven IS NOT NULL
           AND fecfven <= NOW()
         ORDER BY fecfven ASC
-    """, [since_ts])
+    """, [f"{since_ts[:10]} 00:00:00"])
     return rows
 
 
@@ -454,6 +472,7 @@ def main() -> int:
                         headers = _fetch_new_headers(
                             cur, str(max_ts) if max_ts else "2020-01-01 00:00:00"
                         )
+                        headers = _solo_las_que_faltan(con, headers)
                         if not headers:
                             logger.info("No hay ventas nuevas desde %s", max_ts)
                         else:
