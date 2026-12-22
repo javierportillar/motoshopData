@@ -91,6 +91,7 @@ def test_locked_logical_file_still_publishes_the_new_snapshot(
     shared = get_shared_connection(db_path)
     in_flight = shared.execute("SELECT value FROM snapshot_marker")  # active reader
     monkeypatch.setattr(Path, "replace", windows_lock)
+    monkeypatch.setattr(repo_duckdb, "_ESPERAS_REEMPLAZO", ())
     try:
         publish_duckdb_snapshot(downloaded, db_path)
 
@@ -143,6 +144,7 @@ def test_pipeline_bootstrap_remembers_a_download_published_from_a_copy(
         monkeypatch.setenv(name, "x")
     monkeypatch.setitem(__import__("sys").modules, "boto3", FakeBoto3)
     monkeypatch.setattr(Path, "replace", windows_lock)
+    monkeypatch.setattr(repo_duckdb, "_ESPERAS_REEMPLAZO", ())
     monkeypatch.setattr(runs_repo, "_PIPELINE_R2_LAST_CHECK", {})
     monkeypatch.setattr(runs_repo, "_PIPELINE_R2_DOWNLOADED_MTIME", {})
     monkeypatch.setattr(runs_repo, "_PIPELINE_R2_CHECK_INTERVAL_SEC", 0)

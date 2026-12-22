@@ -152,7 +152,8 @@ def start_stats_run(pipeline_name: str = "run_all") -> int:
 
 
 def complete_stats_run(run_id: int, status: str = "success",
-                       rows_processed: int | None = None) -> None:
+                       rows_processed: int | None = None,
+                       error_message: str | None = None) -> None:
     """Marca un pipeline run como completado.
 
     Calcula duration_seconds = NOW() - started_at automáticamente.
@@ -178,6 +179,11 @@ def complete_stats_run(run_id: int, status: str = "success",
                    duration_seconds = CAST(EXTRACT(EPOCH FROM (NOW() - started_at)) AS INTEGER)
                WHERE id = ?""",
             [status, run_id],
+        )
+    if error_message:
+        con.execute(
+            "UPDATE app_pipeline_runs SET error_message = ? WHERE id = ?",
+            [error_message[:1000], run_id],
         )
     con.commit()
     con.close()
