@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import duckdb
@@ -23,6 +24,10 @@ DB_PATH = Path("out/pipeline_runs.duckdb")
 
 #: Lo que se publica. ``app_pipeline_runs`` y ``app_pipeline_steps`` las lee la app.
 TABLAS_HISTORIAL = ("app_pipeline_runs", "app_pipeline_steps", "app_pipeline_table_stats")
+#: Paso que anota cuándo salieron los datos hacia la nube.
+PASO_ENVIO = "envio_nube"
+#: El registro de las cargas exitosas más viejas no se publica; queda en la PC.
+DIAS_CON_REGISTRO = 15
 #: Donde la API de esta misma PC busca el historial.
 API_OUT_DIR = Path("motoshop-app/api/out")
 #: Windows no deja reemplazar un archivo mientras otro lo lee (la API lo copia).
@@ -49,7 +54,7 @@ def preparar_publicacion(tenant: str) -> Path:
     MotoShop mostraba corridas del 2026-11-28.
     """
     destino = DB_PATH.with_name(f"{tenant}_pipeline_runs.duckdb")
-    temporal = destino.with_name(f".{destino.name}.{os.getpid()}.tmp")
+    temporal = destino.with_name(f".{tenant}_pipeline_runs.{os.getpid()}.tmp.duckdb")
     temporal.unlink(missing_ok=True)
     try:
         con = _get_conn()
@@ -57,7 +62,14 @@ def preparar_publicacion(tenant: str) -> Path:
             ruta = str(temporal).replace("'", "''")
             con.execute(f"ATTACH '{ruta}' AS publicacion")
             for tabla in TABLAS_HISTORIAL:
-                con.execute(f"CREATE TABLE publicacion.{tabla} AS SELECT * FROM {tabla}")
+                columnas = "*"
+                if tabla == "app_pipeline_steps":
+                    columnas = (
+                        "* REPLACE (CASE WHEN status <> 'success' OR started_at >= "
+                        "(SELECT MAX(started_at) FROM app_pipeline_steps) "
+                        f"- INTERVAL {DIAS_CON_REGISTRO} DAY THEN log_excerpt END AS log_excerpt)"
+                    )
+                con.execute(f"CREATE TABLE publicacion.{tabla} AS SELECT {columnas} FROM {tabla}")
             con.execute("DETACH publicacion")
         finally:
             con.close()
@@ -66,7 +78,7 @@ def preparar_publicacion(tenant: str) -> Path:
         temporal.unlink(missing_ok=True)
 
     if API_OUT_DIR.is_dir():
-        para_api = API_OUT_DIR / f".{destino.name}.{os.getpid()}.tmp"
+        para_api = API_OUT_DIR / temporal.name
         try:
             shutil.copyfile(destino, para_api)
             _reemplazar(para_api, API_OUT_DIR / destino.name)
@@ -142,6 +154,38 @@ def _get_conn() -> duckdb.DuckDBPyConnection:
         )
     """)
     return con
+
+
+def registrar_envio(
+    inicio: datetime,
+    *,
+    enviado: str = "",
+    error: str | None = None,
+    run_id: int | None = None,
+) -> None:
+    """Anota en la corrida cuándo salieron los datos hacia la nube (o por qué no).
+
+    La página Pipeline lo muestra: antes sólo se sabía cuándo terminó la carga,
+    no si llegó a la nube. Sin ``run_id`` usa la última carga completa.
+    """
+    con = _get_conn()
+    try:
+        if run_id is None:
+            run_id = con.execute(
+                "SELECT MAX(id) FROM app_pipeline_runs WHERE pipeline_name <> 'capture_new_sales'"
+            ).fetchone()[0]
+        if run_id is None:
+            return
+        fin = datetime.now()
+        con.execute(
+            "INSERT INTO app_pipeline_steps (id, run_id, step_order, step_name, started_at, "
+            "finished_at, status, duration_seconds, log_excerpt, error_message) "
+            "SELECT COALESCE(MAX(id), 0) + 1, ?, 99, ?, ?, ?, ?, ?, ?, ? FROM app_pipeline_steps",
+            [run_id, PASO_ENVIO, inicio, fin, "failed" if error else "success",
+             int((fin - inicio).total_seconds()), enviado or None, error],
+        )
+    finally:
+        con.close()
 
 
 def start_run(pipeline_name: str, triggered_by: str) -> None:

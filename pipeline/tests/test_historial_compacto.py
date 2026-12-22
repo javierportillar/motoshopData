@@ -81,7 +81,7 @@ def test_la_copia_trae_todo_y_pesa_mucho_menos(s3, tmp_path: Path) -> None:
     assert con.execute("SELECT id, run_id FROM app_pipeline_steps").fetchall() == [(1, 1)]
     con.close()
     assert copia.stat().st_size < historial.DB_PATH.stat().st_size / 2
-    assert not list(tmp_path.rglob("*.tmp"))
+    assert not list(tmp_path.rglob("*.tmp*"))
 
 
 def test_la_api_de_la_misma_pc_recibe_la_copia(s3, tmp_path: Path) -> None:
@@ -172,3 +172,64 @@ def test_un_corte_de_internet_no_rompe_y_se_reintenta(s3) -> None:
     s3.sin_internet = False
     captura._publicar_historial()
     assert len(s3.subidas) == 1
+
+
+def _envios() -> list[tuple]:
+    con = duckdb.connect(str(Path("out") / NOMBRE), read_only=True)
+    try:
+        return con.execute(
+            "SELECT run_id, status, log_excerpt, error_message FROM app_pipeline_steps "
+            "WHERE step_name = ? ORDER BY id",
+            [historial.PASO_ENVIO],
+        ).fetchall()
+    finally:
+        con.close()
+
+
+def test_el_historial_que_se_sube_ya_dice_cuando_salieron_los_datos(s3, monkeypatch) -> None:
+    corrida = _registrar()
+    ventas = Path("ventas.duckdb")
+    ventas.write_bytes(b"x" * 1024)
+    monkeypatch.setattr(subida, "DB_PATH", ventas)
+    monkeypatch.setattr(subida, "_construir_artefacto_chico", lambda: ventas)
+
+    subida.main(solo_artefacto=True, run_id=corrida)
+
+    assert [clave for clave, _ in s3.subidas] == ["motoshop_metrics.duckdb", NOMBRE]
+    assert _envios() == [(corrida, "success", "motoshop_metrics.duckdb (0.0 MB)", None)]
+
+
+def test_un_envio_que_falla_queda_anotado_y_la_corrida_se_puede_cerrar(s3, monkeypatch) -> None:
+    corrida = historial.start_stats_run("run_all")
+    ventas = Path("ventas.duckdb")
+    ventas.write_bytes(b"x")
+    monkeypatch.setattr(subida, "DB_PATH", ventas)
+    monkeypatch.setattr(subida, "_construir_artefacto_chico", lambda: ventas)
+    s3.sin_internet = True
+
+    with pytest.raises(ConnectionError):
+        subida.main()
+    historial.complete_stats_run(corrida, "failed", error_message="sin internet")
+    historial.preparar_publicacion("motoshop")
+
+    assert _envios() == [(corrida, "failed", None, "ConnectionError: sin internet")]
+    assert _corridas(Path("out") / NOMBRE)[0][2] == "failed"
+
+
+def test_el_registro_viejo_de_una_carga_exitosa_no_se_publica(s3) -> None:
+    corrida = _registrar()
+    con = historial.get_conn()
+    for i, (dias, estado) in enumerate([(20, "success"), (20, "failed"), (1, "success"), (0, "success")], 1):
+        con.execute(
+            "INSERT INTO app_pipeline_steps (id, run_id, step_order, step_name, started_at, status, log_excerpt) "
+            "VALUES (?, ?, 1, 'run_all', NOW()::TIMESTAMP - INTERVAL (?) DAY, ?, 'registro')",
+            [i, corrida, dias, estado],
+        )
+    con.close()
+
+    copia = historial.preparar_publicacion("motoshop")
+
+    con = duckdb.connect(str(copia), read_only=True)
+    publicado = con.execute("SELECT log_excerpt FROM app_pipeline_steps ORDER BY id").fetchall()
+    con.close()
+    assert publicado == [(None,), ("registro",), ("registro",), ("registro",)]

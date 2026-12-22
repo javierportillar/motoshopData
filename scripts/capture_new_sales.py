@@ -398,7 +398,7 @@ def _publicar_historial(*, subir_ya: bool = False) -> None:
         logger.warning("No se pudo publicar el historial de corridas: %s", exc)
 
 
-def _upload_to_r2() -> None:
+def _upload_to_r2(run_id: int | None = None) -> None:
     """Sube a R2 el artefacto chico (el gold completo si no se pudo armar).
 
     Corre cada pocos minutos con la tienda abierta: subir los ~116 MB del gold
@@ -406,7 +406,7 @@ def _upload_to_r2() -> None:
     el refresh diario (``infra/refresh_v15.ps1``).
     """
     from scripts.upload_duckdb_to_r2 import main as upload_main
-    upload_main(solo_artefacto=True)
+    upload_main(solo_artefacto=True, run_id=run_id)
 
 
 def _refresh_api() -> None:
@@ -576,7 +576,7 @@ def main() -> int:
                     except Exception as e:
                         logger.warning("No se pudo copiar a %s: %s", target_file, e)
 
-            _upload_to_r2()    # también sube el historial de corridas
+            _upload_to_r2(stats_run_id)    # también sube el historial de corridas
             _refresh_api()
         else:
             _publicar_historial()

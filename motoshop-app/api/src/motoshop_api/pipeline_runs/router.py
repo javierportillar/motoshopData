@@ -3,6 +3,7 @@
 GET /api/admin/pipeline/runs        — list runs (filtrable)
 GET /api/admin/pipeline/runs/{id}   — detail + steps
 GET /api/admin/pipeline/summary     — KPIs 30d
+GET /api/admin/pipeline/actividad   — una fila por carga: qué llegó y si se envió
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from motoshop_api.auth.deps import get_current_user, require_role
 from motoshop_api.auth.tenant_dep import get_tenant
 from motoshop_api.auth.users import User
+from motoshop_api.pipeline_runs.actividad import Filtro
 
 router = APIRouter(prefix="/admin/pipeline", tags=["pipeline_runs"])
 
@@ -59,3 +61,14 @@ def get_summary(
 ):
     """Resumen de KPIs de pipeline: success rate, avg duration, último estado."""
     return repo.get_summary()
+
+
+@router.get("/actividad")
+def get_actividad(
+    filtro: Filtro = Query(default="todas"),
+    limit: int = Query(default=30, ge=1, le=200),
+    _user: User = Depends(require_role("admin", "gerente")),
+    repo=Depends(get_repo),
+):
+    """Cargas de los últimos 14 días: hora, datos nuevos y envío a la nube."""
+    return repo.actividad(filtro=filtro, limite=limit)
