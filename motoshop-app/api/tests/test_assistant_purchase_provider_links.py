@@ -206,6 +206,19 @@ def tenant_databases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TenantD
     result.close()
 
 
+def _como_compras_reales(db_path: Path) -> None:
+    """Pasa la clase de prueba FC a S18, la única que el tablero cuenta como compra.
+
+    La fixture compartida usa FC/NC porque las herramientas del asistente
+    resuelven documentos con cualquier clase. Las consultas de Movimientos →
+    Compras solo cuentan S18 no anulada: aquí NC hace de documento que no es
+    compra (como la cotización S09 de SgHermes).
+    """
+    with duckdb.connect(str(db_path)) as connection:
+        for tabla in ("silver_fact_compras", "silver_fact_compras_detalle"):
+            connection.execute(f"UPDATE {tabla} SET cod_clase = 'S18' WHERE cod_clase = 'FC'")
+
+
 def _context(tenant: str = "motoshop", *domains: str) -> TenantContext:
     return TenantContext(tenant, "ana", "vendedor", True, frozenset(domains or ("purchases",)))
 
@@ -915,14 +928,16 @@ def test_supplier_profile_actual_aggregates_pagination_and_estimated_methodology
 ) -> None:
     from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
 
+    _como_compras_reales(tenant_databases.paths["motoshop"])
     repo = DuckDBMetricsRepo(db_path=tenant_databases.paths["motoshop"], tenant="motoshop")
     first = repo.get_compras_proveedor_perfil(
         "900111111-1", "2026-01-01", "2026-04-01", page=1, page_size=2
     )
     assert first is not None
-    assert first["compras"]["total_compras"] == 350
-    assert first["compras"]["num_documentos"] == 4
-    assert first["compras"]["ticket_promedio"] == pytest.approx(87.5)
+    # La NC del 2026-01-03 (200) no es una compra: no suma.
+    assert first["compras"]["total_compras"] == 150
+    assert first["compras"]["num_documentos"] == 3
+    assert first["compras"]["ticket_promedio"] == pytest.approx(50)
     assert first["compras"]["skus_distintos"] == 3
     assert first["compras"]["productos_top"][0] == {
         "cod_producto": "SKU-3",
@@ -936,18 +951,18 @@ def test_supplier_profile_actual_aggregates_pagination_and_estimated_methodology
     assert first["paginacion"] == {
         "page": 1,
         "page_size": 2,
-        "total_documentos": 4,
+        "total_documentos": 3,
         "has_more": True,
     }
     assert first["documentos"][0]["business_date"] == "2026-01-05"
-    assert first["documentos"][0]["cod_clase"] == "FC"
+    assert first["documentos"][0]["cod_clase"] == "S18"
     assert first["documentos"][0]["num_documento"] == "100"
 
     second = repo.get_compras_proveedor_perfil(
         "900111111-1", "2026-01-01", "2026-04-01", page=2, page_size=2
     )
     assert second is not None
-    assert len(second["documentos"]) == 2
+    assert len(second["documentos"]) == 1
     assert second["paginacion"]["has_more"] is False
 
     estimated = first["ventas_estimadas"]
@@ -979,6 +994,7 @@ def test_supplier_profile_excludes_duplicated_document_identity_from_all_aggrega
             "INSERT INTO silver_fact_compras VALUES "
             "('2026-01-04', '77', 'FC', '900222222-2', 'Shared Supplier', 999, 'B')"
         )
+    _como_compras_reales(db_path)
 
     repo = DuckDBMetricsRepo(db_path=db_path, tenant="motoshop")
     profile = repo.get_compras_proveedor_perfil(
@@ -986,9 +1002,9 @@ def test_supplier_profile_excludes_duplicated_document_identity_from_all_aggrega
     )
 
     assert profile is not None
-    assert profile["compras"]["total_compras"] == 300
-    assert profile["compras"]["num_documentos"] == 3
-    assert profile["paginacion"]["total_documentos"] == len(profile["documentos"]) == 3
+    assert profile["compras"]["total_compras"] == 100
+    assert profile["compras"]["num_documentos"] == 2
+    assert profile["paginacion"]["total_documentos"] == len(profile["documentos"]) == 2
     assert all(document["num_documento"] != "77" for document in profile["documentos"])
     assert all(
         product["cod_producto"] != "SKU-3"
@@ -1001,6 +1017,7 @@ def test_supplier_profile_empty_range_and_supplier_missing_from_tenant(
 ) -> None:
     from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
 
+    _como_compras_reales(tenant_databases.paths["motoshop"])
     repo = DuckDBMetricsRepo(db_path=tenant_databases.paths["motoshop"], tenant="motoshop")
     empty = repo.get_compras_proveedor_perfil(
         "900111111-1", "2030-01-01", "2030-12-31", page=1, page_size=20
@@ -1052,6 +1069,7 @@ def test_purchase_search_matches_invoice_supplier_and_products(
 ) -> None:
     from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
 
+    _como_compras_reales(tenant_databases.paths["motoshop"])
     repo = DuckDBMetricsRepo(db_path=tenant_databases.paths["motoshop"], tenant="motoshop")
     result = repo.get_compras_buscar(
         query, "2026-01-01", "2026-04-01", page=1, page_size=20
@@ -1068,23 +1086,24 @@ def test_purchase_search_keeps_duplicate_numbers_by_exact_identity_and_paginates
 ) -> None:
     from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
 
+    _como_compras_reales(tenant_databases.paths["motoshop"])
     repo = DuckDBMetricsRepo(db_path=tenant_databases.paths["motoshop"], tenant="motoshop")
-    first = repo.get_compras_buscar("55", "2026-01-01", "2026-04-01", page=1, page_size=2)
-    second = repo.get_compras_buscar("55", "2026-01-01", "2026-04-01", page=2, page_size=2)
+    first = repo.get_compras_buscar("55", "2026-01-01", "2026-04-01", page=1, page_size=1)
+    second = repo.get_compras_buscar("55", "2026-01-01", "2026-04-01", page=2, page_size=1)
 
     assert first["paginacion"] == {
-        "page": 1, "page_size": 2, "total_documentos": 4, "has_more": True,
+        "page": 1, "page_size": 1, "total_documentos": 2, "has_more": True,
     }
     assert second["paginacion"]["has_more"] is False
     identities = {
         (document["business_date"], document["cod_clase"], document["num_documento"])
         for document in [*first["documentos"], *second["documentos"]]
     }
+    # El mismo número en dos fechas son dos compras; las NC con número 55
+    # no son compras y no aparecen.
     assert identities == {
-        ("2026-01-02", "FC", "55"),
-        ("2026-01-02", "NC", "55"),
-        ("2026-01-03", "NC", "55"),
-        ("2026-02-01", "FC", "55"),
+        ("2026-01-02", "S18", "55"),
+        ("2026-02-01", "S18", "55"),
     }
     assert "2026-02-02" not in {date for date, _, _ in identities}
 
@@ -1094,6 +1113,7 @@ def test_purchase_search_treats_like_wildcards_as_literal_and_validates_direct_i
 ) -> None:
     from motoshop_api.metrics.repo_duckdb import DuckDBMetricsRepo
 
+    _como_compras_reales(tenant_databases.paths["motoshop"])
     repo = DuckDBMetricsRepo(db_path=tenant_databases.paths["motoshop"], tenant="motoshop")
     result = repo.get_compras_buscar("%%", "2026-01-01", "2026-04-01")
     assert result["documentos"] == []
@@ -1124,6 +1144,7 @@ def test_zero_revenue_line_with_known_cost_keeps_margin_available(
             "INSERT INTO silver_fact_ventas_detalle VALUES "
             "('SKU-5', '2026-03-04', 0, 0, 10, 'V-ZERO', 'FV')"
         )
+    _como_compras_reales(db_path)
 
     repo = DuckDBMetricsRepo(db_path=db_path, tenant="motoshop")
     profile = repo.get_compras_proveedor_perfil(
@@ -1150,6 +1171,7 @@ def test_supplier_estimates_exclude_duplicate_sales_headers(
         connection.execute(
             "INSERT INTO silver_fact_ventas VALUES ('2026-03-01', 'V-1', 'FV', 'B')"
         )
+    _como_compras_reales(db_path)
 
     repo = DuckDBMetricsRepo(db_path=db_path, tenant="motoshop")
     profile = repo.get_compras_proveedor_perfil(
