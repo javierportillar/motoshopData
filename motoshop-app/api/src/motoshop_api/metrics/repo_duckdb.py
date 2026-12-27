@@ -1350,6 +1350,69 @@ class DuckDBMetricsRepo:
         except Exception:
             return False
 
+    def _unidades_devueltas_cte(self) -> str:
+        """Unidades que los clientes devolvieron, por SKU (notas S16).
+
+        SgHermes las suma otra vez a la existencia. No están en
+        ``silver_fact_ventas_detalle``: viven en su propia tabla, que un
+        artefacto viejo puede no traer (entonces la relación va vacía).
+        """
+        if not self._sales_returns_available():
+            return (
+                "SELECT CAST(NULL AS VARCHAR) AS cod_producto, "
+                "CAST(0 AS DOUBLE) AS total_devuelto WHERE FALSE"
+            )
+        return """
+            SELECT cod_producto, SUM(ABS(cantidad)) AS total_devuelto
+            FROM silver_fact_ventas_devoluciones
+            WHERE business_date <= CURRENT_DATE
+            GROUP BY cod_producto
+        """
+
+    def _inventario_real_cte(self) -> str:
+        """Stock de cada SKU: compras reales - ventas válidas + devoluciones.
+
+        Reemplaza a ``gold_mart_inventario_actual`` (snapshot del pipeline, que
+        se desactualiza entre corridas) con sus mismas columnas. No entran
+        mercancía las cotizaciones (S09), la clase S12 ni las compras anuladas
+        (ver ``CLASES_COMPRA``), y una venta anulada no la saca.
+        """
+        return f"""
+            SELECT
+                dp.cod_producto,
+                COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
+                COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
+                COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
+                ROUND(
+                    COALESCE(c.total_comprado, 0)
+                    - COALESCE(v.total_vendido, 0)
+                    + COALESCE(r.total_devuelto, 0),
+                2) AS cantidad_actual
+            FROM silver_dim_producto dp
+            LEFT JOIN (
+                SELECT cod_producto, SUM(cantidad) AS total_comprado
+                FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
+                WHERE business_date <= CURRENT_DATE
+                GROUP BY cod_producto
+            ) c ON dp.cod_producto = c.cod_producto
+            LEFT JOIN (
+                SELECT d.cod_producto,
+                       SUM(CASE WHEN d.cod_clase = 'S16'
+                                THEN -ABS(d.cantidad) ELSE d.cantidad END) AS total_vendido
+                FROM silver_fact_ventas_detalle d
+                LEFT JOIN silver_fact_ventas h
+                  ON h.num_documento = d.num_documento
+                 AND h.cod_clase = d.cod_clase
+                 AND h.business_date = d.business_date
+                WHERE d.business_date <= CURRENT_DATE
+                  AND COALESCE(h.estado_documento, '') != 'A'
+                GROUP BY d.cod_producto
+            ) v ON dp.cod_producto = v.cod_producto
+            LEFT JOIN ({self._unidades_devueltas_cte()}) r
+                ON dp.cod_producto = r.cod_producto
+            LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
+        """
+
     def _sales_returns_for_day(self, date_str: str) -> list[dict[str, Any]]:
         if not self._sales_returns_available():
             return []
@@ -1799,19 +1862,19 @@ class DuckDBMetricsRepo:
     def get_inventory_summary(self) -> InventorySummary:
         # V1.9.3 (2026-06-16): inventario REAL calculado on-the-fly
         # (compras - ventas) en vez de leer del snapshot gold_mart_inventario_actual
-        # que se quedaba desactualizado entre corridas. Usa INVENTARIO_REAL_CTE.
+        # que se quedaba desactualizado entre corridas. Usa _inventario_real_cte.
         # Solo contamos como "productos" los SKUs con cantidad > 0 (los que
         # realmente tienen stock fisico), aunque el cantidad_actual sume todo
         # el inventario disponible.
         rows = self._query(f"""
-            WITH inventario AS ({INVENTARIO_REAL_CTE})
+            WITH inventario AS ({self._inventario_real_cte()})
             SELECT
                 ROUND(SUM(GREATEST(cantidad_actual, 0)), 2) AS stock_total,
                 SUM(CASE WHEN cantidad_actual > 0 THEN 1 ELSE 0 END) AS num_productos
             FROM inventario
         """)
         valor = self._query(f"""
-            WITH inventario AS ({INVENTARIO_REAL_CTE}),
+            WITH inventario AS ({self._inventario_real_cte()}),
             latest_cost AS (
                 SELECT cod_producto, costo_producto,
                        ROW_NUMBER() OVER (PARTITION BY cod_producto ORDER BY business_date DESC) AS rn
@@ -1823,7 +1886,7 @@ class DuckDBMetricsRepo:
             LEFT JOIN latest_cost lc ON i.cod_producto = lc.cod_producto AND lc.rn = 1
         """)
         bodegas = self._query(f"""
-            WITH inventario AS ({INVENTARIO_REAL_CTE}),
+            WITH inventario AS ({self._inventario_real_cte()}),
             default_bodega AS (
                 SELECT cod_bodega AS def_cod, nombre_bodega AS def_nom
                 FROM silver_dim_bodega
@@ -2560,12 +2623,12 @@ class DuckDBMetricsRepo:
     # ── Plan Compras ────────────────────────────────────────────────────
 
     def get_plan_compras(self) -> PlanComprasResponse:
-        # V1.9.3 (2026-06-16): usar INVENTARIO_REAL_CTE en vez de snapshot.
+        # V1.9.3 (2026-06-16): usar _inventario_real_cte en vez de snapshot.
         # Con el snapshot quedaban excluidos los SKUs que tenian stock real
         # pero estaban en 0 en gold_mart_inventario_actual, lo que falsificaba
         # el plan de compras al "sugerir" comprar cosas que ya estaban en stock.
         rows = self._query(f"""
-            WITH inventario AS ({INVENTARIO_REAL_CTE}),
+            WITH inventario AS ({self._inventario_real_cte()}),
             demanda_7d AS (
                 SELECT cod_producto, SUM(cantidad) AS qty_7d
                 FROM silver_fact_ventas_detalle
@@ -3669,29 +3732,7 @@ class DuckDBMetricsRepo:
         query_params = where_params + [page_size, offset]
 
         rows = self._con.execute(f"""
-            WITH inventario AS (
-                SELECT
-                    dp.cod_producto,
-                    COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
-                    COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
-                    COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
-                    ROUND(COALESCE(c.total_comprado, 0) - COALESCE(v.total_vendido, 0), 2) AS cantidad_actual
-                FROM silver_dim_producto dp
-                LEFT JOIN (
-                    SELECT cod_producto, SUM(cantidad) AS total_comprado
-                    FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
-                    WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
-                    GROUP BY cod_producto
-                ) c ON dp.cod_producto = c.cod_producto
-                LEFT JOIN (
-                    SELECT cod_producto,
-                           SUM(CASE WHEN cod_clase = 'S16' THEN -ABS(cantidad) ELSE cantidad END) AS total_vendido
-                    FROM silver_fact_ventas_detalle
-                    WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
-                    GROUP BY cod_producto
-                ) v ON dp.cod_producto = v.cod_producto
-                LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
-            ),
+            WITH inventario AS ({self._inventario_real_cte()}),
             latest_cost AS (
                 SELECT cod_producto, costo_producto,
                        ROW_NUMBER() OVER (PARTITION BY cod_producto ORDER BY business_date DESC) AS rn
@@ -3739,29 +3780,7 @@ class DuckDBMetricsRepo:
 
         # Count real con todos los filtros (sin LIMIT/OFFSET)
         total = self._con.execute(f"""
-            WITH inventario AS (
-                SELECT
-                    dp.cod_producto,
-                    COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
-                    COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
-                    COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
-                    ROUND(COALESCE(c.total_comprado, 0) - COALESCE(v.total_vendido, 0), 2) AS cantidad_actual
-                FROM silver_dim_producto dp
-                LEFT JOIN (
-                    SELECT cod_producto, SUM(cantidad) AS total_comprado
-                    FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
-                    WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
-                    GROUP BY cod_producto
-                ) c ON dp.cod_producto = c.cod_producto
-                LEFT JOIN (
-                    SELECT cod_producto,
-                           SUM(CASE WHEN cod_clase = 'S16' THEN -ABS(cantidad) ELSE cantidad END) AS total_vendido
-                    FROM silver_fact_ventas_detalle
-                    WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
-                    GROUP BY cod_producto
-                ) v ON dp.cod_producto = v.cod_producto
-                LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
-            ),
+            WITH inventario AS ({self._inventario_real_cte()}),
             abc_latest AS (
                 SELECT cod_producto, categoria_abc
                 FROM (SELECT cod_producto, categoria_abc, ROW_NUMBER() OVER (PARTITION BY cod_producto ORDER BY business_month DESC) AS rn
@@ -5783,11 +5802,12 @@ class DuckDBMetricsRepo:
         else:
             catalog_source = "silver_dim_producto"
             current_stock = (
-                "ROUND(COALESCE(ct.comprado_total, 0) - COALESCE(vt.vendido_total, 0), 2)"
+                "ROUND(COALESCE(ct.comprado_total, 0) - COALESCE(vt.vendido_total, 0) "
+                "+ COALESCE(dev.total_devuelto, 0), 2)"
             )
         return f"""
             valid_sales_headers AS ({_VALID_SALES_HEADERS_CTE}),
-            valid_purchase_headers AS ({_VALID_PURCHASE_HEADERS_CTE}),
+            valid_purchase_headers AS ({_COMPRAS_REALES_CTE}),
             ventas_validas AS (
                 SELECT d.*
                 FROM silver_fact_ventas_detalle d
@@ -5885,6 +5905,7 @@ class DuckDBMetricsRepo:
                 FROM {catalog_source} dp
                 LEFT JOIN compras_tot ct USING(cod_producto)
                 LEFT JOIN ventas_tot vt USING(cod_producto)
+                LEFT JOIN ({self._unidades_devueltas_cte()}) dev USING(cod_producto)
                 LEFT JOIN ventas_win vw USING(cod_producto)
                 LEFT JOIN ultima_venta uv USING(cod_producto)
                 LEFT JOIN ultima_compra uc USING(cod_producto)
@@ -7842,7 +7863,12 @@ class DuckDBMetricsRepo:
                 dp.cod_producto,
                 dp.nombre_producto,
                 dp.presentacion,
-                GREATEST(0, COALESCE(ct.comprado_total, 0) - COALESCE(vt.vendido_total, 0)) AS stock,
+                GREATEST(
+                    0,
+                    COALESCE(ct.comprado_total, 0)
+                    - COALESCE(vt.vendido_total, 0)
+                    + COALESCE(dev.total_devuelto, 0)
+                ) AS stock,
                 COALESCE(v90.uds_90d, 0) AS uds_90d,
                 COALESCE(v90.rev_90d, 0) AS rev_90d,
                 COALESCE(v180.uds_180d, 0) AS uds_180d,
@@ -7856,6 +7882,7 @@ class DuckDBMetricsRepo:
             FROM silver_dim_producto dp
             LEFT JOIN compras_tot ct ON dp.cod_producto = ct.cod_producto
             LEFT JOIN ventas_tot vt ON dp.cod_producto = vt.cod_producto
+            LEFT JOIN ({self._unidades_devueltas_cte()}) dev ON dp.cod_producto = dev.cod_producto
             LEFT JOIN v90 ON dp.cod_producto = v90.cod_producto
             LEFT JOIN v180 ON dp.cod_producto = v180.cod_producto
             LEFT JOIN v_global ON dp.cod_producto = v_global.cod_producto
@@ -8207,48 +8234,6 @@ COSTO_REF_CTE = """
                ROW_NUMBER() OVER (PARTITION BY cod_producto ORDER BY business_date DESC) rn
         FROM silver_fact_compras_detalle WHERE costo_producto > 0
     ) WHERE rn = 1
-"""
-
-
-# ── Helper compartido: Inventario REAL (V1.9.3 — fix consistencia) ────────
-#
-# CTE reutilizable que reemplaza a `gold_mart_inventario_actual` (snapshot
-# estatico del pipeline). Calcula la cantidad actual real de cada SKU
-# dinamicamente como SUM(compras reales) - SUM(ventas): las cotizaciones (S09),
-# la clase S12 y las compras anuladas no entran mercancia (ver CLASES_COMPRA).
-#
-# Por que: el snapshot quedaba desactualizado entre corridas del pipeline
-# y mostraba numeros que no cuadraban con la realidad (17x menos stock,
-# 1400 SKUs faltantes en MotoShop). El fix `6ecbd04` del Dev Back resolvio
-# esto en `get_inventory_detail`. Esta constante propaga el mismo fix al
-# resto de endpoints (summary, plan-compras, recommendations, etc.) y
-# unifica la fuente de verdad del inventario.
-#
-# Columnas: cod_producto, nom_producto, cod_bodega, nom_bodega, cantidad_actual
-# (los mismos campos que tenia gold_mart_inventario_actual, drop-in
-# replacement con `FROM (` + CTE + `) inv`).
-INVENTARIO_REAL_CTE = f"""
-    SELECT
-        dp.cod_producto,
-        COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
-        COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
-        COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
-        ROUND(COALESCE(c.total_comprado, 0) - COALESCE(v.total_vendido, 0), 2) AS cantidad_actual
-    FROM silver_dim_producto dp
-    LEFT JOIN (
-        SELECT cod_producto, SUM(cantidad) AS total_comprado
-        FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
-        WHERE business_date <= CURRENT_DATE
-        GROUP BY cod_producto
-    ) c ON dp.cod_producto = c.cod_producto
-    LEFT JOIN (
-        SELECT cod_producto,
-               SUM(CASE WHEN cod_clase = 'S16' THEN -ABS(cantidad) ELSE cantidad END) AS total_vendido
-        FROM silver_fact_ventas_detalle
-        WHERE business_date <= CURRENT_DATE
-        GROUP BY cod_producto
-    ) v ON dp.cod_producto = v.cod_producto
-    LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
 """
 
 

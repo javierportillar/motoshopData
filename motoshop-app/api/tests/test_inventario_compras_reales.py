@@ -1,4 +1,7 @@
-"""El inventario del portal solo suma compras reales: clase S18 y no anuladas.
+"""El inventario del portal cuadra con la existencia de SgHermes.
+
+Solo suma compras reales (clase S18 y no anuladas) y devuelve al stock lo que
+los clientes devolvieron (notas S16).
 
 Las cotizaciones (S09), la clase S12 y las compras anuladas viven en la misma
 tabla de SgHermes pero no entran mercancía: sumarlas mostraba stock de
@@ -41,7 +44,7 @@ VENTAS = [("SKU-A", VENTA, 3.0, "V-1"), ("SKU-B", VENTA, 2.0, "V-1")]
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> DuckDBMetricsRepo:
+def db_path(tmp_path: Path) -> Path:
     db_path = tmp_path / "inventario.duckdb"
     with duckdb.connect(str(db_path)) as con:
         con.execute(
@@ -93,9 +96,40 @@ def repo(tmp_path: Path) -> DuckDBMetricsRepo:
         con.executemany(
             "INSERT INTO silver_fact_ventas_detalle VALUES (?, ?, ?, 1000, ?, 'S04')", VENTAS
         )
+    return db_path
+
+
+@pytest.fixture
+def repo(db_path: Path) -> DuckDBMetricsRepo:
     close_all_shared_connections()
     yield DuckDBMetricsRepo(db_path=db_path, tenant="motoshop")
     close_all_shared_connections()
+
+
+def _ejecutar(db_path: Path, sql: str) -> None:
+    close_all_shared_connections()
+    with duckdb.connect(str(db_path)) as con:
+        con.execute(sql)
+
+
+def _devolver(db_path: Path, sku: str, cantidad: float) -> None:
+    _ejecutar(
+        db_path,
+        f"""
+        CREATE TABLE silver_fact_ventas_devoluciones AS
+        SELECT '{sku}' AS cod_producto, DATE '{VENTA}' AS business_date,
+               CAST({cantidad} AS DOUBLE) AS cantidad
+        """,
+    )
+
+
+def _stocks(repo: DuckDBMetricsRepo) -> list[float]:
+    """Stock de SKU-B en cada pantalla que lo calcula."""
+    overview = {i["cod_producto"]: i for i in repo.get_inventario_overview()["items"]}
+    detalle = {i["cod_producto"]: i for i in repo.get_inventory_detail()["items"]}
+    # SKU-A aporta 7 unidades al resumen.
+    resumen = repo.get_inventory_summary().stock_total - 7
+    return [overview["SKU-B"]["stock"], detalle["SKU-B"]["stock_actual"], resumen]
 
 
 def test_overview_cuenta_solo_compras_reales(repo: DuckDBMetricsRepo) -> None:
@@ -140,3 +174,34 @@ def test_plan_de_compras_pide_lo_agotado_al_proveedor_real(repo: DuckDBMetricsRe
     assert set(items) == {"SKU-B"}
     assert items["SKU-B"].stock_actual == 0
     assert items["SKU-B"].supplier == "COEXITO SAS"
+
+
+def test_lo_que_devuelve_el_cliente_vuelve_al_stock(
+    repo: DuckDBMetricsRepo, db_path: Path
+) -> None:
+    assert _stocks(repo) == [0, 0, 0]
+
+    _devolver(db_path, "SKU-B", 1)
+
+    assert _stocks(repo) == [1, 1, 1]
+    # La demanda de 7 días (2) descuenta la unidad que volvió.
+    plan = {i.sku: i for i in repo.get_plan_compras().items}
+    assert plan["SKU-B"].stock_actual == 1
+    assert plan["SKU-B"].cantidad_a_comprar == 1
+
+
+def test_una_venta_anulada_no_saca_mercancia_en_ninguna_pantalla(
+    repo: DuckDBMetricsRepo, db_path: Path
+) -> None:
+    _ejecutar(
+        db_path,
+        f"""
+        INSERT INTO silver_fact_ventas VALUES ('{VENTA}', 'V-2', 'S04', 'A');
+        INSERT INTO silver_fact_ventas_detalle VALUES
+            ('SKU-A', '{VENTA}', 5, 1000, 'V-2', 'S04');
+        """,
+    )
+
+    overview = {i["cod_producto"]: i for i in repo.get_inventario_overview()["items"]}
+    assert overview["SKU-A"]["stock"] == 7
+    assert repo.get_inventory_summary().stock_total == 7

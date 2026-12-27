@@ -401,3 +401,34 @@ def test_inventory_purchase_list_ignores_canceled_sales(tmp_path: Path) -> None:
 
     assert item["stock"] == 2
     assert item["uds_90d"] == 8
+
+
+def test_product_detail_stock_ignores_quotes_and_adds_back_returns(tmp_path: Path) -> None:
+    """The product page must show the same stock as the Inventory page."""
+    db_path = tmp_path / "metrics.duckdb"
+    _create_product_metrics_db(db_path, valid_sales=9)
+    today = date.today()
+    with duckdb.connect(str(db_path)) as connection:
+        connection.execute(
+            "INSERT INTO silver_fact_compras VALUES (?, 'Q1', 'S09', '222222222', ?, 'B')",
+            [today, "CONSUMIDOR FINAL"],
+        )
+        connection.execute(
+            "INSERT INTO silver_fact_compras_detalle VALUES (?, ?, 6, 1750, 10500, 'Q1', 'S09')",
+            [SKU, today],
+        )
+        connection.execute(
+            "CREATE TABLE silver_fact_ventas_devoluciones AS "
+            "SELECT ? AS cod_producto, CAST(? AS DATE) AS business_date, 2.0 AS cantidad",
+            [SKU, today],
+        )
+
+    repo = _repo(db_path, tenant="motoshop")
+    detail = repo.get_product_detail(SKU, window_days=180)["metrics"]
+    overview = next(
+        i for i in repo.get_inventario_overview()["items"] if i["cod_producto"] == SKU
+    )
+
+    # 10 compradas - 9 vendidas + 2 devueltas; la cotización de 6 no cuenta.
+    assert detail["cantidad_actual"] == 3
+    assert overview["stock"] == 3

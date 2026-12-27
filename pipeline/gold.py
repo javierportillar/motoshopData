@@ -67,14 +67,15 @@ def mart_ventas_diarias_sku(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def mart_inventario_actual(con: duckdb.DuckDBPyConnection) -> None:
-    """Calcula stock actual como (total comprado - total vendido) en UNIDADES.
+    """Calcula stock actual como (comprado - vendido + devuelto) en UNIDADES.
 
     Usa silver_fact_compras_detalle y silver_fact_ventas_detalle para
     calcular el stock desde los movimientos reales. Esto garantiza
     consistencia entre inventario y transacciones.
 
     Solo entran compras reales: clase S18 y no anuladas. En esa tabla SgHermes
-    también guarda cotizaciones (S09) y S12, que no entran mercancía.
+    también guarda cotizaciones (S09) y S12, que no entran mercancía. Las
+    devoluciones de clientes (S16) vuelven al stock, como en SgHermes.
 
     NOTA (2026-06-15): se removio el uso de silver_fact_inventario y
     silver_dim_producto.existencia porque esos campos no se cargan
@@ -111,17 +112,28 @@ def mart_inventario_actual(con: duckdb.DuckDBPyConnection) -> None:
               AND d.business_date <= CURRENT_DATE
               AND v.estado_documento != 'A'
             GROUP BY d.cod_producto
+        ),
+        devoluciones AS (
+            SELECT cod_producto, SUM(ABS(cantidad)) AS total_devuelto
+            FROM silver_fact_ventas_devoluciones
+            WHERE business_date <= CURRENT_DATE
+            GROUP BY cod_producto
         )
         SELECT
             dp.cod_producto,
             COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
             COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
             COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
-            ROUND(COALESCE(c.total_comprado, 0) - COALESCE(v.total_vendido, 0), 2) AS cantidad_actual,
+            ROUND(
+                COALESCE(c.total_comprado, 0)
+                - COALESCE(v.total_vendido, 0)
+                + COALESCE(r.total_devuelto, 0),
+            2) AS cantidad_actual,
             CURRENT_DATE AS snapshot_date
         FROM silver_dim_producto dp
         LEFT JOIN compras c ON dp.cod_producto = c.cod_producto
         LEFT JOIN ventas v ON dp.cod_producto = v.cod_producto
+        LEFT JOIN devoluciones r ON dp.cod_producto = r.cod_producto
         LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
     """)
 

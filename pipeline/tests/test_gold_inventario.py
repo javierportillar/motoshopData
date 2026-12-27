@@ -1,11 +1,11 @@
-"""gold_mart_inventario_actual solo suma compras reales (S18 no anuladas)."""
+"""gold_mart_inventario_actual: compras reales - ventas + devoluciones."""
 
 import duckdb
 
 from pipeline.gold import mart_inventario_actual
 
 
-def test_inventario_ignora_cotizaciones_s12_y_anuladas():
+def test_inventario_ignora_lo_que_no_es_compra_y_suma_devoluciones():
     con = duckdb.connect()
     con.execute(
         """
@@ -27,6 +27,8 @@ def test_inventario_ignora_cotizaciones_s12_y_anuladas():
         CREATE TABLE silver_fact_ventas_detalle AS SELECT * FROM (VALUES
             ('A', DATE '2026-01-10', 3.0, 'V1', 'S04')
         ) t(cod_producto, business_date, cantidad, num_documento, cod_clase);
+        CREATE TABLE silver_fact_ventas_devoluciones AS
+            SELECT 'A' AS cod_producto, DATE '2026-01-10' AS business_date, 2.0 AS cantidad;
         CREATE TABLE silver_dim_producto AS
             SELECT 'A' AS cod_producto, 'Kit' AS nombre_producto, '01' AS cod_bodega_default;
         CREATE TABLE silver_dim_bodega AS SELECT '01' AS cod_bodega, 'P' AS nombre_bodega;
@@ -37,4 +39,4 @@ def test_inventario_ignora_cotizaciones_s12_y_anuladas():
 
     assert con.execute(
         "SELECT cod_producto, cantidad_actual FROM gold_mart_inventario_actual"
-    ).fetchall() == [("A", 7.0)]
+    ).fetchall() == [("A", 9.0)]
