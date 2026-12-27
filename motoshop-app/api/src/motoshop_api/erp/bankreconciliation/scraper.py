@@ -196,12 +196,19 @@ _SCRIPT_SIN_AUTOMATIZACION = (
 #: contenedor se reporta invisible aunque el texto se renderice.
 MARCAS_INACTIVIDAD = ("sigues ahí", "sigues ahi", "cancelaremos tu proceso")
 
-#: Ritmo humano del formulario de login. Bancolombia evalúa CÓMO se llena el
-#: formulario: con tecleo de 10-15 ms por tecla, sin mouse y enviado ~5 s
-#: después de cargar la página respondía «Debes esperar para volver a
-#: intentarlo», mientras el mismo usuario, en el mismo perfil de Chrome y la
-#: misma PC, entraba a mano sin problema (comprobado el 2026-12-11).
-#: Pausas en segundos; intervalos de tecla en milisegundos.
+#: Ritmo con que se llena el login. Por defecto es **inmediato**: sin pausas, sin
+#: mover el mouse y tecleando de corrido. `BANK_LOGIN_RITMO=humano` vuelve al
+#: ritmo lento (pausas, mouse y tecla por tecla), por si el banco empezara a
+#: responder «Debes esperar» otra vez.
+#:
+#: El ritmo lento se puso el 2026-12-11 creyendo que ese rechazo era por llenar
+#: el formulario muy rápido, pero siguió pasando aun con ritmo humano: la causa
+#: era el motor Playwright y lo resolvió patchright (ver `ENV_MOTOR`).
+ENV_LOGIN_RITMO = "BANK_LOGIN_RITMO"
+RITMO_INMEDIATO = "inmediato"
+RITMO_HUMANO = "humano"
+
+#: Tiempos del ritmo humano: pausas en segundos, intervalos de tecla en ms.
 PAUSA_LECTURA_LOGIN_S = (1.8, 3.2)
 PAUSA_ENTRE_CAMPOS_S = (0.5, 1.1)
 PAUSA_ANTES_DE_ENVIAR_S = (0.7, 1.4)
@@ -285,9 +292,16 @@ def _login_en_pantalla() -> bool:
     return os.environ.get(ENV_VENTANA_LOGIN, "").strip().lower() == "visible"
 
 
+def _ritmo_login() -> str:
+    """Ritmo del login: inmediato, salvo que el nodo pida `humano` por entorno."""
+    pedido = os.environ.get(ENV_LOGIN_RITMO, "").strip().lower()
+    return RITMO_HUMANO if pedido == RITMO_HUMANO else RITMO_INMEDIATO
+
+
 def _pausa_humana(rango_s: tuple[float, float]) -> None:
-    """Pausa aleatoria dentro de `rango_s` (segundos)."""
-    time.sleep(random.uniform(*rango_s))
+    """Pausa aleatoria dentro de `rango_s` (segundos); sólo con ritmo humano."""
+    if _ritmo_login() == RITMO_HUMANO:
+        time.sleep(random.uniform(*rango_s))
 
 #: Marcas de texto con las que el portal se queja (todo en minúsculas).
 MARCAS_CREDENCIAL_INVALIDA = (
@@ -2327,12 +2341,12 @@ class PlaywrightPortalSession:
         El campo de clave **nunca** se vuelve a leer: su valor visible es la
         máscara (`●●●●`), no el secreto.
 
-        Ritmo humano: pausa de lectura, mouse hasta cada campo y tecleo con
-        intervalos variables (ver `PAUSA_LECTURA_LOGIN_S`). Un formulario
-        llenado a velocidad de robot es lo que el banco rechaza.
+        Por defecto escribe de corrido; el ritmo lento es opcional (ver
+        `ENV_LOGIN_RITMO`).
         """
         t0 = time.monotonic()
         campo_usuario = self._esperar_campo_usuario_con_recarga()
+        t_u_visible = time.monotonic()
         _pausa_humana(PAUSA_LECTURA_LOGIN_S)
         self._acercar_mouse(campo_usuario)
         self._click_acotado(campo_usuario, 15_000)
@@ -2352,6 +2366,9 @@ class PlaywrightPortalSession:
             campo_clave.press("Tab")
         t_fin = time.monotonic()
         self.ultimo_tiempos_auth = {
+            "ritmo": _ritmo_login(),
+            # Lo que tardó Angular en pintar el formulario (incluido en click_u_ms).
+            "espera_u_ms": int((t_u_visible - t0) * 1000),
             "click_u_ms": int((t_u_click - t0) * 1000),
             "type_u_ms": int((t_u_type - t_u_click) * 1000),
             "click_p_ms": int((t_p_click - t_u_type) * 1000),
@@ -2361,9 +2378,11 @@ class PlaywrightPortalSession:
         }
 
     def _teclear(self, campo: Any, texto: str, rango_ms: tuple[int, int]) -> None:
-        """Escribe `texto` tecla por tecla con tiempos humanos y variables.
+        """Escribe `texto` con teclas reales: de corrido o, a ritmo humano, pausado.
 
-        Usa el teclado de la página: el clic previo ya dejó el foco en `campo`.
+        `rango_ms` sólo aplica al ritmo humano. De corrido tampoco se pierden
+        teclas: `keyboard.type` espera a que la página procese cada una antes de
+        mandar la siguiente. Usa el teclado de la página: el clic previo ya dejó el foco en `campo`.
         (`Locator.press_sequentially` por tecla re-enfocaría el campo en cada
         llamada y, sin foco de ventana, Playwright lleva el cursor al inicio.)
         """
@@ -2372,6 +2391,9 @@ class PlaywrightPortalSession:
             # Dobles de prueba sin teclado de página: una sola llamada.
             self._llamar(campo.press_sequentially, texto, delay=sum(rango_ms) // 2)
             return
+        if _ritmo_login() == RITMO_INMEDIATO:
+            self._llamar(teclado.type, texto)
+            return
         for caracter in texto:
             self._llamar(
                 teclado.type, caracter, delay=random.randint(*TECLA_PRESIONADA_MS)
@@ -2379,7 +2401,12 @@ class PlaywrightPortalSession:
             time.sleep(random.randint(*rango_ms) / 1000)
 
     def _acercar_mouse(self, objetivo: Any) -> None:
-        """Lleva el mouse al elemento en varios pasos, como una mano (best-effort)."""
+        """Lleva el mouse al elemento en varios pasos, como una mano (best-effort).
+
+        Sólo con ritmo humano: el clic ya lleva el mouse al elemento.
+        """
+        if _ritmo_login() != RITMO_HUMANO:
+            return
         mouse = getattr(self._pagina, "mouse", None)
         if mouse is None or not hasattr(mouse, "move"):
             return
@@ -2563,7 +2590,7 @@ class PlaywrightPortalSession:
     def enviar_login(self) -> None:
         """Envía el formulario de usuario/clave sin confundirlo con el paso OTP.
 
-        Antes de pulsar, una pausa corta y el mouse hasta el botón (ritmo humano).
+        Con ritmo humano, antes de pulsar hace una pausa y lleva el mouse al botón.
         """
         _pausa_humana(PAUSA_ANTES_DE_ENVIAR_S)
         self._acercar_mouse(self._localizar(self._spec("login_enviar")))

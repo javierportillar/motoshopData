@@ -159,6 +159,11 @@ Chromium. El motor que lo maneja es **patchright** (extra `bank` del `pyproject.
   `motoshop-app\api\.venv\Scripts\python.exe infra\sync_api_deps.py`.
 - **Motor:** sin `BANK_MOTOR` se usa patchright si está instalado y Playwright si no.
   `BANK_MOTOR=playwright` fuerza el estándar (sólo para comparar).
+- **Ritmo del login:** usuario y clave se escriben de corrido, sin pausas. Si el banco
+  volviera a responder «Debes esperar», `BANK_LOGIN_RITMO=humano` en el `.env` (y reiniciar
+  la API) recupera el tecleo lento con pausas y mouse. El ritmo usado queda en
+  `tiempos_teclado.ritmo` del diagnóstico, y `espera_u_ms` es lo que tardó el portal en
+  pintar el formulario.
 - **Verificación sin tocar el banco:** `GET /api/erp/bank/diagnostico` (con `X-Tenant`)
   devuelve `motor.efectivo` y las versiones instaladas. Debe decir `patchright`.
 - **Ventana:** Chrome corre *headed* pero siempre fuera del escritorio (`-32000`), con el

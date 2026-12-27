@@ -315,7 +315,7 @@ class _TecladoFalso:
     def __init__(self) -> None:
         self.teclas: list[tuple[str, int]] = []
 
-    def type(self, texto: str, *, delay: int) -> None:
+    def type(self, texto: str, *, delay: int = 0) -> None:
         self.teclas.append((texto, delay))
 
 
@@ -457,10 +457,36 @@ def test_login_campo_timeout_por_defecto_es_45s() -> None:
     assert scraper_module._login_campo_timeout_ms() == 45_000
 
 
+@pytest.mark.parametrize("valor", [None, "", "inmediato", "otra-cosa"])
+def test_login_escribe_de_inmediato_por_defecto(
+    monkeypatch: pytest.MonkeyPatch, valor: str | None
+) -> None:
+    """Usuario y clave de corrido: sin pausas, sin mouse y sin tecla por tecla."""
+    if valor is None:
+        monkeypatch.delenv(scraper_module.ENV_LOGIN_RITMO, raising=False)
+    else:
+        monkeypatch.setenv(scraper_module.ENV_LOGIN_RITMO, valor)
+    pausas: list[float] = []
+    monkeypatch.setattr(scraper_module.time, "sleep", pausas.append)
+    pagina = _PaginaLogin()
+    sesion = _sesion_login(pagina)
+
+    sesion.escribir_credenciales("usuario1", "4321")
+    sesion.enviar_login()
+
+    assert pagina.keyboard.teclas == [("usuario1", 0), ("4321", 0)]
+    assert pausas == []
+    assert pagina.mouse.movimientos == []
+    assert any(campo.timeouts for campo in pagina.campos[2:]), "el botón se pulsa"
+    assert sesion.ultimo_tiempos_auth["ritmo"] == "inmediato"
+    assert "espera_u_ms" in sesion.ultimo_tiempos_auth
+
+
 def test_login_teclea_y_mueve_el_mouse_a_ritmo_humano(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bancolombia rechaza el tecleo de robot: pausas, mouse y teclas variables."""
+    """`BANK_LOGIN_RITMO=humano` recupera pausas, mouse y teclas variables."""
+    monkeypatch.setenv(scraper_module.ENV_LOGIN_RITMO, "humano")
     pausas: list[float] = []
     monkeypatch.setattr(scraper_module.time, "sleep", pausas.append)
     pagina = _PaginaLogin()
@@ -490,9 +516,10 @@ def test_login_teclea_y_mueve_el_mouse_a_ritmo_humano(
         assert pasos >= 12
 
 
-def test_enviar_login_hace_pausa_y_lleva_el_mouse_al_boton(
+def test_enviar_login_a_ritmo_humano_hace_pausa_y_lleva_el_mouse_al_boton(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(scraper_module.ENV_LOGIN_RITMO, "humano")
     pausas: list[float] = []
     monkeypatch.setattr(scraper_module.time, "sleep", pausas.append)
     pagina = _PaginaLogin()
