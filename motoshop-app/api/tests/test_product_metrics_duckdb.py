@@ -123,11 +123,11 @@ def _create_product_metrics_db(
         )
         con.execute(
             "INSERT INTO silver_fact_compras VALUES (?, ?, ?, ?, ?, ?)",
-            [purchase_date, "49", "FC", "9001", "LIDIA MERCEDES NARVAEZ MADRIGAL", "B"],
+            [purchase_date, "49", "S18", "9001", "LIDIA MERCEDES NARVAEZ MADRIGAL", "B"],
         )
         con.execute(
             "INSERT INTO silver_fact_compras_detalle VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [SKU, purchase_date, 10.0, 1750.0, 17500.0, "49", "FC"],
+            [SKU, purchase_date, 10.0, 1750.0, 17500.0, "49", "S18"],
         )
 
         sale_index = 0
@@ -181,11 +181,11 @@ def _create_product_metrics_db(
             doc = f"CANCELED-P{canceled_index + 1}"
             con.execute(
                 "INSERT INTO silver_fact_compras VALUES (?, ?, ?, ?, ?, ?)",
-                [canceled_date, doc, "FC", "9001", "Canceled supplier", "A"],
+                [canceled_date, doc, "S18", "9001", "Canceled supplier", "A"],
             )
             con.execute(
                 "INSERT INTO silver_fact_compras_detalle VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [SKU, canceled_date, 5.0, 1750.0, 8750.0, doc, "FC"],
+                [SKU, canceled_date, 5.0, 1750.0, 8750.0, doc, "S18"],
             )
 
         for duplicate_index in range(duplicate_purchases):
@@ -194,11 +194,11 @@ def _create_product_metrics_db(
             for _ in range(2):
                 con.execute(
                     "INSERT INTO silver_fact_compras VALUES (?, ?, ?, ?, ?, ?)",
-                    [duplicate_date, doc, "FC", "9001", "Duplicated supplier", "B"],
+                    [duplicate_date, doc, "S18", "9001", "Duplicated supplier", "B"],
                 )
             con.execute(
                 "INSERT INTO silver_fact_compras_detalle VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [SKU, duplicate_date, 4.0, 1750.0, 7000.0, doc, "FC"],
+                [SKU, duplicate_date, 4.0, 1750.0, 7000.0, doc, "S18"],
             )
     finally:
         con.close()
@@ -343,11 +343,11 @@ def test_catalog_abc_filter_uses_dynamic_window_and_has_stable_pages(tmp_path: P
             document = f"P-{product_index}"
             connection.execute(
                 "INSERT INTO silver_fact_compras VALUES (?, ?, ?, ?, ?, ?)",
-                [purchase_date, document, "FC", "9001", "Supplier", "B"],
+                [purchase_date, document, "S18", "9001", "Supplier", "B"],
             )
             connection.execute(
                 "INSERT INTO silver_fact_compras_detalle VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [sku, purchase_date, 10, 1750, 17500, document, "FC"],
+                [sku, purchase_date, 10, 1750, 17500, document, "S18"],
             )
             for sale_index in range(9):
                 sale_date = purchase_date + timedelta(days=sale_index + 1)

@@ -73,6 +73,9 @@ def mart_inventario_actual(con: duckdb.DuckDBPyConnection) -> None:
     calcular el stock desde los movimientos reales. Esto garantiza
     consistencia entre inventario y transacciones.
 
+    Solo entran compras reales: clase S18 y no anuladas. En esa tabla SgHermes
+    también guarda cotizaciones (S09) y S12, que no entran mercancía.
+
     NOTA (2026-06-15): se removio el uso de silver_fact_inventario y
     silver_dim_producto.existencia porque esos campos no se cargan
     correctamente desde la exportacion R2. El stock ahora se deriva
@@ -81,11 +84,19 @@ def mart_inventario_actual(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("""
         CREATE OR REPLACE TABLE gold_mart_inventario_actual AS
         WITH compras AS (
-            SELECT cod_producto, SUM(cantidad) AS total_comprado
-            FROM silver_fact_compras_detalle
-            WHERE business_date >= DATE '2020-01-01'
-              AND business_date <= CURRENT_DATE
-            GROUP BY cod_producto
+            SELECT d.cod_producto, SUM(d.cantidad) AS total_comprado
+            FROM silver_fact_compras_detalle d
+            WHERE d.business_date >= DATE '2020-01-01'
+              AND d.business_date <= CURRENT_DATE
+              AND EXISTS (
+                  SELECT 1 FROM silver_fact_compras c
+                  WHERE c.num_documento = d.num_documento
+                    AND c.cod_clase = d.cod_clase
+                    AND c.business_date = d.business_date
+                    AND c.cod_clase = 'S18'
+                    AND UPPER(TRIM(COALESCE(c.estado_documento, ''))) != 'A'
+              )
+            GROUP BY d.cod_producto
         ),
         ventas AS (
             SELECT

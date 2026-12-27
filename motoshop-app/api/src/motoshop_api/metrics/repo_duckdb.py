@@ -1815,7 +1815,7 @@ class DuckDBMetricsRepo:
             latest_cost AS (
                 SELECT cod_producto, costo_producto,
                        ROW_NUMBER() OVER (PARTITION BY cod_producto ORDER BY business_date DESC) AS rn
-                FROM silver_fact_compras_detalle
+                FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
                 WHERE costo_producto > 0
             )
             SELECT COALESCE(ROUND(SUM(GREATEST(i.cantidad_actual, 0) * COALESCE(lc.costo_producto, 0)), 2), 0) AS valor_total
@@ -2591,8 +2591,10 @@ class DuckDBMetricsRepo:
             suppliers AS (
                 SELECT d.cod_producto, MAX(c.nombre_proveedor) AS supplier
                 FROM silver_fact_compras_detalle d
-                INNER JOIN silver_fact_compras c
-                    ON d.num_documento = c.num_documento AND d.cod_clase = c.cod_clase
+                INNER JOIN ({_COMPRAS_REALES_CTE}) c
+                    ON d.num_documento = c.num_documento
+                   AND d.cod_clase = c.cod_clase
+                   AND d.business_date = c.business_date
                 WHERE c.nombre_proveedor IS NOT NULL
                 GROUP BY d.cod_producto
             )
@@ -3677,7 +3679,7 @@ class DuckDBMetricsRepo:
                 FROM silver_dim_producto dp
                 LEFT JOIN (
                     SELECT cod_producto, SUM(cantidad) AS total_comprado
-                    FROM silver_fact_compras_detalle
+                    FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
                     WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
                     GROUP BY cod_producto
                 ) c ON dp.cod_producto = c.cod_producto
@@ -3693,7 +3695,8 @@ class DuckDBMetricsRepo:
             latest_cost AS (
                 SELECT cod_producto, costo_producto,
                        ROW_NUMBER() OVER (PARTITION BY cod_producto ORDER BY business_date DESC) AS rn
-                FROM silver_fact_compras_detalle WHERE costo_producto > 0
+                FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
+                WHERE costo_producto > 0
             ),
             last_sale AS (
                 SELECT cod_producto, MAX(business_date) AS ultima_venta
@@ -3746,7 +3749,7 @@ class DuckDBMetricsRepo:
                 FROM silver_dim_producto dp
                 LEFT JOIN (
                     SELECT cod_producto, SUM(cantidad) AS total_comprado
-                    FROM silver_fact_compras_detalle
+                    FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
                     WHERE business_date >= DATE '2020-01-01' AND business_date <= CURRENT_DATE
                     GROUP BY cod_producto
                 ) c ON dp.cod_producto = c.cod_producto
@@ -7783,7 +7786,7 @@ class DuckDBMetricsRepo:
             ),
             compras_tot AS (
                 SELECT cod_producto, SUM(cantidad) AS comprado_total
-                FROM silver_fact_compras_detalle
+                FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
                 WHERE business_date <= CURRENT_DATE
                 GROUP BY cod_producto
             ),
@@ -7824,9 +7827,10 @@ class DuckDBMetricsRepo:
                     ARG_MAX(h.nit_proveedor, d.business_date) AS nit_proveedor,
                     ARG_MAX(h.nombre_proveedor, d.business_date) AS nombre_proveedor
                 FROM silver_fact_compras_detalle d
-                LEFT JOIN silver_fact_compras h
+                INNER JOIN ({_COMPRAS_REALES_CTE}) h
                   ON h.num_documento = d.num_documento
                  AND h.cod_clase = d.cod_clase
+                 AND h.business_date = d.business_date
                 GROUP BY d.cod_producto
             ),
             abc AS (
@@ -8210,7 +8214,8 @@ COSTO_REF_CTE = """
 #
 # CTE reutilizable que reemplaza a `gold_mart_inventario_actual` (snapshot
 # estatico del pipeline). Calcula la cantidad actual real de cada SKU
-# dinamicamente como SUM(compras) - SUM(ventas).
+# dinamicamente como SUM(compras reales) - SUM(ventas): las cotizaciones (S09),
+# la clase S12 y las compras anuladas no entran mercancia (ver CLASES_COMPRA).
 #
 # Por que: el snapshot quedaba desactualizado entre corridas del pipeline
 # y mostraba numeros que no cuadraban con la realidad (17x menos stock,
@@ -8222,7 +8227,7 @@ COSTO_REF_CTE = """
 # Columnas: cod_producto, nom_producto, cod_bodega, nom_bodega, cantidad_actual
 # (los mismos campos que tenia gold_mart_inventario_actual, drop-in
 # replacement con `FROM (` + CTE + `) inv`).
-INVENTARIO_REAL_CTE = """
+INVENTARIO_REAL_CTE = f"""
     SELECT
         dp.cod_producto,
         COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
@@ -8232,7 +8237,7 @@ INVENTARIO_REAL_CTE = """
     FROM silver_dim_producto dp
     LEFT JOIN (
         SELECT cod_producto, SUM(cantidad) AS total_comprado
-        FROM silver_fact_compras_detalle
+        FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
         WHERE business_date <= CURRENT_DATE
         GROUP BY cod_producto
     ) c ON dp.cod_producto = c.cod_producto
