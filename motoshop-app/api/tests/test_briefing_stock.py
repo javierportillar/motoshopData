@@ -222,9 +222,11 @@ def test_la_lista_va_debajo_y_el_llm_solo_recibe_los_totales(
             cod_producto VARCHAR, nom_producto VARCHAR, dias_sin_venta INTEGER
         );
         CREATE TABLE silver_fact_ventas (
-            business_date DATE, nit_vendedor VARCHAR, nombre_vendedor VARCHAR,
+            business_date DATE, cod_clase VARCHAR, num_documento VARCHAR,
+            estado_documento VARCHAR, nit_vendedor VARCHAR, nombre_vendedor VARCHAR,
             total_factura DOUBLE
         );
+        INSERT INTO silver_fact_ventas VALUES ('2026-12-26', 'S04', '1', 'B', '1', 'Ana', 1000);
     """)
     _producto(con, "AGOTADO", 0)
     _leer_sghermes(con)

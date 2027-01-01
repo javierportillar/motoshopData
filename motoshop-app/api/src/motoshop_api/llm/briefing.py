@@ -16,6 +16,7 @@ from pathlib import Path
 import duckdb
 
 from motoshop_api.llm.briefing_stock import consultar_stock, texto_stock
+from motoshop_api.metrics.repo_duckdb import net_sales_headers_sql
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,30 @@ class BriefingGenerator:
         #: None si no se pudo calcular.
         self.detalle_stock: str | None = None
 
+    def _ventas_netas_sql(self) -> str:
+        """Una fila por factura válida, con la misma regla del tablero."""
+        devoluciones = self._con.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_name = 'silver_fact_ventas_devoluciones'"
+        ).fetchone()
+        return net_sales_headers_sql(devoluciones is not None)
+
+    def _ventas_del_dia(self, dia: date) -> tuple[float, int]:
+        """Total vendido y número de facturas.
+
+        No sale de ``gold_mart_ventas_diarias_sku``: va por producto, y sumar
+        sus ``num_facturas`` cuenta cada factura una vez por cada producto.
+        """
+        total, facturas = self._con.execute(
+            f"""
+            SELECT COALESCE(ROUND(SUM(total_factura_neta), 2), 0), COUNT(*)
+            FROM ({self._ventas_netas_sql()}) ventas_netas
+            WHERE business_date = CAST(? AS DATE)
+            """,
+            [dia.isoformat()],
+        ).fetchone()
+        return float(total), int(facturas)
+
     def build_context(self) -> dict:
         """Consulta DuckDB y arma un dict compacto con los KPIs del día anterior.
 
@@ -85,51 +110,26 @@ class BriefingGenerator:
         ctx = {}
 
         # ── Ventas ────────────────────────────────────────────────────────
-        ventas = self._con.execute("""
-            SELECT
-                ROUND(COALESCE(SUM(valor_total), 0.0), 2) AS ventas,
-                COALESCE(SUM(num_facturas), 0) AS facturas,
-                ROUND(
-                    COALESCE(SUM(valor_total), 0.0)
-                    / NULLIF(COALESCE(SUM(num_facturas), 0), 0),
-                    2
-                ) AS ticket_promedio
-            FROM gold_mart_ventas_diarias_sku
-            WHERE business_date = ?
-        """, [ayer.isoformat()]).fetchone()
-
-        ctx["ventas_ayer"] = float(ventas[0]) if ventas[0] else 0.0
-        ctx["facturas_ayer"] = int(ventas[1]) if ventas[1] else 0
-        ctx["ticket_promedio_ayer"] = float(ventas[2]) if ventas[2] else 0.0
+        ventas, facturas = self._ventas_del_dia(ayer)
+        ctx["ventas_ayer"] = ventas
+        ctx["facturas_ayer"] = facturas
+        ctx["ticket_promedio_ayer"] = round(ventas / facturas, 2) if facturas else 0.0
         ctx["fecha"] = ayer.isoformat()
 
         # Comparación vs anteayer
-        prev = self._con.execute("""
-            SELECT ROUND(COALESCE(SUM(valor_total), 0.0), 2) AS ventas,
-                   COALESCE(SUM(num_facturas), 0) AS facturas
-            FROM gold_mart_ventas_diarias_sku
-            WHERE business_date = ?
-        """, [anteayer.isoformat()]).fetchone()
-
-        if prev and prev[0]:
-            va_ant = float(prev[0])
-            if va_ant > 0:
-                delta = round((ctx["ventas_ayer"] - va_ant) / va_ant * 100, 1)
-                ctx["ventas_vs_anteayer_pct"] = delta
-                ctx["ventas_anteayer"] = va_ant
+        ventas_anteayer, _ = self._ventas_del_dia(anteayer)
+        if ventas_anteayer > 0:
+            ctx["ventas_vs_anteayer_pct"] = round(
+                (ventas - ventas_anteayer) / ventas_anteayer * 100, 1
+            )
+            ctx["ventas_anteayer"] = ventas_anteayer
 
         # Comparación vs mismo día semana pasada
-        prev_w = self._con.execute("""
-            SELECT ROUND(COALESCE(SUM(valor_total), 0.0), 2) AS ventas
-            FROM gold_mart_ventas_diarias_sku
-            WHERE business_date = ?
-        """, [semana_pasada.isoformat()]).fetchone()
-
-        if prev_w and prev_w[0]:
-            va_w = float(prev_w[0])
-            if va_w > 0:
-                delta_w = round((ctx["ventas_ayer"] - va_w) / va_w * 100, 1)
-                ctx["ventas_vs_semana_pasada_pct"] = delta_w
+        ventas_semana_pasada, _ = self._ventas_del_dia(semana_pasada)
+        if ventas_semana_pasada > 0:
+            ctx["ventas_vs_semana_pasada_pct"] = round(
+                (ventas - ventas_semana_pasada) / ventas_semana_pasada * 100, 1
+            )
 
         # ── Top SKUs vendidos ──────────────────────────────────────────────
         top = self._con.execute("""
@@ -172,11 +172,11 @@ class BriefingGenerator:
         ]
 
         # ── Vendedor top ───────────────────────────────────────────────────
-        top_v = self._con.execute("""
+        top_v = self._con.execute(f"""
             SELECT COALESCE(NULLIF(nit_vendedor,''),'Sin asignar') AS nit,
                    COALESCE(NULLIF(nombre_vendedor,''),'Sin asignar') AS nombre,
-                   COUNT(*) AS facturas, ROUND(SUM(total_factura), 2) AS total
-            FROM silver_fact_ventas
+                   COUNT(*) AS facturas, ROUND(SUM(total_factura_neta), 2) AS total
+            FROM ({self._ventas_netas_sql()}) ventas_netas
             WHERE business_date = ?
             GROUP BY nit_vendedor, nombre_vendedor
             ORDER BY total DESC

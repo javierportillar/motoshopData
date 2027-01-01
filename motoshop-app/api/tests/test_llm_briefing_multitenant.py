@@ -55,13 +55,18 @@ def _create_briefing_db(path: Path, sales: float) -> None:
             cod_producto VARCHAR, nom_producto VARCHAR, dias_sin_venta INTEGER
         );
         CREATE TABLE silver_fact_ventas (
-            business_date DATE, nit_vendedor VARCHAR,
+            business_date DATE, cod_clase VARCHAR, num_documento VARCHAR,
+            estado_documento VARCHAR, nit_vendedor VARCHAR,
             nombre_vendedor VARCHAR, total_factura DOUBLE
         );
     """)
     con.execute(
         "INSERT INTO gold_mart_ventas_diarias_sku VALUES "
         "('2026-07-20', ?, 1, 'SKU-1', 'Producto')",
+        [sales],
+    )
+    con.execute(
+        "INSERT INTO silver_fact_ventas VALUES ('2026-07-20', 'S04', '1', 'B', '1', 'Ana', ?)",
         [sales],
     )
     con.close()
