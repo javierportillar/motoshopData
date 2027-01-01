@@ -127,6 +127,8 @@ def _generate_briefing(tenant: str) -> dict:
                 detail="No hay datos del día anterior para generar briefing",
             )
         result = gen.generate(context)
+        detalle = gen.detalle_stock or "📦 STOCK: hoy no se pudo calcular."
+        result["briefing_text"] = f"{result['briefing_text']}\n\n{detalle}"
         return result
     finally:
         gen.close()
@@ -171,8 +173,40 @@ def _tenant_message(tenant: str, text: str) -> str:
     return f"[{company_name}]\n{text}"
 
 
+#: Telegram rechaza mensajes de más de 4096 unidades UTF-16 (un emoji ocupa dos).
+TELEGRAM_MAX_CHARS = 4000
+
+
+def _partir_mensaje(text: str, limite: int = TELEGRAM_MAX_CHARS) -> list[str]:
+    """Parte el texto entre líneas para que cada mensaje quepa en Telegram."""
+
+    def largo(s: str) -> int:
+        return len(s.encode("utf-16-le")) // 2
+
+    partes: list[str] = []
+    actual = ""
+    for linea in text.split("\n"):
+        while largo(linea) > limite:  # una sola línea más larga que un mensaje
+            if actual.strip():
+                partes.append(actual.strip("\n"))
+                actual = ""
+            partes.append(linea[: limite // 2])
+            linea = linea[limite // 2 :]
+        candidato = f"{actual}\n{linea}" if actual else linea
+        if largo(candidato) > limite:
+            partes.append(actual.strip("\n"))
+            candidato = linea
+        actual = candidato
+    if actual.strip():
+        partes.append(actual.strip("\n"))
+    return partes
+
+
 def _send_telegram(text: str, tenant: str) -> int:
-    """Envía mensaje al chat del gerente vía Telegram Bot API. Retorna message_id."""
+    """Envía el texto al chat del gerente, en varios mensajes si no cabe en uno.
+
+    Retorna el message_id del primero.
+    """
     chat_env = f"TELEGRAM_CHAT_ID_{tenant.upper().replace('-', '_')}"
     chat_id = os.environ.get(chat_env, "")
     if not TELEGRAM_TOKEN or not chat_id:
@@ -181,6 +215,10 @@ def _send_telegram(text: str, tenant: str) -> int:
             detail=f"Destino de Telegram no configurado para el tenant '{tenant}'",
         )
 
+    return [_send_telegram_part(parte, chat_id, tenant) for parte in _partir_mensaje(text)][0]
+
+
+def _send_telegram_part(text: str, chat_id: str, tenant: str) -> int:
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
         resp = httpx.post(
@@ -188,7 +226,6 @@ def _send_telegram(text: str, tenant: str) -> int:
             json={
                 "chat_id": chat_id,
                 "text": text,
-                "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
             timeout=30,

@@ -13,6 +13,10 @@ from contextlib import suppress
 from datetime import UTC, date, timedelta
 from pathlib import Path
 
+import duckdb
+
+from motoshop_api.llm.briefing_stock import consultar_stock, texto_stock
+
 logger = logging.getLogger(__name__)
 
 # ── Prompt template ────────────────────────────────────────────────────────
@@ -27,7 +31,8 @@ Reglas:
 - Empezá con "Buen día, gerente." y enseguida indicá la fecha del briefing
 - Usá el campo "fecha" del contexto; por ejemplo: "Briefing del 10 de junio de 2026."
 - Los valores monetarios se expresan en pesos colombianos (COP)
-- Si hay alertas críticas, mencioná las más importantes
+- Del stock decí sólo cuántos productos que se venden están agotados y cuántos por agotarse;
+  la lista detallada va debajo del briefing, no la anuncies ni nombres productos agotados
 - Si no hay datos para un rubro (ej: no hay dormidos recuperados), simplemente no lo mencionés
 - No uses formato markdown, solo texto plano"""
 
@@ -58,6 +63,9 @@ class BriefingGenerator:
         _bootstrap_duckdb_from_r2(path, tenant)
         self._con = _open_connection(path, f"briefing:{tenant}:{path}")
         self._company_name = company_name or ("MotoShop" if tenant == "motoshop" else tenant)
+        #: Agotados y por agotarse, listo para enviar. Lo llena build_context();
+        #: None si no se pudo calcular.
+        self.detalle_stock: str | None = None
 
     def build_context(self) -> dict:
         """Consulta DuckDB y arma un dict compacto con los KPIs del día anterior.
@@ -134,24 +142,18 @@ class BriefingGenerator:
         """, [ayer.isoformat()]).fetchall()
         ctx["top_skus"] = [{"sku": r[0], "nombre": r[1], "valor": float(r[2])} for r in top if r[2]]
 
-        # ── Alertas de quiebre críticas ────────────────────────────────────
-        alerts = self._con.execute("""
-            SELECT sku, nom_producto, stock_actual, demanda_predicha, dias_hasta_quiebre
-            FROM gold_alertas_quiebre
-            WHERE urgencia = 'alta'
-            ORDER BY dias_hasta_quiebre ASC
-            LIMIT 5
-        """).fetchall()
-        ctx["alertas_criticas"] = [
-            {
-                "sku": r[0],
-                "nombre": r[1],
-                "stock": float(r[2]),
-                "demanda": float(r[3]),
-                "dias": int(r[4]),
+        # ── Stock: el LLM sólo recibe los totales; la lista va aparte ──────
+        self.detalle_stock = None
+        try:
+            stock = consultar_stock(self._con, ayer)
+        except duckdb.Error:
+            logger.exception("briefing: no se pudo calcular el stock")
+        else:
+            self.detalle_stock = texto_stock(stock)
+            ctx["stock"] = {
+                "agotados_que_se_venden": len(stock.agotados),
+                "por_agotarse": len(stock.por_agotarse),
             }
-            for r in alerts
-        ]
 
         # ── Dormidos recuperados ───────────────────────────────────────────
         dormidos = self._con.execute("""

@@ -51,10 +51,6 @@ def _create_briefing_db(path: Path, sales: float) -> None:
             business_date DATE, valor_total DOUBLE, num_facturas INTEGER,
             cod_producto VARCHAR, nom_producto VARCHAR
         );
-        CREATE TABLE gold_alertas_quiebre (
-            sku VARCHAR, nom_producto VARCHAR, stock_actual DOUBLE,
-            demanda_predicha DOUBLE, dias_hasta_quiebre INTEGER, urgencia VARCHAR
-        );
         CREATE TABLE gold_mart_productos_dormidos (
             cod_producto VARCHAR, nom_producto VARCHAR, dias_sin_venta INTEGER
         );
@@ -153,8 +149,10 @@ def test_briefing_uses_isolated_db_and_explicit_destination_per_tenant(
         for tenant in ("motoshop", "masvital")
     ]
     assert [response.status_code for response in responses] == [200, 200]
+    # Esta base no trae las tablas del stock: el briefing sale igual y lo dice.
+    sin_stock = "\n\n📦 STOCK: hoy no se pudo calcular."
     assert [response.json()["briefing_text"] for response in responses] == [
-        "[MotoShop]\nMotoShop:101.0", "[MasVital]\nMasVital:202.0",
+        f"[MotoShop]\nMotoShop:101.0{sin_stock}", f"[MasVital]\nMasVital:202.0{sin_stock}",
     ]
     assert [payload["chat_id"] for payload in payloads] == ["chat-motoshop", "chat-masvital"]
 

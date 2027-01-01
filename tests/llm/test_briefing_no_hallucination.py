@@ -70,9 +70,7 @@ class TestBriefingNoHallucination:
             {"sku": "601325", "nombre": "MOBIL SUPER MOTO 4T 20W50", "valor": 1160000.0},
             {"sku": "MOTS1297", "nombre": "ACEITE CASTROS 20W50", "valor": 864000.0},
         ],
-        "alertas_criticas": [
-            {"sku": "02_00002", "nombre": "BATERIA MOTO AGM 12V 5AH", "stock": 0.0, "demanda": 1.0, "dias": 0},
-        ],
+        "stock": {"agotados_que_se_venden": 55, "por_agotarse": 15},
         "dormidos_recuperados": [],
         "vendedor_top": {"nombre": "KAROL NATALIA BURGOS BUSTOS", "facturas": 151, "total": 23516508.33},
     }
