@@ -1369,20 +1369,24 @@ class DuckDBMetricsRepo:
             GROUP BY cod_producto
         """
 
-    def _inventario_real_cte(self) -> str:
+    def _stock_real_cte(self) -> str:
         """Stock de cada SKU: compras reales - ventas válidas + devoluciones.
 
-        Reemplaza a ``gold_mart_inventario_actual`` (snapshot del pipeline, que
-        se desactualiza entre corridas) con sus mismas columnas. No entran
-        mercancía las cotizaciones (S09), la clase S12 ni las compras anuladas
-        (ver ``CLASES_COMPRA``), y una venta anulada no la saca.
+        No entran mercancía las cotizaciones (S09), la clase S12 ni las compras
+        anuladas (ver ``CLASES_COMPRA``), y una venta anulada no la saca.
+
+        MasVital usa la existencia de SgHermes, como ``_product_metrics_cte``:
+        la resta no ve las entradas y salidas manuales, y su pipeline siempre
+        lee la existencia junto con las ventas, así que no se atrasa.
         """
+        if self._tenant.casefold() == "masvital":
+            return """
+                SELECT cod_producto, ROUND(COALESCE(existencia, 0), 2) AS cantidad_actual
+                FROM silver_dim_producto
+            """
         return f"""
             SELECT
                 dp.cod_producto,
-                COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
-                COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
-                COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
                 ROUND(
                     COALESCE(c.total_comprado, 0)
                     - COALESCE(v.total_vendido, 0)
@@ -1410,6 +1414,23 @@ class DuckDBMetricsRepo:
             ) v ON dp.cod_producto = v.cod_producto
             LEFT JOIN ({self._unidades_devueltas_cte()}) r
                 ON dp.cod_producto = r.cod_producto
+        """
+
+    def _inventario_real_cte(self) -> str:
+        """El stock de ``_stock_real_cte`` con el nombre y la bodega del SKU.
+
+        Reemplaza a ``gold_mart_inventario_actual`` (snapshot del pipeline, que
+        se desactualiza entre corridas) con sus mismas columnas.
+        """
+        return f"""
+            SELECT
+                dp.cod_producto,
+                COALESCE(dp.nombre_producto, 'SIN NOMBRE') AS nom_producto,
+                COALESCE(dp.cod_bodega_default, '') AS cod_bodega,
+                COALESCE(db.nombre_bodega, 'SIN NOMBRE') AS nom_bodega,
+                s.cantidad_actual
+            FROM silver_dim_producto dp
+            INNER JOIN ({self._stock_real_cte()}) s ON dp.cod_producto = s.cod_producto
             LEFT JOIN silver_dim_bodega db ON dp.cod_bodega_default = db.cod_bodega
         """
 
@@ -1861,7 +1882,7 @@ class DuckDBMetricsRepo:
 
     def get_inventory_summary(self) -> InventorySummary:
         # V1.9.3 (2026-06-16): inventario REAL calculado on-the-fly
-        # (compras - ventas) en vez de leer del snapshot gold_mart_inventario_actual
+        # en vez de leer del snapshot gold_mart_inventario_actual
         # que se quedaba desactualizado entre corridas. Usa _inventario_real_cte.
         # Solo contamos como "productos" los SKUs con cantidad > 0 (los que
         # realmente tienen stock fisico), aunque el cantidad_actual sume todo
@@ -7805,18 +7826,7 @@ class DuckDBMetricsRepo:
                  AND h.business_date = d.business_date
                 WHERE COALESCE(h.estado_documento, '') != 'A'
             ),
-            compras_tot AS (
-                SELECT cod_producto, SUM(cantidad) AS comprado_total
-                FROM ({_COMPRAS_DETALLE_REALES_CTE}) compras_detalle
-                WHERE business_date <= CURRENT_DATE
-                GROUP BY cod_producto
-            ),
-            ventas_tot AS (
-                SELECT cod_producto, SUM(cantidad) AS vendido_total
-                FROM ventas_validas
-                WHERE business_date <= CURRENT_DATE
-                GROUP BY cod_producto
-            ),
+            inventario AS ({self._stock_real_cte()}),
             v90 AS (
                 SELECT d.cod_producto,
                        SUM(d.cantidad) AS uds_90d,
@@ -7863,12 +7873,7 @@ class DuckDBMetricsRepo:
                 dp.cod_producto,
                 dp.nombre_producto,
                 dp.presentacion,
-                GREATEST(
-                    0,
-                    COALESCE(ct.comprado_total, 0)
-                    - COALESCE(vt.vendido_total, 0)
-                    + COALESCE(dev.total_devuelto, 0)
-                ) AS stock,
+                GREATEST(0, COALESCE(inv.cantidad_actual, 0)) AS stock,
                 COALESCE(v90.uds_90d, 0) AS uds_90d,
                 COALESCE(v90.rev_90d, 0) AS rev_90d,
                 COALESCE(v180.uds_180d, 0) AS uds_180d,
@@ -7880,9 +7885,7 @@ class DuckDBMetricsRepo:
                 COALESCE(dp.precio_venta_con_iva, dp.precio_venta_sin_iva, 0) AS precio_venta,
                 abc.abc
             FROM silver_dim_producto dp
-            LEFT JOIN compras_tot ct ON dp.cod_producto = ct.cod_producto
-            LEFT JOIN ventas_tot vt ON dp.cod_producto = vt.cod_producto
-            LEFT JOIN ({self._unidades_devueltas_cte()}) dev ON dp.cod_producto = dev.cod_producto
+            LEFT JOIN inventario inv ON dp.cod_producto = inv.cod_producto
             LEFT JOIN v90 ON dp.cod_producto = v90.cod_producto
             LEFT JOIN v180 ON dp.cod_producto = v180.cod_producto
             LEFT JOIN v_global ON dp.cod_producto = v_global.cod_producto

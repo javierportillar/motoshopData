@@ -1574,8 +1574,9 @@ class ToolExecutor:
                 WHERE costo_producto > 0
             )
             SELECT
-                ROUND(COALESCE(SUM(i.cantidad_actual),0),2) AS stock,
-                ROUND(COALESCE(SUM(i.cantidad_actual * COALESCE(lc.costo_producto, 0)), 0), 0) AS valor_total,
+                -- Un saldo negativo no resta unidades a los demás productos.
+                ROUND(COALESCE(SUM(GREATEST(i.cantidad_actual, 0)),0),2) AS stock,
+                ROUND(COALESCE(SUM(GREATEST(i.cantidad_actual, 0) * COALESCE(lc.costo_producto, 0)), 0), 0) AS valor_total,
                 COUNT(DISTINCT i.cod_producto) AS productos
             FROM gold_mart_inventario_actual i
             LEFT JOIN latest_cost lc ON i.cod_producto = lc.cod_producto AND lc.rn = 1
@@ -2355,6 +2356,9 @@ class ToolExecutor:
 
         existencia = float(prod[4] or 0)
         costo = float(prod[5] or 0)
+        valor_inventario = float(inv_valor[0]) if inv_valor else 0
+        if self.tenant.casefold() == "masvital":
+            valor_inventario = max(existencia, 0) * (costo or float(prod[6] or 0))
         precio = float(prod[7] or 0)
         margen_unit = precio - costo if precio and costo else 0
         margen_pct = (margen_unit / precio * 100) if precio else 0
@@ -2373,7 +2377,7 @@ class ToolExecutor:
                 "actual": existencia,
                 "minimo": float(prod[12] or 0),
                 "maximo": float(prod[13] or 0),
-                "valor_inventario": float(inv_valor[0]) if inv_valor else 0,
+                "valor_inventario": valor_inventario,
                 "sin_stock": existencia == 0,
             },
             "precios": {
@@ -3538,13 +3542,26 @@ class ToolExecutor:
     def get_inventario_por_bodega(self, limit: int = 20) -> dict:
         """Inventario actual agrupado por bodega: unidades, valor y SKUs."""
         limit = max(1, min(int(limit), 50))
+        inventario = "silver_fact_inventario"
+        if self.tenant.casefold() == "masvital":
+            # Ahí esa tabla es un reporte temporal de SgHermes con 16 productos.
+            # El stock es la existencia; un producto sin bodega es de la principal.
+            inventario = """(
+                SELECT p.cod_producto, b.cod_bodega, b.nombre_bodega,
+                       p.existencia AS cantidad,
+                       COALESCE(NULLIF(p.costo_producto, 0), p.costo_ultima_compra) AS valor_costo
+                FROM silver_dim_producto p
+                LEFT JOIN silver_dim_bodega b ON b.cod_bodega = COALESCE(
+                    NULLIF(p.cod_bodega_default, ''),
+                    (SELECT MIN(cod_bodega) FROM silver_dim_bodega))
+            ) existencias"""
         rows = self._con.execute(
-            """
+            f"""
             SELECT cod_bodega, nombre_bodega,
                    ROUND(SUM(cantidad),2) AS unidades,
                    ROUND(SUM(cantidad * COALESCE(valor_costo, 0)), 0) AS valor,
                    COUNT(DISTINCT cod_producto) AS skus
-            FROM silver_fact_inventario
+            FROM {inventario}
             WHERE cantidad > 0
             GROUP BY cod_bodega, nombre_bodega
             ORDER BY valor DESC LIMIT ?
