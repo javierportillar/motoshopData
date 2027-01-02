@@ -393,7 +393,11 @@ start_bank_sweeper()
 
 
 def _deployed_commit() -> str | None:
-    """SHA que el Guardian confirmó después de dejar sana la API local."""
+    """SHA corto de la versión que corre: el de Render en la nube y, en las PC,
+    el que el Guardian confirmó después de dejar sana la API local."""
+    if os.environ.get("RENDER"):
+        value = os.environ.get("RENDER_GIT_COMMIT", "").strip().lower()
+        return value[:8] if re.fullmatch(r"[0-9a-f]{7,40}", value) else None
     repo_root = Path(__file__).resolve().parents[4]
     marker = repo_root / "infra" / "logs" / "deployed_sha.txt"
     try:
